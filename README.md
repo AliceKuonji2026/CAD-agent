@@ -3,6 +3,32 @@
 基于 SimpleCADAPI（SCA）的自然语言 CAD 建模智能体。当前版本已经可以离线跑通
 **需求澄清 → 规划 → 生成参数化脚本 → 受限执行 → STEP/STL/截图 → 三维校验 → 多轮参数修改** 的最小闭环。
 
+## 一句话主线
+
+**LLM 只负责把用户的话变成一张 JSON 配方；你的代码把配方翻译成 `model.py`，在子进程里让 SCA 画图，再量尺寸；不合格就回去改配方。**
+
+```text
+用户的话
+  ↓  LLM（只填 JSON，不直接画图）
+ModelPlan（参数表 + 步骤）
+  ↓  你的 compiler
+model.py
+  ↓  你的 sandbox（子进程 + 超时）
+SCA 画图 → STEP / PNG
+  ↓  你的 validator
+通过 / 不通过 → 让 LLM 改配方重来
+```
+
+| 项目里的东西 | 你熟悉的概念 |
+|---|---|
+| `ModelPlan` | AST / 中间表示（IR） |
+| `compiler.py` | 编译器：IR → Python |
+| `sandbox.py` | `subprocess` + timeout |
+| `validator.py` | autograder：跑完检查输出 |
+| `orchestrator.py` | 状态机 / 控制流 |
+| `cadlib/ops.py` | 把库函数封装成几个工具 |
+| SCA | 真正画 3D 模型的库 |
+
 ## 当前环境
 
 | 组件 | 版本 |

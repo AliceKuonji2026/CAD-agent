@@ -10,12 +10,12 @@
 ```text
 用户的话
   ↓  LLM（只填 JSON，不直接画图）
-ModelPlan（参数表 + 步骤）
-  ↓  你的 compiler
+ModelPlan（抽象数据 参数表 + 步骤）
+  ↓  compiler.py(编译)
 model.py
-  ↓  你的 sandbox（子进程 + 超时）
+  ↓  sandbox（子进程 + 超时）
 SCA 画图 → STEP / PNG
-  ↓  你的 validator
+  ↓  validator
 通过 / 不通过 → 让 LLM 改配方重来
 ```
 

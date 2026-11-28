@@ -80,7 +80,7 @@ runs/<session_id>/
 
 ## 接真实大模型（DeepSeek / GLM / 其他 OpenAI 兼容服务）
 
-默认是 **MockLLM**，所以仓库 clone 下来不需要任何 key 就能跑 demo。
+默认是 **MockLLM**（本地离线程序简易模拟），所以仓库 clone 下来不需要任何 key 就能跑 demo。
 要用你自己的 DeepSeek：
 
 ```bash
@@ -161,7 +161,7 @@ cad-agent/
 
 - MockLLM 只支持手机支架和少量中文表达；其他零件需要真实 LLM + 新 op。
 - 特征操作目前覆盖“侧面轮廓拉伸 + 布尔缺口”，后续可加圆角/阵列。
-- 截图来自 SCA 官方渲染，不是自研渲染器；符合课程“不要求自研三维渲染”的要求。
+- 截图来自 SCA 官方渲染，不是自研渲染器。
 - 角度/缺口宽度由建模脚本写入 `metrics.json`，报告里标为“自报值”；`bbox`、`volume`、
   `solid_valid` 由 STEP 独立复测。
 
@@ -169,8 +169,8 @@ cad-agent/
 
 | 人 | 负责 |
 |---|---|
-| 你（组长） | `schemas.py`、`orchestrator.py`、`cadlib/`、`compiler.py`、`sandbox.py`、`validator.py`、集成与答辩 |
-| 组员（信管大一） | `prompts/`、`cli.py` 的展示层/Streamlit（后续）、`cases/` 的输入与验收条件、`docs/`、演示视频脚本 |
+| 组长 | `schemas.py`、`orchestrator.py`、`cadlib/`、`compiler.py`、`sandbox.py`、`validator.py`、集成与答辩 |
+| 组员 | `prompts/`、`cli.py` 的展示层/Streamlit（后续）、`cases/` 的输入与验收条件、`docs/`、演示视频脚本 |
 
 组员不需要改核心代码；先对着 `AgentResponse` 和 `case.json` 工作即可。
 详细接口见 `docs/interface_v0.md`。

@@ -1,0 +1,101 @@
+# 系统框架 v0
+
+## 1. 目标与边界
+
+将自然语言需求变成**可查看、可改参、可校验、可导出**的单零件 CAD 模型。
+基本任务限定为单零件、单智能体；不训练模型、不自研几何内核、不做复杂装配。
+
+自主实现的部分：
+
+| 模块 | 作用 | 文件 |
+|---|---|---|
+| 工具封装 | 把 SCA 调用收束成少量可复用 op | `cadagent/cadlib/ops.py` |
+| 流程控制 | Clarify → Plan → Compile → Execute → Validate → Repair | `cadagent/orchestrator.py` |
+| 结果校验 | 进程 / 几何 / 需求三层检查 | `cadagent/validator.py` |
+| 受限执行 | 子进程、超时、AST 允许列表、最小环境 | `cadagent/sandbox.py` |
+| 参数化编译 | ModelPlan → `model.py` + `params.json` | `cadagent/compiler.py` |
+
+SCA 只作为几何内核；LLM 只做澄清、规划和修复。参数修改不经过 LLM。
+
+## 2. 数据流
+
+```
+用户
+ │
+ ▼
+CLI（后续 Streamlit）
+ │  AgentSession.handle(text)
+ ▼
+Clarify ──► RequirementState（槽位 + 来源 + 状态）
+ │
+Plan ────► ModelPlan（params + features + checks）
+ │
+Compile ─► model.py + params.json
+ │
+Execute ─► 子进程执行 model.py（60 s 超时）
+ │            └─ SCA：拉伸/布尔/导出 STEP/STL/PNG
+Validate ─► ValidationReport（进程/几何/需求）
+ │
+ ├─ 通过 ─► AgentResponse(model_ready) + artifacts
+ └─ 失败且 < 2 次 ─► Repair（LLM 改 ModelPlan）→ Compile
+      └─ 超限 ─► AgentResponse(failed)
+```
+
+## 3. 状态机
+
+| 状态 | 触发 | 出口 | 失败处理 |
+|---|---|---|---|
+| INTAKE | 用户输入 | 提取槽位 | 解析失败 → 重问 |
+| CLARIFY | 缺必填/冲突 | 用户确认 | 单轮最多 2–3 问 |
+| PLAN | `ready_to_plan` | ModelPlan | JSON 无效 → 重试 1 次 |
+| COMPILE | plan 有效 | model.py | op 未注册 → 回 PLAN |
+| EXECUTE | model.py | ExecutionResult | 超时/异常 → REPAIR |
+| VALIDATE | 执行成功 | ValidationReport | 失败 → REPAIR |
+| REPAIR | 失败且 < 2 次 | 新 plan | 超限 → FAILED |
+| MODIFY | 用户改参数 | 直接重编译（不走 LLM） | 越界 → 拒绝并提示 |
+| DONE | 校验通过 | 导出/记录 | — |
+
+## 4. 三个关键决策
+
+1. **Plan-based 编译，而不是让 LLM 直接写任意 Python。**
+   LLM 输出结构化 `ModelPlan`，编译器生成参数化 `model.py`。好处：可校验、可复现、
+   修复只改 plan、沙箱风险小。若 TA 明确要求直接 codegen，可加 `code_mode`，复用同一套 `cadlib`。
+
+2. **参数修改走确定性路径。**
+   用户说“角度改成 70°” → 直接更新 `params.json` 并重编译；只有结构变化才回 PLAN。
+   这样多轮修改快、稳定，也不会覆盖未修改的需求。
+
+3. **校验不能只看 exit code。**
+   进程层：exit code、STEP/STL 存在且非空。
+   几何层：STEP 独立复测 `solid_valid`、`volume`、`bbox`、面/边计数。
+   需求层：关键尺寸/角度 vs 容差。
+   角度/缺口宽度来自建模脚本写入的 `metrics.json`，报告中标注为“自报值”。
+
+## 5. 两人分工
+
+| 人 | 主责 | 交付 |
+|---|---|---|
+| 组长 | `schemas.py`、`orchestrator.py`、`cadlib/`、`compiler.py`、`sandbox.py`、`validator.py`、集成 | 可运行闭环 + 接口 v0 + 测试 |
+| 组员 | `prompts/`、CLI/Streamlit 展示层、`cases/` 输入与验收、`docs/`、演示视频 | prompt v1、case 验收表、演示脚本、报告素材 |
+
+组员不碰几何内核和沙箱；所有工作对着 `AgentResponse` 和 `case.json` 的契约做。
+
+## 6. 里程碑
+
+| 时间 | 目标 | 出口 |
+|---|---|---|
+| T0+2 天 | 环境、repo、接口 v0、mock | 两人都能跑 `demo` |
+| T+7 天 | 单轮手机支架 MVP | 一条命令出 STEP + 校验 + 截图 |
+| T+14 天 | 校验 + 修复 + 澄清 | 2 个 case 通过 |
+| T+21 天 | 多轮修改 + 3 个 case + UI | 3/3 通过或失败原因清楚 |
+| T+28 天 | 报告、视频、buffer | 提交清单核对 |
+
+## 7. 风险与兜底
+
+| 风险 | 兜底 |
+|---|---|
+| SCA 安装/内核问题 | 固定 2.3.0.post1 + Python 3.12；保留官方 example 作演示兜底 |
+| 真实 LLM 输出不稳定 | Pydantic 校验 + 一次 JSON 重试 + MockLLM 可复现演示 |
+| 模型过于复杂 | 先保证“拉伸 + 布尔缺口”，圆角/阵列按周加 |
+| 组员被卡住 | 先给 mock、`AgentResponse` 示例和 `case.json` 模板 |
+| 演示翻车 | 预录 backup 视频；固定 case01 作 golden demo |

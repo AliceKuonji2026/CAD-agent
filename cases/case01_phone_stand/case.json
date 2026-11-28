@@ -1,0 +1,20 @@
+{
+  "id": "case01_phone_stand",
+  "title": "手机支架：需求澄清 + 充电缺口 + 角度修改",
+  "turns": [
+    "做一个放在桌上看视频的小支架",
+    "手机带壳约 160×78×12 mm，横竖都能放，角度 65 度，竖放要能插充电线，底部托唇留个缺口",
+    "把支撑角度改成 70 度"
+  ],
+  "required_slots": ["device_size", "orientation"],
+  "acceptance": [
+    {"id": "solid_valid", "kind": "geometry", "expected": true},
+    {"id": "volume_positive", "kind": "geometry", "expected": true},
+    {"id": "bbox_x", "kind": "requirement", "expected": 120.0, "tol": 0.5, "unit": "mm"},
+    {"id": "bbox_z", "kind": "requirement", "expected": 76.0, "tol": 0.5, "unit": "mm"},
+    {"id": "support_angle", "kind": "requirement", "expected": 70.0, "tol": 2.0, "unit": "deg"},
+    {"id": "notch_width", "kind": "requirement", "expected": 20.0, "tol": 0.5, "unit": "mm"}
+  ],
+  "max_repairs": 2,
+  "max_runtime_s": 120
+}

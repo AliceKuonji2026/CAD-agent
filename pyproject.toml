@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cadagent"
+version = "0.1.0"
+description = "Project 3 CAD agent: natural-language modeling with SimpleCADAPI"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+  "simplecadapi==2.3.0.post1",
+  "pydantic>=2.14",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+cad-agent = "cadagent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cadagent*"]
+
+[tool.setuptools.package-data]
+cadagent = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

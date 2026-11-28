@@ -1,0 +1,176 @@
+# CAD Agent（Project 3 基本任务骨架）
+
+基于 SimpleCADAPI（SCA）的自然语言 CAD 建模智能体。当前版本已经可以离线跑通
+**需求澄清 → 规划 → 生成参数化脚本 → 受限执行 → STEP/STL/截图 → 三维校验 → 多轮参数修改** 的最小闭环。
+
+## 当前环境
+
+| 组件 | 版本 |
+|---|---|
+| Python | 3.12.16（conda env `cadagent`） |
+| simplecadapi | 2.3.0.post1 |
+| pydantic | 2.14.4 |
+| 平台 | WSL2 / Linux 已验证；PyPI 提供 `cp312-win_amd64` wheel，Windows 原生也可运行 |
+
+Windows 和 WSL 都能跑；代码使用 `pathlib`，不依赖特定系统。
+
+## 从 GitHub 克隆后
+
+```bash
+git clone <你的仓库地址>
+cd cad-agent
+
+# Windows（Git Bash / PowerShell）
+py -3.12 -m venv .venv
+source .venv/Scripts/activate        # PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev]"
+
+# 验证
+python -m cadagent.cli check-llm
+python -m cadagent.cli demo
+python -m pytest -q
+```
+
+安装后也可以用 console script：
+
+```bash
+cad-agent demo
+cad-agent chat
+```
+
+如果 pip 试图从源码编译 SCA，强制用 wheel：
+
+```bash
+python -m pip install --only-binary=:all: -e ".[dev]"
+```
+
+WSL 下若已有 conda 环境：
+
+```bash
+conda activate cadagent
+cd "/mnt/c/Users/A/Desktop/Lab/L01/projects/project3/cad-agent"
+python -m pip install -e ".[dev]"
+python -m cadagent.cli demo
+```
+
+默认使用 `MockLLM`（离线规则模式），**不需要 API key**。MockLLM 只覆盖手机支架场景和常见中文表达，目的是保证演示可复现；真实泛化需要接大模型并继续调 prompt。
+
+## 输出在哪里
+
+每次运行会在 `runs/<session_id>/` 下按版本保存：
+
+```
+runs/<session_id>/
+├─ conversation.jsonl      # 用户消息、LLM 调用、校验、Agent 回复
+├─ session.json            # 当前槽位 / plan / params / 版本
+├─ meta.json               # Python / SCA / 模型 / git 版本
+└─ v1/
+   ├─ model.py             # 参数化建模源文件（由 ModelPlan 编译）
+   ├─ params.json          # 关键尺寸
+   ├─ model.step           # STEP 交付物
+   ├─ model.stl            # 用于独立几何检查
+   ├─ viewport.png         # SCA 渲染截图
+   ├─ metrics.json         # STEP 复测 + 特征自报值
+   ├─ validation.json      # 三层校验报告
+   └─ stdout.log / stderr.log  # 子进程执行日志
+```
+
+`v1`、`v2` 对应修改前后的模型；`viewport_before` / `viewport_after` 在
+`AgentResponse.artifacts` 中可直接拿来做前后对比。
+
+## 接真实大模型（DeepSeek / GLM / 其他 OpenAI 兼容服务）
+
+默认是 **MockLLM**，所以仓库 clone 下来不需要任何 key 就能跑 demo。
+要用你自己的 DeepSeek：
+
+```bash
+cp .env.example .env
+```
+
+编辑 `.env`：
+
+```bash
+LLM_PROVIDER=deepseek
+LLM_MODEL=deepseek-chat
+LLM_API_KEY=sk-你的key
+LLM_BASE_URL=https://api.deepseek.com
+```
+
+然后先测连通性：
+
+```bash
+python -m cadagent.cli check-llm
+```
+
+再跑对话：
+
+```bash
+python -m cadagent.cli chat
+```
+
+说明：
+
+- `.env` 已在 `.gitignore` 里，**不要把 key 提交到 GitHub**。
+- 代码使用 OpenAI-compatible `/chat/completions`，没有引入 agent 框架。
+  `cadagent/llm.py` 里的 `OpenAICompatClient` 就是全部网络层。
+- 接真实模型后，`clarify` / `plan` / `repair` 的 prompt 需要按实际输出继续调；
+  MockLLM 只是保证 demo 可复现，不是最终方案。
+
+真实模型的 prompt 在 `cadagent/prompts/`：
+
+- `clarify_v1.md`：槽位抽取与追问规则
+- `plan_v1.md`：输出 `ModelPlan`
+- `repair_v1.md`：根据 `ValidationReport` 做最小修复
+
+MockLLM 不读 prompt；接真实模型后需要按实际输出继续调 prompt。
+
+## 目录结构
+
+```
+cad-agent/
+├─ cadagent/
+│  ├─ schemas.py          # 5 个契约（Pydantic）
+│  ├─ config.py           # 环境变量 / 版本记录
+│  ├─ llm.py              # LLM 接口 + MockLLM + OpenAI 兼容客户端
+│  ├─ prompts/            # 澄清/规划/修复提示词
+│  ├─ cadlib/ops.py       # 自研 SCA 工具封装（stand_body / cut_charging_notch / export）
+│  ├─ compiler.py         # ModelPlan -> model.py
+│  ├─ sandbox.py          # subprocess + timeout + AST 允许列表
+│  ├─ validator.py        # 进程 / 几何 / 需求三层校验
+│  ├─ orchestrator.py     # 状态机与多轮修改
+│  ├─ cases.py            # case 运行器与 metrics
+│  └─ cli.py              # demo / chat / case 入口
+├─ cases/case01_phone_stand/
+├─ tests/
+├─ docs/
+├─ runs/                  # gitignore
+├─ requirements.txt
+└─ .env.example
+```
+
+## 设计边界（写报告时直接用）
+
+- **自研部分**：工具封装 `cadlib/ops.py`、流程状态机 `orchestrator.py`、结果校验
+  `validator.py`、受限执行 `sandbox.py`、参数化编译 `compiler.py`。
+- **SCA 只做几何内核**：实体创建、布尔、拉伸、STEP/STL 导出、STEP 复测和截图。
+- **LLM 只做**：需求澄清、`ModelPlan` 规划、根据校验报告修复。参数修改不经过 LLM。
+- **受限执行**：独立 `runs/<id>/` 工作目录、60 s 超时、AST 允许列表、最小环境变量
+  （不传 API key）。这是“受限执行”，不是安全沙箱，报告中会如实说明。
+
+## 当前限制
+
+- MockLLM 只支持手机支架和少量中文表达；其他零件需要真实 LLM + 新 op。
+- 特征操作目前覆盖“侧面轮廓拉伸 + 布尔缺口”，后续可加圆角/阵列。
+- 截图来自 SCA 官方渲染，不是自研渲染器；符合课程“不要求自研三维渲染”的要求。
+- 角度/缺口宽度由建模脚本写入 `metrics.json`，报告里标为“自报值”；`bbox`、`volume`、
+  `solid_valid` 由 STEP 独立复测。
+
+## 两人分工（当前建议）
+
+| 人 | 负责 |
+|---|---|
+| 你（组长） | `schemas.py`、`orchestrator.py`、`cadlib/`、`compiler.py`、`sandbox.py`、`validator.py`、集成与答辩 |
+| 组员（信管大一） | `prompts/`、`cli.py` 的展示层/Streamlit（后续）、`cases/` 的输入与验收条件、`docs/`、演示视频脚本 |
+
+组员不需要改核心代码；先对着 `AgentResponse` 和 `case.json` 工作即可。
+详细接口见 `docs/interface_v0.md`。

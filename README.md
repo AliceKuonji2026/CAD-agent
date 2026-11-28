@@ -10,8 +10,8 @@
 ```text
 用户的话
   ↓  LLM（只填 JSON，不直接画图）
-ModelPlan（参数表 + 步骤）
-  ↓  compiler
+ModelPlan（抽象数据 参数表 + 步骤）
+  ↓  compiler.py(编译)
 model.py
   ↓  sandbox（子进程 + 超时）
 SCA 画图 → STEP / PNG

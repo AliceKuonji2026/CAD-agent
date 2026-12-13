@@ -1,4 +1,4 @@
 simplecadapi==2.3.0.post1
 pydantic>=2.14
 pytest>=8
-gradio>=5
+gradio>=6

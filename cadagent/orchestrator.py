@@ -386,6 +386,8 @@ class AgentSession:
         self.repair_count = 0
         self.last_artifacts = Artifacts(log_dir=str(self.session_dir))
         self.last_validation: ValidationReport | None = None
+        self.last_failed: bool = False
+        self._last_request: str = ""
         self.last_success_viewport: str | None = None
         self.pending_questions: list[Question] = []
         # Tail of the last sandbox stderr, fed to the repair prompt so the
@@ -443,11 +445,12 @@ class AgentSession:
         text = text.strip()
         self._log_event("user", {"text": text})
         try:
+            if self.last_failed or (self.last_validation and not self.last_validation.passed):
+                recovery = self._handle_failed_followup(text)
+                if recovery is not None:
+                    return recovery
+            self._last_request = text
             if self.plan is not None:
-                if self.last_validation and not self.last_validation.passed:
-                    recovery = self._handle_failed_followup(text)
-                    if recovery is not None:
-                        return recovery
                 patch = parse_modification(text, self.plan.part, self.plan.params)
                 if patch:
                     return self.apply_params(patch, note=text)
@@ -507,11 +510,23 @@ class AgentSession:
             self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
             return self._build(self.plan)
         except (CompileError, LLMError, ValueError, json.JSONDecodeError) as exc:
+            self.last_failed = True
+            self.last_error_log = str(exc)
             self._log_event("error", {"text": str(exc)})
-            return self._response(AgentStatus.FAILED, f"处理失败：{exc}")
+            return self._response(
+                AgentStatus.FAILED,
+                f"处理失败：{exc}",
+                questions=self._recovery_questions(),
+            )
         except Exception as exc:  # defensive: keep the session alive
-            self._log_event("error", {"text": f"{type(exc).__name__}: {exc}"})
-            return self._response(AgentStatus.FAILED, f"内部错误：{type(exc).__name__}: {exc}")
+            self.last_failed = True
+            self.last_error_log = f"{type(exc).__name__}: {exc}"
+            self._log_event("error", {"text": self.last_error_log})
+            return self._response(
+                AgentStatus.FAILED,
+                f"内部错误：{type(exc).__name__}: {exc}",
+                questions=self._recovery_questions(),
+            )
 
     def _resolve_checks(
         self,
@@ -1264,15 +1279,21 @@ class AgentSession:
         if re.search(r"(继续|重试|再修|自动修复)", t) and not re.search(r"(简化|多部件|compound)", t):
             if isinstance(self.llm, MockLLM) or self.settings.using_mock:
                 return None
-            repair_data = self._complete_json("repair", "请根据上次失败日志继续最小修复。")
+            if self.plan is not None:
+                repair_data = self._complete_json("repair", "请根据上次失败日志继续最小修复。")
+            else:
+                repair_data = self._complete_json(
+                    "plan",
+                    f"{self._last_request}\n上次规划/编译失败：{self.last_error_log}\n请修正表达式括号或参数后重新输出合法 ModelPlan。",
+                )
             self.plan = self._normalize_plan(ModelPlan.model_validate(repair_data), fallback=self.plan)
             return self._build(self.plan)
         if re.search(r"(简化|基础|去掉圆角|去掉倒角)", t):
             if isinstance(self.llm, MockLLM) or self.settings.using_mock:
                 return None
             prompt = (
-                "上一次模型生成失败，请简化特征图重试：去掉 fillet/chamfer/复杂 extrude_sketch 内孔，"
-                "改用基础 box/cylinder + union/cut（孔心须完全在板内）重建。"
+                f"{self._last_request}\n上一次模型生成失败（{self.last_error_log}），请简化特征图重试："
+                "去掉 fillet/chamfer/复杂嵌套公式，改用基础 box/cylinder + union/cut（孔心须完全在板内）重建。"
             )
             plan_data = self._complete_json("plan", prompt)
             self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
@@ -1280,7 +1301,10 @@ class AgentSession:
         if re.search(r"(多部件|compound|分体)", t):
             if isinstance(self.llm, MockLLM) or self.settings.using_mock:
                 return None
-            prompt = "请将当前模型各独立零件分别建模后用 compound 组合，避免 union 分离实体报错。"
+            prompt = (
+                f"{self._last_request}\n请将当前模型各独立零件分别建模后用 compound 组合，"
+                "避免 union 分离实体报错与过长嵌套表达式。"
+            )
             plan_data = self._complete_json("plan", prompt)
             self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
             return self._build(self.plan)
@@ -1351,6 +1375,7 @@ class AgentSession:
         self._persist()
 
         if report.passed:
+            self.last_failed = False
             message = (
                 f"模型已生成并通过校验（v{self.version}）。"
                 f"STEP: {artifacts.step}；截图: {artifacts.viewport_after}"
@@ -1358,6 +1383,7 @@ class AgentSession:
             if self.repair_count:
                 message += f"；修复 {self.repair_count} 次后通过"
             return self._response(AgentStatus.MODEL_READY, message, artifacts=artifacts)
+        self.last_failed = True
         diagnosis = self._diagnose_failure(report)
         return self._response(
             AgentStatus.FAILED,

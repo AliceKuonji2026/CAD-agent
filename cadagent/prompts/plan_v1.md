@@ -33,7 +33,8 @@ Feature 字段：
 - `inputs`：布尔操作（`union`/`cut`/`intersect`）的输入 id 列表；
 - `when`：可选条件表达式，例如 `"notch_w > 0"`。
 
-参数值可以是：数字、`"$param"`、或 `"=表达式"`（支持 `+ - * / // % **`、比较、`and/or/not`、`sin/cos/tan/radians/sqrt/abs/min/max/round`、`pi/e`）。
+参数值可以是：数字、`"$param"`、或 `"=表达式"`（支持 `+ - * / // % **`、比较、`and/or/not`、`sin/cos/tan/asin/acos/atan/atan2/radians/degrees/sqrt/hypot/abs/min/max/round/floor/ceil`、`pi/e`）。
+⚠️ 若有复杂三角/几何推导（如四连杆闭合角），请按顺序拆成多个简短的中间参数放进 `params`（例如 `"bx": "=..."`、`"phi": "=degrees(acos(...))"`），**不要**在 `features[].args` 里写超长多层嵌套表达式。
 
 ## 通用操作（22 个）
 

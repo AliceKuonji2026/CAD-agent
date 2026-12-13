@@ -61,12 +61,20 @@ _FUNCS = {
     "sin": math.sin,
     "cos": math.cos,
     "tan": math.tan,
+    "asin": math.asin,
+    "acos": math.acos,
+    "atan": math.atan,
+    "atan2": math.atan2,
     "radians": math.radians,
+    "degrees": math.degrees,
     "sqrt": math.sqrt,
+    "hypot": math.hypot,
     "abs": abs,
     "min": min,
     "max": max,
     "round": round,
+    "floor": math.floor,
+    "ceil": math.ceil,
 }
 _CONSTS = {"pi": math.pi, "e": math.e}
 

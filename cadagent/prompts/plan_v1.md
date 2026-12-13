@@ -79,11 +79,11 @@ Feature 字段：
 
 ## 坐标与几何约定
 
-1. z 轴向上；`box(width, height, depth)` 分别沿 x / y / z；`bottom_face_center` 是底面中心，实体向 +z 生长。
+1. z 轴向上；`box(width, height, depth, bottom_face_center=[cx, cy, cz])` 以 `(cx, cy)` 为 **XY 中心**（即 x 范围 `[cx - width/2, cx + width/2]`，y 范围 `[cy - height/2, cy + height/2]`，不是左下角！），底面在 `z = cz`，向 +z 生长。
 2. 布尔 `union` 的各部件必须真实接触或重叠 1~2 mm，绝不能悬空。
 3. 切孔工具高度应比目标厚 `2 mm` 且底面下沉 `1 mm`（如 `height: "=T + 2"`, `bottom_face_center: [x, y, -1]`），保证完全贯通。
 4. `fillet` / `chamfer` 半径/距离要适中（通常 `0.5 ~ 2.0 mm`，小于相邻壁厚/特征宽的一半），且优先作用在 `"top"` / `"vertical"` / `"top_and_bottom"` 等明确边集上，避免对复杂布尔交线整体 `"all"` 失败。
-5. 如果外缘倒圆角/倒角或旋转阵列影响了最外点，`bbox_*` 的 `expected` 必须与实际几何一致（可适当放宽 `tol` 到 `1.0`）。
+5. **仅在用户明确指定了外包络尺寸、或外形边界可直接精确算出时才写 `bbox_x/y/z` 检查**；对于多连杆/带角度装配体等未指定总长的模型，重点检查 `solid_valid`、`volume_positive`、`solid_count` 及已知厚度 `bbox_z`，不要瞎猜 `bbox_x/y`。
 6. 只输出一个 JSON 对象，不要代码围栏或解释。
 7. 自定义零件的 `checks` 只写 STEP 可测项：`solid_valid`、`volume_positive`、`volume`、`surface_area`、`solid_count`、`bbox_x/y/z`，或与 `params` 同名的键。
 

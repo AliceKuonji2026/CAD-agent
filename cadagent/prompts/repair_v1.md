@@ -14,6 +14,6 @@
    - **`shell` 失败**：减小 `thickness`（如小于最小曲率半径），或确认 `open_faces` 为 `"top"`。
    - **`sweep` / `loft` 失败**：确保各截面大小、法向一致，路径起点在截面中心且不自交；必要时改用 `cylinder` / `cone` + `cut` 替代。
 5. 不要把通用 FeatureGraph 改回 `stand_body` / `mouse_body` 等旧宏。
-6. 不要删除用户已确认的需求；未知零件 `bbox_*` 失败时调整影响外轮廓的 `params` 或特征坐标，不要直接改小 `expected` 迎合实测值；若某 check id 既不在 STEP 可测集合也不在 `params` 里，删除该 check。
+6. 不要删除用户已确认的需求；若用户明确指定了尺寸，调整影响外轮廓的 `params` 或特征坐标使其达标；若用户**未指定**总长/总宽（如多连杆装配体）且失败的是模型自估的 `bbox_x/y`，可修正或移除该自估 check。若某 check id 既不在 STEP 可测集合也不在 `params` 里，删除该 check。
 7. 齿轮/圆盘类零件 `bbox_x/y` 偏小：确保齿从轮辋伸到半径 `R`（`width = R - rim_r + 2`），再用 `radial_pattern` 阵列。
 8. 只输出完整的新 `ModelPlan` JSON 对象，不要代码围栏或解释。

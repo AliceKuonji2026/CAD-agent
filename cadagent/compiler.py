@@ -301,7 +301,14 @@ def _compile_generic(plan: ModelPlan, run_dir: Path) -> CompileResult:
             call = f"ops.{feature.op}({inputs})"
         lines.append(f"# {fid}: {feature.note or feature.op}")
         lines.append(f"{var} = {call}")
-    lines.append(f"ops.export_model({final_var}, '.', meta={{k: P[k] for k in P}})")
+    final_feature = ordered[-1][0]
+    if final_feature.op == "compound" and final_feature.inputs:
+        parts_arg = ", ".join(f"({item!r}, {vars_by_id[item]})" for item in final_feature.inputs)
+        lines.append(
+            f"ops.export_model({final_var}, '.', meta={{k: P[k] for k in P}}, parts=[{parts_arg}])"
+        )
+    else:
+        lines.append(f"ops.export_model({final_var}, '.', meta={{k: P[k] for k in P}})")
     lines.append("")
     return _write(plan, run_dir, params_json, lines)
 

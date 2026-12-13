@@ -60,8 +60,9 @@ Feature 字段：
 - `chamfer(shape, distance, edges="all")`：倒角；`edges` 选项同上。
 - `shell(shape, thickness, open_faces="top")`：抽壳（向内偏置壁厚）；`open_faces` 可选 `"top"` / `"bottom"` / `"front"` / `"back"` / `"left"` / `"right"` 或列表 `["top","bottom"]`。
 
-### 布尔（`inputs`）
+### 布尔与多体组合（`inputs`）
 - `union(shape1, shape2, ...)`、`cut(base, tool1, tool2, ...)`、`intersect(shape1, shape2, ...)`；自动展开阵列结果列表。
+- `compound(part1, part2, ...)`：**多部件组合**。当用户需求包含多个互不接触或独立装配的部件（如“带盖子的杯子”、“螺栓和螺母”、“分体底座与支架”）时，各部件分别建模并用 `compound` 组合，**不要**强行 `union`。
 
 ## 工程建模质量要求
 

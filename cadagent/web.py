@@ -1,12 +1,9 @@
-"""Gradio web frontend: clean CAD workstation with dynamic parameter tuning.
-
-Talks exclusively to ``AgentSession.handle()`` / ``apply_params()`` / ``set_llm()``;
-all CAD, validation and sandbox logic stays in the core package.
-"""
+"""Gradio web frontend: simultaneous 3D viewport, model component table, and live parameter sliders."""
 
 from __future__ import annotations
 
 import html
+import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -19,7 +16,13 @@ except ImportError as exc:  # pragma: no cover - only hit without the ui extra
 from . import providers
 from .config import Settings, load_settings
 from .llm import build_llm
-from .orchestrator import ALLOWED_PATCHES_BY_PART, MOUSE_RANGES, PARAM_RANGES, AgentSession
+from .orchestrator import (
+    ALLOWED_PATCHES_BY_PART,
+    MOUSE_RANGES,
+    PARAM_RANGES,
+    AgentSession,
+    extract_model_parts,
+)
 from .schemas import AgentResponse
 
 SETTINGS = load_settings()
@@ -40,48 +43,31 @@ THEME = gr.themes.Soft(
 CSS = """
 .gradio-container {
   background: #f1f5f9 !important;
-  max-width: 1520px !important;
+  max-width: 1580px !important;
   margin: 0 auto !important;
-  padding-top: 12px !important;
+  padding-top: 10px !important;
 }
 .cg-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 18px;
+  padding: 10px 16px;
   background: #ffffff;
   border: 1px solid #e2e8f0;
-  border-radius: 14px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, .04);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .04);
   margin-bottom: 10px;
 }
-.cg-brand {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-}
-.cg-brand h1 {
-  margin: 0;
-  font-size: 19px;
-  font-weight: 700;
-  color: #0f172a;
-  letter-spacing: -0.01em;
-}
-.cg-brand span {
-  font-size: 12.5px;
-  color: #64748b;
-}
-.cg-topbar-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
+.cg-brand { display: flex; align-items: baseline; gap: 10px; }
+.cg-brand h1 { margin: 0; font-size: 18px; font-weight: 700; color: #0f172a; }
+.cg-brand span { font-size: 12.5px; color: #64748b; }
+.cg-topbar-right { display: flex; align-items: center; gap: 8px; }
 .cg-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 12px;
+  padding: 4px 11px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
@@ -90,22 +76,14 @@ CSS = """
   color: #334155;
   white-space: nowrap;
 }
-.cg-pill.live {
-  background: #ecfdf5;
-  border-color: #a7f3d0;
-  color: #065f46;
-}
-.cg-pill.mock {
-  background: #fffbeb;
-  border-color: #fde68a;
-  color: #92400e;
-}
+.cg-pill.live { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+.cg-pill.mock { background: #fffbeb; border-color: #fde68a; color: #92400e; }
 .cg-panel {
   background: #ffffff;
   border: 1px solid #e2e8f0;
-  border-radius: 14px;
-  padding: 12px 14px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, .04);
+  border-radius: 12px;
+  padding: 10px 12px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .04);
 }
 .cg-chat {
   border-radius: 10px;
@@ -123,42 +101,43 @@ CSS = """
 .cg-chat .bubble-wrap,
 .cg-chat .panel-wrap { background: #ffffff !important; }
 .cg-status {
+  font-size: 12px;
+  color: #475569;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-variant-numeric: tabular-nums;
+}
+.cg-model-hint {
   font-size: 12.5px;
   color: #475569;
   background: #f8fafc;
   border: 1px solid #e2e8f0;
-  border-radius: 10px;
+  border-radius: 8px;
   padding: 8px 12px;
-  font-variant-numeric: tabular-nums;
-}
-.cg-model-hint {
-  font-size: 13px;
-  color: #475569;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  padding: 10px 13px;
 }
 .cg-table table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .cg-table th, .cg-table td {
-  padding: 6px 8px;
+  padding: 5px 8px;
   border-bottom: 1px solid #e2e8f0;
   text-align: left;
 }
-.cg-table th {
-  color: #64748b;
+.cg-table th { color: #64748b; font-weight: 600; background: #f8fafc; }
+.cg-section-title {
+  font-size: 13px;
   font-weight: 600;
-  background: #f8fafc;
+  color: #0f172a;
+  margin: 2px 0 6px;
 }
 .cg-primary button { font-weight: 600; }
 """
 
-# Keep Gradio in light mode so the 3D canvas and chat bubbles never render dark.
 FORCE_LIGHT_JS = """
 () => {
   const setLight = () => {
@@ -284,6 +263,18 @@ def _validation_summary_md(response: AgentResponse, session: AgentSession) -> st
     return "\n".join(lines)
 
 
+def _read_metrics(artifacts_log_dir: str | None) -> dict[str, Any]:
+    if not artifacts_log_dir:
+        return {}
+    path = Path(artifacts_log_dir) / "metrics.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def _param_range(part: str, key: str, value: float) -> tuple[float, float, float]:
     known = (
         ALLOWED_PATCHES_BY_PART.get(part, {}).get(key)
@@ -302,27 +293,23 @@ def _param_range(part: str, key: str, value: float) -> tuple[float, float, float
     return lo, hi, step
 
 
-def _param_slider_updates(response: AgentResponse) -> tuple[list[str], list[Any], Any, Any]:
-    if not response.plan or not response.plan.params:
-        updates = [gr.update(visible=False) for _ in range(MAX_PARAM_SLIDERS)]
-        return (
-            [],
-            updates,
-            gr.update(value="生成模型后，这里会自动显示该零件的全部可调参数。", visible=True),
-            gr.update(interactive=False, visible=False),
-        )
-    part = response.plan.part
-    items = [
-        (k, float(v))
-        for k, v in response.plan.params.items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool)
+def _slider_updates_for_keys(
+    plan_part: str,
+    plan_params: dict[str, Any],
+    keys: list[str],
+    selected_label: str,
+) -> tuple[list[str], list[Any], Any]:
+    active = [
+        (k, float(plan_params[k]))
+        for k in keys
+        if k in plan_params and isinstance(plan_params[k], (int, float)) and not isinstance(plan_params[k], bool)
     ][:MAX_PARAM_SLIDERS]
-    keys = [k for k, _ in items]
+    active_keys = [k for k, _ in active]
     updates: list[Any] = []
     for idx in range(MAX_PARAM_SLIDERS):
-        if idx < len(items):
-            key, val = items[idx]
-            lo, hi, step = _param_range(part, key, val)
+        if idx < len(active):
+            key, val = active[idx]
+            lo, hi, step = _param_range(plan_part, key, val)
             lo = min(lo, val)
             hi = max(hi, val)
             updates.append(
@@ -338,13 +325,23 @@ def _param_slider_updates(response: AgentResponse) -> tuple[list[str], list[Any]
             )
         else:
             updates.append(gr.update(visible=False))
-    hint = f"当前零件 `{part}` 共 {len(keys)} 个可调参数；修改后点击下方按钮，将跳过 LLM 直接重编译并校验。"
-    return (
-        keys,
-        updates,
-        gr.update(value=hint, visible=True),
-        gr.update(interactive=True, visible=True),
-    )
+    if not active_keys:
+        hint = "该部件暂无可调数值参数；请选择其他部件或「整体模型」。"
+    else:
+        hint = f"当前选中：**{selected_label}**（拖动滑条松手后自动实时重建，共 {len(active_keys)} 项）"
+    return active_keys, updates, gr.update(value=hint)
+
+
+def _parts_dataframe_rows(parts: list[dict[str, Any]]) -> list[list[str]]:
+    return [
+        [
+            str(p["name"]),
+            str(p["kind"]),
+            str(p["op"]),
+            ", ".join(p["params"][:5]) + ("…" if len(p["params"]) > 5 else ""),
+        ]
+        for p in parts
+    ]
 
 
 def _read_model_py(path: str | None) -> str:
@@ -354,35 +351,71 @@ def _read_model_py(path: str | None) -> str:
     return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
 
 
-def _patch(response: AgentResponse, session: AgentSession, history: list[dict[str, Any]]):
+def _patch(
+    response: AgentResponse,
+    session: AgentSession,
+    history: list[dict[str, Any]],
+    selected_part_id: str = "__all__",
+):
     artifacts = response.artifacts
-    model_value = gr.update(value=artifacts.stl) if artifacts.stl else gr.update()
+    metrics = _read_metrics(artifacts.log_dir)
+    parts = extract_model_parts(response.plan, metrics)
+
+    selected = next((p for p in parts if p["id"] == selected_part_id), None)
+    if selected is None and parts:
+        selected = parts[0]
+        selected_part_id = selected["id"]
+
+    if response.plan and selected:
+        active_keys, slider_updates, param_hint_upd = _slider_updates_for_keys(
+            response.plan.part,
+            response.plan.params,
+            selected["params"],
+            selected["name"],
+        )
+    else:
+        active_keys = []
+        slider_updates = [gr.update(visible=False) for _ in range(MAX_PARAM_SLIDERS)]
+        param_hint_upd = gr.update(value="生成模型后，可在左侧模型表选中任意部件并实时调节参数。")
+
+    preview_stl = (selected.get("stl") if selected else None) or artifacts.stl
+    model_value = gr.update(value=preview_stl) if preview_stl else gr.update()
+    show_full_btn = gr.update(visible=bool(selected and selected.get("stl") and artifacts.stl))
+
     has_after = bool(artifacts.viewport_after)
     has_before = bool(artifacts.viewport_before)
-    compare_row = gr.update(visible=has_after or has_before)
+    compare_acc = gr.update(visible=has_after or has_before)
     before_value = gr.update(value=artifacts.viewport_before, visible=has_before)
     after_value = gr.update(value=artifacts.viewport_after, visible=has_after)
 
-    validation_value = response.validation.model_dump() if response.validation else None
-    plan_value = response.plan.model_dump() if response.plan else None
-    keys, slider_updates, param_hint_upd, apply_btn_upd = _param_slider_updates(response)
+    table_rows = _parts_dataframe_rows(parts)
+    independent_count = sum(1 for p in parts if p["kind"] == "独立实体")
+    parts_summary = (
+        f"检测到 **{independent_count} 个独立实体**（非单一整体），点击行可单独预览与调参："
+        if independent_count > 1
+        else "点击任意部件/特征行，右侧参数表将联动筛选并支持实时拖拽更新："
+    ) if parts else "生成模型后显示部件与特征结构。"
 
     return (
         "",
         history,
         session,
-        keys,
+        parts,
+        active_keys,
+        selected_part_id,
         model_value,
-        compare_row,
+        show_full_btn,
+        gr.update(value=table_rows),
+        parts_summary,
+        param_hint_upd,
+        *slider_updates,
+        compare_acc,
         before_value,
         after_value,
         _validation_summary_md(response, session),
         _read_model_py(artifacts.model_py),
-        validation_value,
-        plan_value,
-        param_hint_upd,
-        *slider_updates,
-        apply_btn_upd,
+        response.validation.model_dump() if response.validation else None,
+        response.plan.model_dump() if response.plan else None,
         _status_markdown(response, session),
         gr.update(value=artifacts.step) if artifacts.step else gr.update(),
         gr.update(value=artifacts.stl) if artifacts.stl else gr.update(),
@@ -403,29 +436,95 @@ def chat_fn(message: str, history: list[dict[str, Any]] | None, session_id: str 
     session, session_id = _session_for(session_id)
     response = session.handle(message)
     history = _append_history(history, message, _assistant_text(response))
-    outputs = _patch(response, session, history)
+    outputs = _patch(response, session, history, selected_part_id="__all__")
     return (outputs[0], outputs[1], session_id, *outputs[3:])
 
 
-def apply_dynamic_params_fn(
+def live_param_fn(
     param_keys: list[str] | None,
     *rest,
 ):
-    *slider_vals, history, session_id = rest
+    *slider_vals, selected_part_id, history, session_id = rest
     session, session_id = _session_for(session_id)
+    if session.plan is None:
+        return (gr.update(),) * (22 + MAX_PARAM_SLIDERS)
     keys = list(param_keys or [])
     if not keys:
-        raise gr.Error("当前没有可修改的模型参数。")
+        return (gr.update(),) * (22 + MAX_PARAM_SLIDERS)
     patch = {
         key: float(slider_vals[idx])
         for idx, key in enumerate(keys)
         if idx < len(slider_vals) and slider_vals[idx] is not None
     }
-    response = session.apply_params(patch, note="Gradio 参数微调")
-    user_text = "参数微调：" + ", ".join(f"{k}={v:g}" for k, v in patch.items())
+    # Skip redundant rebuild when values have not changed.
+    if all(abs(float(session.plan.params.get(k, 0.0)) - v) < 1e-6 for k, v in patch.items()):
+        return (gr.update(),) * (22 + MAX_PARAM_SLIDERS)
+    response = session.apply_params(patch, note="实时参数调整")
+    user_text = "实时调参：" + ", ".join(f"{k}={v:g}" for k, v in patch.items())
     history = _append_history(history, user_text, _assistant_text(response))
-    outputs = _patch(response, session, history)
+    outputs = _patch(response, session, history, selected_part_id=selected_part_id or "__all__")
     return (outputs[0], outputs[1], session_id, *outputs[3:])
+
+
+def select_part_fn(
+    parts: list[dict[str, Any]] | None,
+    session_id: str | None,
+    evt: gr.SelectData,
+):
+    parts = list(parts or [])
+    if not parts or not session_id or session_id not in SESSIONS:
+        return (gr.update(),) * (5 + MAX_PARAM_SLIDERS)
+    session = SESSIONS[session_id]
+    if session.plan is None:
+        return (gr.update(),) * (5 + MAX_PARAM_SLIDERS)
+
+    row_idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else int(evt.index)
+    if not (0 <= row_idx < len(parts)):
+        return (gr.update(),) * (5 + MAX_PARAM_SLIDERS)
+
+    selected = parts[row_idx]
+    active_keys, slider_updates, param_hint_upd = _slider_updates_for_keys(
+        session.plan.part,
+        session.plan.params,
+        selected["params"],
+        selected["name"],
+    )
+    full_stl = session.last_artifacts.stl
+    preview_stl = selected.get("stl") or full_stl
+    model_upd = gr.update(value=preview_stl) if preview_stl else gr.update()
+    show_full_upd = gr.update(visible=bool(selected.get("stl") and full_stl))
+    return (
+        active_keys,
+        selected["id"],
+        model_upd,
+        show_full_upd,
+        param_hint_upd,
+        *slider_updates,
+    )
+
+
+def show_full_model_fn(parts: list[dict[str, Any]] | None, session_id: str | None):
+    if not session_id or session_id not in SESSIONS:
+        return (gr.update(),) * (5 + MAX_PARAM_SLIDERS)
+    session = SESSIONS[session_id]
+    parts = list(parts or [])
+    if not parts or session.plan is None:
+        return (gr.update(),) * (5 + MAX_PARAM_SLIDERS)
+    root = parts[0]
+    active_keys, slider_updates, param_hint_upd = _slider_updates_for_keys(
+        session.plan.part,
+        session.plan.params,
+        root["params"],
+        root["name"],
+    )
+    return (
+        active_keys,
+        "__all__",
+        gr.update(value=session.last_artifacts.stl) if session.last_artifacts.stl else gr.update(),
+        gr.update(visible=False),
+        param_hint_upd,
+        *slider_updates,
+    )
 
 
 # -- model configuration -----------------------------------------------------
@@ -534,7 +633,14 @@ def reset_fn(session_id: str | None):
         [],
         None,
         [],
+        [],
+        "__all__",
         gr.update(value=None),
+        gr.update(visible=False),
+        gr.update(value=[]),
+        "生成模型后显示部件与特征结构。",
+        gr.update(value="生成模型后，可在左侧模型表选中任意部件并实时调节参数。"),
+        *hidden_sliders,
         gr.update(visible=False),
         gr.update(value=None, visible=False),
         gr.update(value=None, visible=False),
@@ -542,9 +648,6 @@ def reset_fn(session_id: str | None):
         "",
         None,
         None,
-        gr.update(value="生成模型后，这里会自动显示该零件的全部可调参数。", visible=True),
-        *hidden_sliders,
-        gr.update(interactive=False, visible=False),
         f"**模式**：`{_llm_label(ACTIVE_SETTINGS)}` ｜ 就绪，输入需求开始建模。",
         None,
         None,
@@ -557,66 +660,35 @@ def build_demo() -> gr.Blocks:
         topbar = gr.HTML(_topbar_html(ACTIVE_SETTINGS))
 
         with gr.Row(equal_height=False):
-            with gr.Column(scale=5, elem_classes="cg-panel"):
-                chatbot = gr.Chatbot(
-                    label="对话",
-                    height=540,
-                    layout="bubble",
-                    show_label=False,
-                    placeholder="描述零件类型与关键尺寸（如：带 20 齿和轮毂的直齿轮、渐变壁厚马克杯、倒角六角螺母）。",
-                    elem_classes="cg-chat",
-                )
-                with gr.Row():
-                    msg = gr.Textbox(
-                        show_label=False,
-                        placeholder="输入建模需求，Enter 发送；生成后可直接对话改参或加特征",
-                        scale=5,
-                    )
-                    send = gr.Button("发送", variant="primary", scale=1, elem_classes="cg-primary")
-                with gr.Row():
-                    status = gr.Markdown(
-                        f"**模式**：`{_llm_label(ACTIVE_SETTINGS)}` ｜ 就绪，输入需求开始建模。",
-                        elem_classes="cg-status",
-                        scale=5,
-                    )
-                    reset = gr.Button("✨ 新会话", size="sm", scale=1)
-
-            with gr.Column(scale=6, elem_classes="cg-panel"):
+            # Left column: dialogue + secondary tabs (validation, export, model settings)
+            with gr.Column(scale=4, elem_classes="cg-panel"):
                 with gr.Tabs():
-                    with gr.Tab("🧊 3D 预览"):
-                        model3d = gr.Model3D(
-                            label="STL 实时交互预览",
-                            height=480,
-                            clear_color=(0.95, 0.96, 0.99, 1.0),
+                    with gr.Tab("💬 对话建模"):
+                        chatbot = gr.Chatbot(
+                            label="对话",
+                            height=460,
+                            layout="bubble",
+                            show_label=False,
+                            placeholder="描述零件或组合件需求（如：带 20 齿和轮毂的直齿轮、带盖子的马克杯、倒角六角螺母）。",
+                            elem_classes="cg-chat",
                         )
-                        with gr.Row(visible=False) as compare_row:
-                            before_image = gr.Image(
-                                label="修改前渲染", type="filepath", height=210, visible=False
+                        with gr.Row():
+                            msg = gr.Textbox(
+                                show_label=False,
+                                placeholder="输入需求，Enter 发送；右侧模型表与参数表始终联动",
+                                scale=5,
                             )
-                            after_image = gr.Image(
-                                label="当前渲染", type="filepath", height=210, visible=False
+                            send = gr.Button("发送", variant="primary", scale=1, elem_classes="cg-primary")
+                        with gr.Row():
+                            status = gr.Markdown(
+                                f"**模式**：`{_llm_label(ACTIVE_SETTINGS)}` ｜ 就绪，输入需求开始建模。",
+                                elem_classes="cg-status",
+                                scale=5,
                             )
-
-                    with gr.Tab("🎛️ 参数微调"):
-                        param_hint = gr.Markdown(
-                            "生成模型后，这里会自动显示该零件的全部可调参数。"
-                        )
-                        param_sliders = [
-                            gr.Slider(0, 100, value=10, step=1, label=f"param_{i}", visible=False)
-                            for i in range(MAX_PARAM_SLIDERS)
-                        ]
-                        apply_params_btn = gr.Button(
-                            "应用参数（跳过 LLM 快速重建）",
-                            variant="primary",
-                            interactive=False,
-                            visible=False,
-                            elem_classes="cg-primary",
-                        )
+                            reset = gr.Button("✨ 新会话", size="sm", scale=1)
 
                     with gr.Tab("📋 校验与代码"):
-                        validation_md = gr.Markdown(
-                            "尚未运行建模校验。", elem_classes="cg-table"
-                        )
+                        validation_md = gr.Markdown("尚未运行建模校验。", elem_classes="cg-table")
                         model_code = gr.Code(
                             label="生成的 model.py", language="python", interactive=False
                         )
@@ -632,7 +704,7 @@ def build_demo() -> gr.Blocks:
                     with gr.Tab("⚙️ 模型"):
                         gr.Markdown(
                             "支持 **DeepSeek / OpenAI / 智谱 GLM / 通义千问 / Kimi / 本地 Ollama** "
-                            "及任意 OpenAI 兼容端点。切换后点 **应用模型**，当前会话立即生效，密钥不落盘。"
+                            "及任意 OpenAI 兼容端点。切换后点 **应用模型** 立即生效。"
                         )
                         provider_dd = gr.Dropdown(
                             choices=providers.choices(),
@@ -645,7 +717,6 @@ def build_demo() -> gr.Blocks:
                             value=ACTIVE_SETTINGS.model,
                             label="模型",
                             allow_custom_value=True,
-                            info="下拉选择预设，或直接输入模型 ID",
                         )
                         with gr.Row():
                             api_key_tb = gr.Textbox(
@@ -675,24 +746,72 @@ def build_demo() -> gr.Blocks:
                             elem_classes="cg-model-hint",
                         )
 
+            # Right column: ALWAYS-VISIBLE 3D Model + Model Component Table + Live Parameter Sliders
+            with gr.Column(scale=7, elem_classes="cg-panel"):
+                with gr.Row():
+                    gr.Markdown('<div class="cg-section-title">🧊 3D 实时视图</div>', scale=5)
+                    show_full_btn = gr.Button("查看整体模型", size="sm", visible=False, scale=1)
+                model3d = gr.Model3D(
+                    show_label=False,
+                    height=380,
+                    clear_color=(0.95, 0.96, 0.99, 1.0),
+                )
+                with gr.Row():
+                    with gr.Column(scale=5):
+                        gr.Markdown('<div class="cg-section-title">🧩 模型部件表</div>')
+                        parts_hint = gr.Markdown("生成模型后显示部件与特征结构。")
+                        parts_table = gr.Dataframe(
+                            headers=["部件", "类型", "操作", "关联参数"],
+                            datatype=["str", "str", "str", "str"],
+                            value=[],
+                            interactive=False,
+                            wrap=True,
+                            max_height=260,
+                        )
+                    with gr.Column(scale=6):
+                        gr.Markdown('<div class="cg-section-title">🎛️ 实时参数表</div>')
+                        param_hint = gr.Markdown(
+                            "生成模型后，可在左侧模型表选中任意部件并实时调节参数。"
+                        )
+                        param_sliders = [
+                            gr.Slider(0, 100, value=10, step=1, label=f"param_{i}", visible=False)
+                            for i in range(MAX_PARAM_SLIDERS)
+                        ]
+
+                with gr.Accordion("渲染截图与前后对比", open=False, visible=False) as compare_acc:
+                    with gr.Row():
+                        before_image = gr.Image(
+                            label="修改前渲染", type="filepath", height=200, visible=False
+                        )
+                        after_image = gr.Image(
+                            label="当前渲染", type="filepath", height=200, visible=False
+                        )
+
         session_state = gr.State(None)
+        parts_state = gr.State([])
         param_keys_state = gr.State([])
+        selected_part_state = gr.State("__all__")
+
         outputs = [
             msg,
             chatbot,
             session_state,
+            parts_state,
             param_keys_state,
+            selected_part_state,
             model3d,
-            compare_row,
+            show_full_btn,
+            parts_table,
+            parts_hint,
+            param_hint,
+            *param_sliders,
+            compare_acc,
             before_image,
             after_image,
             validation_md,
             model_code,
             validation_json,
             plan_json,
-            param_hint,
-            *param_sliders,
-            apply_params_btn,
             status,
             step_file,
             stl_file,
@@ -700,12 +819,33 @@ def build_demo() -> gr.Blocks:
         ]
         send.click(chat_fn, inputs=[msg, chatbot, session_state], outputs=outputs)
         msg.submit(chat_fn, inputs=[msg, chatbot, session_state], outputs=outputs)
-        apply_params_btn.click(
-            apply_dynamic_params_fn,
-            inputs=[param_keys_state, *param_sliders, chatbot, session_state],
-            outputs=outputs,
-        )
         reset.click(reset_fn, inputs=[session_state], outputs=outputs)
+
+        select_outputs = [
+            param_keys_state,
+            selected_part_state,
+            model3d,
+            show_full_btn,
+            param_hint,
+            *param_sliders,
+        ]
+        parts_table.select(
+            select_part_fn,
+            inputs=[parts_state, session_state],
+            outputs=select_outputs,
+        )
+        show_full_btn.click(
+            show_full_model_fn,
+            inputs=[parts_state, session_state],
+            outputs=select_outputs,
+        )
+
+        for slider in param_sliders:
+            slider.release(
+                live_param_fn,
+                inputs=[param_keys_state, *param_sliders, selected_part_state, chatbot, session_state],
+                outputs=outputs,
+            )
 
         provider_dd.change(
             provider_change_fn,

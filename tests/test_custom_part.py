@@ -2,7 +2,7 @@ import json
 
 from cadagent.config import PROJECT_ROOT, Settings
 from cadagent.llm import LLMClient, LLMResult
-from cadagent.orchestrator import AgentSession
+from cadagent.orchestrator import AgentSession, extract_model_parts
 
 
 class ScriptedLLM(LLMClient):
@@ -248,3 +248,68 @@ def test_known_part_preserves_custom_llm_feature_graph_and_repairs(tmp_path):
     assert [f.op for f in resp.plan.features] == [
         "cylinder", "cylinder", "cylinder", "radial_pattern", "cut", "chamfer"
     ]
+
+
+def test_compound_multi_part_export_and_model_table(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    cup_with_lid = {
+        "part": "cup_with_lid",
+        "summary": "带分离盖子的圆杯",
+        "params": {"R": 30, "H": 80, "wall": 3, "lid_h": 8, "lid_gap": 15},
+        "features": [
+            {"id": "cup_raw", "op": "cylinder", "args": {"radius": "$R", "height": "$H"}},
+            {
+                "id": "cup_body",
+                "op": "shell",
+                "target": "cup_raw",
+                "args": {"thickness": "$wall", "open_faces": "top"},
+                "note": "杯身",
+            },
+            {
+                "id": "lid",
+                "op": "cylinder",
+                "args": {
+                    "radius": "=R + 2",
+                    "height": "$lid_h",
+                    "bottom_face_center": [0, 0, "=H + lid_gap"],
+                },
+                "note": "独立杯盖",
+            },
+            {"id": "asm", "op": "compound", "inputs": ["cup_body", "lid"]},
+        ],
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "volume_positive", "kind": "geometry", "expected": True},
+            {"id": "solid_count", "kind": "geometry", "expected": 2},
+        ],
+    }
+    llm = ScriptedLLM(
+        {
+            "clarify": {
+                "updates": {"part_type": {"value": "cup_with_lid", "source": "user", "status": "confirmed"}},
+                "questions": [],
+                "message": "ok",
+                "ready_to_plan": True,
+            },
+            "plan": cup_with_lid,
+            "repair": cup_with_lid,
+        }
+    )
+    session = AgentSession(settings=settings, llm=llm)
+    resp = session.handle("做一个带分离盖子的圆杯")
+    assert resp.status.value == "model_ready", resp.message
+    assert resp.validation is not None and resp.validation.passed
+
+    metrics = json.loads((tmp_path / "runs" / session.session_id / f"v{resp.version}" / "metrics.json").read_text(encoding="utf-8"))
+    parts = extract_model_parts(resp.plan, metrics)
+    by_id = {p["id"]: p for p in parts}
+    assert by_id["cup_body"]["kind"] == "独立实体"
+    assert by_id["lid"]["kind"] == "独立实体"
+    assert by_id["cup_body"]["stl"] and by_id["lid"]["stl"]
+    assert "lid_h" in by_id["lid"]["params"]
+    assert "wall" in by_id["cup_body"]["params"]

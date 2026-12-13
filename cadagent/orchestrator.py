@@ -216,6 +216,129 @@ def parse_modification(
     return patch or None
 
 
+def _collect_expr_params(value: Any, valid_params: set[str], out: list[str]) -> None:
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("$"):
+            name = text[1:]
+            if name in valid_params and name not in out:
+                out.append(name)
+        elif text.startswith("="):
+            for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text[1:]):
+                if tok in valid_params and tok not in out:
+                    out.append(tok)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_expr_params(item, valid_params, out)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_expr_params(item, valid_params, out)
+
+
+def extract_model_parts(
+    plan: ModelPlan | None,
+    metrics: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a structured component/feature table for the frontend.
+
+    When a model has multiple disconnected solids (``compound`` / ``metrics['parts']``),
+    each independent solid is listed first as ``独立实体`` with its own STL path and
+    dependent parameters; key sub-features are also listed so selecting any row
+    filters the live parameter panel.
+    """
+    if plan is None:
+        return []
+    numeric_params = [
+        k
+        for k, v in plan.params.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    valid_set = set(numeric_params)
+    rows: list[dict[str, Any]] = [
+        {
+            "id": "__all__",
+            "name": f"整体模型 ({plan.part})",
+            "kind": "整体",
+            "op": "-",
+            "note": plan.summary or plan.part,
+            "params": list(numeric_params),
+            "stl": None,
+        }
+    ]
+
+    by_id = {
+        (f.id.strip() or f"f{i}"): f
+        for i, f in enumerate(plan.features)
+    }
+
+    def subtree_params(fid: str, seen: set[str] | None = None) -> list[str]:
+        seen = seen if seen is not None else set()
+        if fid in seen or fid not in by_id:
+            return []
+        seen.add(fid)
+        feat = by_id[fid]
+        found: list[str] = []
+        _collect_expr_params(feat.args, valid_set, found)
+        if feat.when:
+            _collect_expr_params("=" + feat.when, valid_set, found)
+        if feat.target:
+            for p in subtree_params(feat.target, seen):
+                if p not in found:
+                    found.append(p)
+        for inp in feat.inputs:
+            for p in subtree_params(inp, seen):
+                if p not in found:
+                    found.append(p)
+        return found
+
+    independent_parts = (metrics or {}).get("parts") or []
+    listed_ids: set[str] = set()
+    for pinfo in independent_parts:
+        pid = str(pinfo.get("id", ""))
+        if not pid:
+            continue
+        feat = by_id.get(pid)
+        params = subtree_params(pid) or list(numeric_params)
+        rows.append(
+            {
+                "id": pid,
+                "name": pid,
+                "kind": "独立实体",
+                "op": feat.op if feat else "solid",
+                "note": (feat.note if feat and feat.note else "独立部件")
+                + (f" (V={pinfo['volume']:.0f})" if isinstance(pinfo.get("volume"), (int, float)) else ""),
+                "params": params,
+                "stl": pinfo.get("stl"),
+            }
+        )
+        listed_ids.add(pid)
+
+    for i, feat in enumerate(plan.features):
+        fid = feat.id.strip() or f"f{i}"
+        if fid in listed_ids or feat.op == "compound":
+            continue
+        direct_params: list[str] = []
+        _collect_expr_params(feat.args, valid_set, direct_params)
+        if feat.when:
+            _collect_expr_params("=" + feat.when, valid_set, direct_params)
+        # For boolean/finishing nodes without direct args, fall back to subtree params.
+        params = direct_params or subtree_params(fid)
+        if not params:
+            continue
+        rows.append(
+            {
+                "id": fid,
+                "name": fid,
+                "kind": "子特征",
+                "op": feat.op,
+                "note": feat.note or feat.op,
+                "params": params,
+                "stl": None,
+            }
+        )
+    return rows
+
+
 class AgentSession:
     def __init__(
         self,

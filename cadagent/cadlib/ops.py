@@ -134,13 +134,29 @@ def cut_scroll_slot(
     return _largest(sca.cut_rsolid(shape, slot))
 
 
-def export_model(shape, out_dir: str | Path = ".", meta: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Export STEP/STL/PNG and write independent STEP inspection metrics."""
-    if isinstance(shape, (list, tuple)):
-        flat = _flatten_shapes(shape)
-        if not flat:
-            raise ValueError("export_model received an empty shape list")
-        shape = flat[0] if len(flat) == 1 else union(*flat)
+def _export_stl_solids(solids: list[Any], stl_path: Path) -> None:
+    if len(solids) == 1:
+        export_stl_shape(solids[0].wrapped, str(stl_path))
+        return
+    asm = sca.make_assembly_rassembly("model_asm", "multi_part")
+    placement = sca.identity_placement_rplacement()
+    for idx, solid in enumerate(solids):
+        part = sca.make_part_rpart(f"part_{idx}", solid, name=f"part_{idx}")
+        asm = sca.add_component_rassembly(asm, part, f"part_{idx}", placement)
+    comp = sca.make_compound_from_assembly_rcompound(asm)
+    export_stl_shape(comp.wrapped, str(stl_path))
+
+
+def export_model(
+    shape,
+    out_dir: str | Path = ".",
+    meta: dict[str, Any] | None = None,
+    parts: list[tuple[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Export STEP/STL/PNG (single solid or multi-part compound) and STEP metrics."""
+    solids = _flatten_shapes([shape]) if isinstance(shape, (list, tuple)) else [shape]
+    if not solids:
+        raise ValueError("export_model received an empty shape list")
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -148,9 +164,37 @@ def export_model(shape, out_dir: str | Path = ".", meta: dict[str, Any] | None =
     stl_path = out / "model.stl"
     png_path = out / "viewport.png"
 
-    export_step_shapes([shape.wrapped], str(step_path))
-    export_stl_shape(shape.wrapped, str(stl_path))
-    sca.render_screenshot_rpath(shape, str(png_path), image_size=(1100, 760))
+    export_step_shapes([s.wrapped for s in solids], str(step_path))
+    _export_stl_solids(solids, stl_path)
+    sca.render_screenshot_rpath(
+        solids[0] if len(solids) == 1 else solids,
+        str(png_path),
+        image_size=(1100, 760),
+    )
+
+    parts_info: list[dict[str, Any]] = []
+    named_parts: list[tuple[str, Any]] = []
+    if parts:
+        for pid, pshape in parts:
+            for j, sub in enumerate(_flatten_shapes([pshape])):
+                label = pid if j == 0 else f"{pid}_{j + 1}"
+                named_parts.append((label, sub))
+    elif len(solids) > 1:
+        named_parts = [(f"part_{i + 1}", s) for i, s in enumerate(solids)]
+
+    if named_parts and (len(named_parts) > 1 or len(solids) > 1):
+        parts_dir = out / "parts"
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        for pid, sub in named_parts:
+            sub_stl = parts_dir / f"{pid}.stl"
+            export_stl_shape(sub.wrapped, str(sub_stl))
+            parts_info.append(
+                {
+                    "id": pid,
+                    "stl": str(sub_stl),
+                    "volume": float(sub.get_volume()),
+                }
+            )
 
     inspection = inspect_step_rbrepinspection(str(step_path))
     p = meta or {}
@@ -160,6 +204,7 @@ def export_model(shape, out_dir: str | Path = ".", meta: dict[str, Any] | None =
         "surface_area": float(inspection.surface_area),
         "bbox": [float(v) for v in inspection.bounding_box],
         "counts": inspection.counts,
+        "parts": parts_info,
         "angle": p["angle"] if "angle" in p else p.get("support_angle"),
         "notch_w": p["notch_w"] if "notch_w" in p else p.get("notch_width"),
         "params": p,
@@ -461,6 +506,14 @@ def intersect(*shapes):
     return _largest(sca.intersect_rsolid(*flat))
 
 
+def compound(*shapes):
+    """Combine multiple disconnected or independent solids without boolean union."""
+    flat = _flatten_shapes(shapes)
+    if not flat:
+        raise ValueError("compound requires at least one shape")
+    return flat[0] if len(flat) == 1 else flat
+
+
 def translate(shape, vector):
     v = _vec(vector)
     return _apply_to_shape(lambda s: sca.translate_shape(s, v), shape)
@@ -556,6 +609,7 @@ GENERIC_INPUT_MODE: dict[str, str] = {
     "union": "inputs",
     "cut": "inputs",
     "intersect": "inputs",
+    "compound": "inputs",
 }
 
 GENERIC_OPS: dict[str, Callable[..., Any]] = {
@@ -581,6 +635,7 @@ GENERIC_OPS: dict[str, Callable[..., Any]] = {
     "union": union,
     "cut": cut,
     "intersect": intersect,
+    "compound": compound,
 }
 
 OPS: dict[str, OpSpec] = {

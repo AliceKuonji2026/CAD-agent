@@ -12,8 +12,8 @@
 | STEP 存在且非空 | 是 | — | 进程层 |
 | solid_valid | true | — | STEP 独立检查 |
 | volume_positive | true | — | STEP 独立检查 |
-| bbox_x（支架宽） | 120 mm | ±0.5 mm | STEP 独立测量 |
-| bbox_z（总高） | 76 mm | ±0.5 mm | STEP 独立测量 |
+| bbox_x（支架宽） | 由 ModelPlan 参数决定 | ±0.5 mm | STEP 独立测量 + plan 自检 |
+| bbox_z（总高） | base_t + support_h | ±0.5 mm | STEP 独立测量 + plan 自检 |
 | support_angle | 70° | ±2° | 建模脚本自报，STL/STEP 交叉检查 |
 | notch_width | 20 mm | ±0.5 mm | 建模脚本自报 |
 

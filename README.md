@@ -3,30 +3,40 @@
 基于 SimpleCADAPI（SCA）的自然语言 CAD 建模智能体。当前版本已经可以离线跑通
 **需求澄清 → 规划 → 生成参数化脚本 → 受限执行 → STEP/STL/截图 → 三维校验 → 多轮参数修改** 的最小闭环。
 
+Phase 1 已把几何层从“零件宏”迁移为**通用 FeatureGraph**：
+
+- 通用操作：`box` / `cylinder` / `sphere` / `cone` / `extrude_polyline` /
+  `extrude_rectangle` / `revolve_polyline` / `union` / `cut` /
+  `translate` / `rotate` / `scale`；
+- 新零件只需组合这些特征，不再新增 `xxx_body()` 宏；
+- 当前示例：手机支架、鼠标、L 型支架、法兰盘、开口收纳盒；
+- `phone_stand` / `mouse` 的澄清与参数编辑逻辑保留，但编译时也走通用特征图。
+
 ## 项目流程
 
-**LLM 只负责把用户的话变成一张 JSON 配方；你的代码把配方翻译成 `model.py`，在子进程里让 SCA 画图，再量尺寸；不合格就回去改配方。**
+**LLM 只负责把用户的话变成一张 JSON 特征图；你的代码把它翻译成 `model.py`，在子进程里让 SCA 画图，再量尺寸；不合格就回去改特征图。**
 
 ```text
 用户的话
   ↓  LLM（只填 JSON，不直接画图）
-ModelPlan（抽象数据 参数表 + 步骤）
-  ↓  compiler.py(编译)
+FeatureGraph（params + features + checks）
+  ↓  compiler.py（拓扑排序 + 参数引用/表达式）
 model.py
   ↓  sandbox（子进程 + 超时）
 SCA 画图 → STEP / PNG
   ↓  validator
-通过 / 不通过 → 让 LLM 改配方重来
+通过 / 不通过 → 让 LLM 改特征图重来
 ```
 
 | 项目里的东西 | 你熟悉的概念 |
 |---|---|
-| `ModelPlan` | AST / 中间表示（IR） |
-| `compiler.py` | 编译器：IR → Python |
+| `ModelPlan` / `FeatureGraph` | AST / 中间表示（IR） |
+| `compiler.py` | 编译器：特征图 → Python |
+| `feature_graphs.py` | 可复用的特征图示例 / 旧零件迁移 |
 | `sandbox.py` | `subprocess` + timeout |
 | `validator.py` | autograder：跑完检查输出 |
 | `orchestrator.py` | 状态机 / 控制流 |
-| `cadlib/ops.py` | 把库函数封装成几个工具 |
+| `cadlib/ops.py` | 通用几何操作封装 |
 | SCA | 真正画 3D 模型的库 |
 
 ## 当前环境
@@ -36,6 +46,7 @@ SCA 画图 → STEP / PNG
 | Python | 3.12.16（conda env `cadagent`） |
 | simplecadapi | 2.3.0.post1 |
 | pydantic | 2.14.4 |
+| Gradio | 6.x（可选，网页前端） |
 | 平台 | WSL2 / Linux 已验证；PyPI 提供 `cp312-win_amd64` wheel，Windows 原生也可运行 |
 
 Windows 和 WSL 都能跑；代码使用 `pathlib`，不依赖特定系统。
@@ -49,12 +60,16 @@ cd cad-agent
 # Windows（Git Bash / PowerShell）
 py -3.12 -m venv .venv
 source .venv/Scripts/activate        # PowerShell: .venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[ui,dev]"
 
 # 验证
 python -m cadagent.cli check-llm
 python -m cadagent.cli demo
 python -m pytest -q
+
+# 启动网页前端
+python app.py
+# 浏览器打开 http://127.0.0.1:7860
 ```
 
 安装后也可以用 console script：
@@ -62,7 +77,27 @@ python -m pytest -q
 ```bash
 cad-agent demo
 cad-agent chat
+cad-agent-ui          # 网页前端
 ```
+
+## 网页前端（Gradio）
+
+```bash
+python app.py
+# 或
+cad-agent-ui
+```
+
+浏览器打开 `http://127.0.0.1:7860`。当前前端支持：
+
+- **对话**：左侧聊天，走 `AgentSession.handle()`；
+- **实时 3D 预览**：右侧 `Model3D` 直接加载 `model.stl`，可旋转/缩放；
+- **参数修改**：支架（角度/底座宽/支撑高/托唇高/缺口宽）和鼠标（长度/宽度/高度/滚轮槽宽）滑条，点应用后确定性重跑，不经过 LLM；
+- **前后对比**：修改前/修改后截图并排；
+- **校验与计划**：查看 `ValidationReport` 和 `ModelPlan`；
+- **下载**：STEP、STL 和运行目录。
+
+前端只依赖 `AgentSession` 的两个方法，不直接 import SCA；以后换 Streamlit/React 不会动核心逻辑。
 
 如果 pip 试图从源码编译 SCA，强制用 wheel：
 
@@ -79,7 +114,7 @@ python -m pip install -e ".[dev]"
 python -m cadagent.cli demo
 ```
 
-默认使用 `MockLLM`（离线规则模式），**不需要 API key**。MockLLM 只覆盖手机支架场景和常见中文表达，目的是保证演示可复现；真实泛化需要接大模型并继续调 prompt。
+默认使用 `MockLLM`（离线规则模式），**不需要 API key**。MockLLM 覆盖手机支架、鼠标和常见中文表达，目的是保证演示可复现；真实泛化需要接大模型并继续调 prompt。
 
 ## 输出在哪里
 
@@ -154,6 +189,7 @@ MockLLM 不读 prompt；接真实模型后需要按实际输出继续调 prompt�
 
 ```
 cad-agent/
+├─ app.py                 # Gradio 网页入口
 ├─ cadagent/
 │  ├─ schemas.py          # 5 个契约（Pydantic）
 │  ├─ config.py           # 环境变量 / 版本记录
@@ -164,9 +200,11 @@ cad-agent/
 │  ├─ sandbox.py          # subprocess + timeout + AST 允许列表
 │  ├─ validator.py        # 进程 / 几何 / 需求三层校验
 │  ├─ orchestrator.py     # 状态机与多轮修改
+│  ├─ web.py              # Gradio 聊天 / 参数面板 / 3D 预览
 │  ├─ cases.py            # case 运行器与 metrics
 │  └─ cli.py              # demo / chat / case 入口
 ├─ cases/case01_phone_stand/
+├─ cases/case05_mouse/
 ├─ tests/
 ├─ docs/
 ├─ runs/                  # gitignore
@@ -183,10 +221,19 @@ cad-agent/
 - **受限执行**：独立 `runs/<id>/` 工作目录、60 s 超时、AST 允许列表、最小环境变量
   （不传 API key）。这是“受限执行”，不是安全沙箱，报告中会如实说明。
 
+## Phase 1 重构说明
+
+- `Feature` 增加 `id` / `target` / `inputs` / `when` / `args` 引用能力；
+- `compiler.py` 支持拓扑排序、`$param` 引用、编译期 `=表达式`；
+- `cadlib/ops.py` 增加 12 个通用操作（基础体、拉伸/旋转、布尔、变换）；
+- 新增 `feature_graphs.py`：L 支架、法兰盘、开口盒，以及手机支架/鼠标的通用等价图；
+- 新增 `cases/case06_l_bracket`、`case07_flange_plate`、`case08_open_box`。
+
 ## 当前限制
 
-- MockLLM 只支持手机支架和少量中文表达；其他零件需要真实 LLM + 新 op。
-- 特征操作目前覆盖“侧面轮廓拉伸 + 布尔缺口”，后续可加圆角/阵列。
+- MockLLM 只覆盖 5 类零件；任意新零件需要真实 LLM + 通用特征图。
+- 鼠标仍是“缩放球体 + 平底”的近似模型，不是工业级人机工学曲面。
+- 圆角/倒角/线性/圆周阵列留到 Phase 2；Phase 1 用多个 `cut` 工具或多次布尔实现。
 - 截图来自 SCA 官方渲染，不是自研渲染器。
 - 角度/缺口宽度由建模脚本写入 `metrics.json`，报告里标为“自报值”；`bbox`、`volume`、
   `solid_valid` 由 STEP 独立复测。
@@ -196,7 +243,7 @@ cad-agent/
 | 人 | 负责 |
 |---|---|
 | 组长 | `schemas.py`、`orchestrator.py`、`cadlib/`、`compiler.py`、`sandbox.py`、`validator.py`、集成与答辩 |
-| 组员 | `prompts/`、`cli.py` 的展示层/Streamlit（后续）、`cases/` 的输入与验收条件、`docs/`、演示视频脚本 |
+| 组员 | `cadagent/prompts/`、`cadagent/web.py` / `app.py` 的展示层、`cases/` 的输入与验收条件、`docs/`、演示视频脚本 |
 
 组员不需要改核心代码；先对着 `AgentResponse` 和 `case.json` 工作即可。
 详细接口见 `docs/interface_v0.md`。

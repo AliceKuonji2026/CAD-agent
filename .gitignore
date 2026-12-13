@@ -6,3 +6,6 @@ __pycache__/
 runs/*
 !runs/.gitkeep
 *.egg-info/
+
+.gradio/
+flagged/

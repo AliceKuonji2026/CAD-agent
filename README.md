@@ -12,6 +12,24 @@ Phase 1 已把几何层从“零件宏”迁移为**通用 FeatureGraph**：
 - 当前示例：手机支架、鼠标、L 型支架、法兰盘、开口收纳盒；
 - `phone_stand` / `mouse` 的澄清与参数编辑逻辑保留，但编译时也走通用特征图。
 
+## 一步启动（Windows）
+
+直接双击项目根目录的 **`run.cmd`**。它会：
+
+1. 如果 `.venv` 不存在，自动创建并安装依赖；
+2. 检查 `simplecadapi` / `pydantic` / `gradio`；
+3. 启动网页 UI：<http://127.0.0.1:7860>。
+
+也可以在 PowerShell 里：
+
+```powershell
+cd C:\Users\A\Desktop\cad-agent-project3
+.\run.cmd                # 打开网页 UI
+.\run.cmd demo           # 离线三轮回放
+.\run.cmd test           # 跑全部测试
+.\run.cmd case cases\case07_flange_plate
+```
+
 ## 项目流程
 
 **LLM 只负责把用户的话变成一张 JSON 特征图；你的代码把它翻译成 `model.py`，在子进程里让 SCA 画图，再量尺寸；不合格就回去改特征图。**

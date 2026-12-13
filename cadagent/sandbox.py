@@ -112,9 +112,11 @@ def execute(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_s,
         )
-        returncode, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        returncode, stdout, stderr = proc.returncode, (proc.stdout or ""), (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:
         returncode = -9
         stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""

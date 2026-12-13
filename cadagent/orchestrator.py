@@ -1246,9 +1246,11 @@ class AgentSession:
             )
             report = validate(plan, execution, self.acceptance)
             self.last_validation = report
-            self.last_error_log = "" if report.passed else execution.stderr[-4000:]
-            (run_dir / "stdout.log").write_text(execution.stdout, encoding="utf-8")
-            (run_dir / "stderr.log").write_text(execution.stderr, encoding="utf-8")
+            stdout_text = execution.stdout or ""
+            stderr_text = execution.stderr or ""
+            self.last_error_log = "" if report.passed else stderr_text[-4000:]
+            (run_dir / "stdout.log").write_text(stdout_text, encoding="utf-8")
+            (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
             (run_dir / "validation.json").write_text(
                 report.model_dump_json(indent=2), encoding="utf-8"
             )

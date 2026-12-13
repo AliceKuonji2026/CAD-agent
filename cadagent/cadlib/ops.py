@@ -17,6 +17,7 @@ warnings.filterwarnings("ignore", message=".*marimo.*")
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 import simplecadapi as sca  # noqa: E402
+from simplecadapi import ql  # noqa: E402
 from simplecadapi.inspect.brep import inspect_step_rbrepinspection  # noqa: E402
 from simplecadapi.kernel.ocp_export import export_step_shapes, export_stl_shape  # noqa: E402
 
@@ -135,6 +136,12 @@ def cut_scroll_slot(
 
 def export_model(shape, out_dir: str | Path = ".", meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """Export STEP/STL/PNG and write independent STEP inspection metrics."""
+    if isinstance(shape, (list, tuple)):
+        flat = _flatten_shapes(shape)
+        if not flat:
+            raise ValueError("export_model received an empty shape list")
+        shape = flat[0] if len(flat) == 1 else union(*flat)
+
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     step_path = out / "model.step"
@@ -146,15 +153,16 @@ def export_model(shape, out_dir: str | Path = ".", meta: dict[str, Any] | None =
     sca.render_screenshot_rpath(shape, str(png_path), image_size=(1100, 760))
 
     inspection = inspect_step_rbrepinspection(str(step_path))
+    p = meta or {}
     metrics: dict[str, Any] = {
         "valid": bool(inspection.valid),
         "volume": float(inspection.volume),
         "surface_area": float(inspection.surface_area),
         "bbox": [float(v) for v in inspection.bounding_box],
         "counts": inspection.counts,
-        "angle": (meta or {}).get("angle"),
-        "notch_w": (meta or {}).get("notch_w"),
-        "params": meta or {},
+        "angle": p["angle"] if "angle" in p else p.get("support_angle"),
+        "notch_w": p["notch_w"] if "notch_w" in p else p.get("notch_width"),
+        "params": p,
     }
     (out / "metrics.json").write_text(
         json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -163,17 +171,192 @@ def export_model(shape, out_dir: str | Path = ".", meta: dict[str, Any] | None =
 
 
 # ---------------------------------------------------------------------------
-# Generic feature-graph operations (Phase 1)
+# Generic feature-graph operations
 # ---------------------------------------------------------------------------
-# These are deliberately thin wrappers around SCA primitives.  A new part can
-# be described by composing them in a FeatureGraph instead of adding another
-# part-specific macro below.
+# Thin, composable wrappers around SimpleCADAPI primitives, selectors,
+# patterns, and finishing ops (fillet / chamfer / shell / loft / sweep).
 
 
 def _vec(value) -> tuple[float, float, float]:
     if len(value) != 3:
         raise ValueError(f"expected a 3D vector, got {value!r}")
     return (float(value[0]), float(value[1]), float(value[2]))
+
+
+def _flatten_shapes(shapes) -> list[Any]:
+    out: list[Any] = []
+    for item in shapes:
+        if isinstance(item, (list, tuple)):
+            out.extend(_flatten_shapes(item))
+        elif item is not None:
+            out.append(item)
+    return out
+
+
+def _apply_to_shape(fn: Callable[[Any], Any], shape: Any) -> Any:
+    if isinstance(shape, (list, tuple)):
+        return [_apply_to_shape(fn, item) for item in shape]
+    return fn(shape)
+
+
+def _is_seam_edge(edge) -> bool:
+    faces = edge.get_incident_faces()
+    if len(faces) <= 1:
+        return True
+    return len(faces) == 2 and faces[0].same_topology(faces[1])
+
+
+def _edge_dz_ratio(edge) -> float:
+    length = float(edge.get_length())
+    if length <= 1e-9:
+        return 0.0
+    sz = edge.get_start_vertex().get_coordinates()[2]
+    ez = edge.get_end_vertex().get_coordinates()[2]
+    return abs(ez - sz) / length
+
+
+def _select_edges(solid, selector: Any = "all") -> list[Any]:
+    edges = [edge for edge in ql.edges().resolve(solid) if not _is_seam_edge(edge)]
+    if not edges:
+        raise ValueError("solid has no selectable edges")
+    if selector is None or selector == "all":
+        return edges
+    if isinstance(selector, dict):
+        filtered = edges
+        if "z_min" in selector:
+            z_min = float(selector["z_min"])
+            filtered = [e for e in filtered if e.get_center().z >= z_min - 1e-3]
+        if "z_max" in selector:
+            z_max = float(selector["z_max"])
+            filtered = [e for e in filtered if e.get_center().z <= z_max + 1e-3]
+        if "min_length" in selector:
+            min_len = float(selector["min_length"])
+            filtered = [e for e in filtered if e.get_length() >= min_len]
+        if "orientation" in selector:
+            return _filter_edges_by_name(filtered, str(selector["orientation"]))
+        if not filtered:
+            raise ValueError(f"edge selector {selector!r} matched no edges")
+        return filtered
+    return _filter_edges_by_name(edges, str(selector))
+
+
+def _filter_edges_by_name(edges: list[Any], name: str) -> list[Any]:
+    key = name.strip().lower()
+    if key in {"", "all"}:
+        return edges
+    z_vals = [e.get_center().z for e in edges]
+    z_min, z_max = min(z_vals), max(z_vals)
+    if key == "top":
+        picked = [e for e in edges if abs(e.get_center().z - z_max) <= 0.15 and _edge_dz_ratio(e) <= 0.2]
+        picked = picked or [e for e in edges if abs(e.get_center().z - z_max) <= 0.15]
+    elif key == "bottom":
+        picked = [e for e in edges if abs(e.get_center().z - z_min) <= 0.15 and _edge_dz_ratio(e) <= 0.2]
+        picked = picked or [e for e in edges if abs(e.get_center().z - z_min) <= 0.15]
+    elif key in {"caps", "top_and_bottom"}:
+        picked = [
+            e
+            for e in edges
+            if (abs(e.get_center().z - z_max) <= 0.15 or abs(e.get_center().z - z_min) <= 0.15)
+            and _edge_dz_ratio(e) <= 0.2
+        ]
+    elif key == "vertical":
+        picked = [e for e in edges if _edge_dz_ratio(e) >= 0.85]
+    elif key == "horizontal":
+        picked = [e for e in edges if _edge_dz_ratio(e) <= 0.15]
+    else:
+        raise ValueError(f"unknown edge selector: {name!r}")
+    if not picked:
+        raise ValueError(f"edge selector {name!r} matched no edges")
+    return picked
+
+
+def _select_faces(solid, selector: Any = "top") -> list[Any]:
+    faces = list(ql.faces().resolve(solid))
+    if not faces:
+        raise ValueError("solid has no faces")
+    items = selector if isinstance(selector, (list, tuple)) and not (
+        len(selector) == 3 and all(isinstance(v, (int, float)) for v in selector)
+    ) else [selector]
+
+    picked: list[Any] = []
+    seen: set[int] = set()
+    for item in items:
+        if isinstance(item, (list, tuple)) and len(item) == 3:
+            nx, ny, nz = _vec(item)
+            face = max(faces, key=lambda f: f.get_center().x * nx + f.get_center().y * ny + f.get_center().z * nz)
+        else:
+            key = str(item or "top").strip().lower()
+            axis_fn = {
+                "top": lambda f: f.get_center().z,
+                "bottom": lambda f: -f.get_center().z,
+                "back": lambda f: f.get_center().y,
+                "front": lambda f: -f.get_center().y,
+                "right": lambda f: f.get_center().x,
+                "left": lambda f: -f.get_center().x,
+            }.get(key)
+            if axis_fn is None:
+                raise ValueError(f"unknown face selector: {item!r}")
+            face = max(faces, key=axis_fn)
+        if id(face.wrapped) not in seen and not any(face.same_topology(p) for p in picked):
+            seen.add(id(face.wrapped))
+            picked.append(face)
+    return picked
+
+
+def _infer_normal(points: list[tuple[float, float, float]], fallback=(0.0, 0.0, 1.0)) -> tuple[float, float, float]:
+    if len(points) >= 3:
+        p0, p1, p2 = points[0], points[1], points[2]
+        ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+        nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+        norm = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if norm > 1e-8:
+            return (nx / norm, ny / norm, nz / norm)
+    return fallback
+
+
+def _build_wire(spec: Any, *, default_closed: bool = True, default_normal=(0, 0, 1)):
+    if isinstance(spec, dict):
+        kind = str(spec.get("type", "polyline")).strip().lower()
+        if kind == "circle":
+            return sca.make_circle_rwire(
+                _vec(spec.get("center", (0, 0, 0))),
+                float(spec["radius"]),
+                normal=_vec(spec.get("normal", default_normal)),
+            )
+        if kind == "rectangle":
+            return sca.make_rectangle_rwire(
+                float(spec["width"]),
+                float(spec["height"]),
+                center=_vec(spec.get("center", (0, 0, 0))),
+                normal=_vec(spec.get("normal", default_normal)),
+            )
+        if kind == "spline":
+            pts = [_vec(p) for p in spec["points"]]
+            return sca.make_interpolated_spline_rwire(
+                points=pts,
+                periodic=bool(spec.get("periodic", False)),
+            )
+        if kind == "polyline":
+            pts = [_vec(p) for p in spec["points"]]
+            return sca.make_polyline_rwire(pts, closed=bool(spec.get("closed", default_closed)))
+        raise ValueError(f"unsupported profile/path type: {kind!r}")
+    if isinstance(spec, (list, tuple)):
+        pts = [_vec(p) for p in spec]
+        return sca.make_polyline_rwire(pts, closed=default_closed)
+    raise ValueError(f"expected profile dict or point list, got {spec!r}")
+
+
+def _build_face(spec: Any, *, default_normal=(0, 0, 1)):
+    wire = _build_wire(spec, default_closed=True, default_normal=default_normal)
+    normal = default_normal
+    if isinstance(spec, dict) and "normal" in spec:
+        normal = spec["normal"]
+    elif isinstance(spec, dict) and "points" in spec:
+        normal = _infer_normal([_vec(p) for p in spec["points"]], fallback=_vec(default_normal))
+    elif isinstance(spec, (list, tuple)):
+        normal = _infer_normal([_vec(p) for p in spec], fallback=_vec(default_normal))
+    return sca.make_face_from_wire_rface(wire, normal=_vec(normal))
 
 
 def box(width, height, depth, bottom_face_center=(0, 0, 0)):
@@ -220,6 +403,14 @@ def extrude_rectangle(width, height, distance,
     return sca.extrude_rsolid(face, _vec(direction), float(distance))
 
 
+def extrude_sketch(outer, distance, holes=(), direction=(0, 0, 1), normal=(0, 0, 1)):
+    """Extrude a planar face defined by an outer profile and optional inner hole profiles."""
+    outer_wire = _build_wire(outer, default_closed=True, default_normal=normal)
+    inner_wires = [_build_wire(h, default_closed=True, default_normal=normal) for h in holes]
+    face = sca.make_face_from_wires_rface(outer_wire, inner_wires, normal=_vec(normal))
+    return sca.extrude_rsolid(face, _vec(direction), float(distance))
+
+
 def revolve_polyline(points, angle=360.0, axis=(0, 0, 1),
                      origin=(0, 0, 0), closed=True, normal=(0, 0, 1)):
     wire = sca.make_polyline_rwire([_vec(p) for p in points], closed=closed)
@@ -229,24 +420,115 @@ def revolve_polyline(points, angle=360.0, axis=(0, 0, 1),
     )
 
 
+def loft(profiles, ruled=False):
+    """Loft a solid smoothly through 2+ circle/rectangle/polyline cross-sections."""
+    wires = [_build_wire(p, default_closed=True) for p in profiles]
+    if len(wires) < 2:
+        raise ValueError("loft requires at least 2 profiles")
+    return sca.loft_rsolid(wires, ruled=bool(ruled))
+
+
+def sweep(profile, path, is_frenet=False):
+    """Sweep a 2D profile along a 3D spline or polyline path."""
+    face = _build_face(profile)
+    if isinstance(path, (list, tuple)):
+        path_wire = _build_wire({"type": "spline", "points": path})
+    else:
+        path_wire = _build_wire(path, default_closed=False)
+    return sca.sweep_rsolid(face, path_wire, is_frenet=bool(is_frenet))
+
+
 def union(*shapes):
-    return _largest(sca.union_rsolid(*shapes))
+    flat = _flatten_shapes(shapes)
+    if not flat:
+        raise ValueError("union requires at least one shape")
+    if len(flat) == 1:
+        return flat[0]
+    return _largest(sca.union_rsolid(*flat))
 
 
 def cut(*shapes):
-    return _largest(sca.cut_rsolid(*shapes))
+    flat = _flatten_shapes(shapes)
+    if len(flat) < 2:
+        raise ValueError("cut requires a base shape and at least one tool shape")
+    return _largest(sca.cut_rsolid(*flat))
+
+
+def intersect(*shapes):
+    flat = _flatten_shapes(shapes)
+    if len(flat) < 2:
+        raise ValueError("intersect requires at least two shapes")
+    return _largest(sca.intersect_rsolid(*flat))
 
 
 def translate(shape, vector):
-    return sca.translate_shape(shape, _vec(vector))
+    v = _vec(vector)
+    return _apply_to_shape(lambda s: sca.translate_shape(s, v), shape)
 
 
 def rotate(shape, angle, axis=(0, 0, 1), origin=(0, 0, 0)):
-    return sca.rotate_shape(shape, float(angle), axis=_vec(axis), origin=_vec(origin))
+    ang = float(angle)
+    ax = _vec(axis)
+    orig = _vec(origin)
+    return _apply_to_shape(lambda s: sca.rotate_shape(s, ang, axis=ax, origin=orig), shape)
 
 
 def scale(shape, factors, center=(0, 0, 0)):
-    return sca.scale_rsolid(shape, _vec(factors), center=_vec(center))
+    fac = _vec(factors)
+    ctr = _vec(center)
+    return _apply_to_shape(lambda s: sca.scale_rsolid(s, fac, center=ctr), shape)
+
+
+def mirror(shape, plane_origin=(0, 0, 0), plane_normal=(1, 0, 0)):
+    orig = _vec(plane_origin)
+    norm = _vec(plane_normal)
+    return _apply_to_shape(lambda s: sca.mirror_shape(s, orig, norm), shape)
+
+
+def radial_pattern(shape, count, center=(0, 0, 0), axis=(0, 0, 1), angle=360.0, combine=False):
+    n = int(round(float(count)))
+    if n < 1:
+        raise ValueError(f"radial_pattern count must be >= 1, got {count}")
+    ctr = _vec(center)
+    ax = _vec(axis)
+    ang = float(angle)
+    items: list[Any] = []
+    for base in _flatten_shapes([shape]):
+        items.extend(sca.radial_pattern_rsolidlist(base, ctr, ax, n, ang))
+    return union(*items) if combine else items
+
+
+def linear_pattern(shape, direction, count, spacing, combine=False):
+    n = int(round(float(count)))
+    if n < 1:
+        raise ValueError(f"linear_pattern count must be >= 1, got {count}")
+    vec = _vec(direction)
+    dist = float(spacing)
+    items: list[Any] = []
+    for base in _flatten_shapes([shape]):
+        items.extend(sca.linear_pattern_rsolidlist(base, vec, n, dist))
+    return union(*items) if combine else items
+
+
+def fillet(shape, radius, edges="all"):
+    r = float(radius)
+    if r <= 0:
+        return shape
+    return _apply_to_shape(lambda s: sca.fillet_rsolid(s, _select_edges(s, edges), r), shape)
+
+
+def chamfer(shape, distance, edges="all"):
+    d = float(distance)
+    if d <= 0:
+        return shape
+    return _apply_to_shape(lambda s: sca.chamfer_rsolid(s, _select_edges(s, edges), d), shape)
+
+
+def shell(shape, thickness, open_faces="top"):
+    t = float(thickness)
+    if t <= 0:
+        raise ValueError(f"shell thickness must be > 0, got {thickness}")
+    return _apply_to_shape(lambda s: sca.shell_rsolid(s, _select_faces(s, open_faces), t), shape)
 
 
 # ``none``: creates a shape; ``target``: consumes one shape;
@@ -258,12 +540,22 @@ GENERIC_INPUT_MODE: dict[str, str] = {
     "cone": "none",
     "extrude_polyline": "none",
     "extrude_rectangle": "none",
+    "extrude_sketch": "none",
     "revolve_polyline": "none",
+    "loft": "none",
+    "sweep": "none",
     "translate": "target",
     "rotate": "target",
     "scale": "target",
+    "mirror": "target",
+    "radial_pattern": "target",
+    "linear_pattern": "target",
+    "fillet": "target",
+    "chamfer": "target",
+    "shell": "target",
     "union": "inputs",
     "cut": "inputs",
+    "intersect": "inputs",
 }
 
 GENERIC_OPS: dict[str, Callable[..., Any]] = {
@@ -273,12 +565,22 @@ GENERIC_OPS: dict[str, Callable[..., Any]] = {
     "cone": cone,
     "extrude_polyline": extrude_polyline,
     "extrude_rectangle": extrude_rectangle,
+    "extrude_sketch": extrude_sketch,
     "revolve_polyline": revolve_polyline,
+    "loft": loft,
+    "sweep": sweep,
     "translate": translate,
     "rotate": rotate,
     "scale": scale,
+    "mirror": mirror,
+    "radial_pattern": radial_pattern,
+    "linear_pattern": linear_pattern,
+    "fillet": fillet,
+    "chamfer": chamfer,
+    "shell": shell,
     "union": union,
     "cut": cut,
+    "intersect": intersect,
 }
 
 OPS: dict[str, OpSpec] = {

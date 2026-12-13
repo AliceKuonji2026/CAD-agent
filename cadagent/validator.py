@@ -47,6 +47,11 @@ def _actual_value(check_id: str, inspection: Any, metrics: dict[str, Any]) -> An
         return metrics.get("angle")
     if check_id == "notch_width":
         return metrics.get("notch_w")
+    counts = metrics.get("counts")
+    if isinstance(counts, dict):
+        count_map = {"solid_count": "solid", "face_count": "unique_faces", "edge_count": "unique_edges"}
+        if check_id in count_map and count_map[check_id] in counts:
+            return counts[count_map[check_id]]
     if check_id in metrics:
         return metrics[check_id]
     params = metrics.get("params")

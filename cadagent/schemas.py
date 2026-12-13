@@ -84,7 +84,9 @@ class CheckSpec(BaseModel):
 class ModelPlan(BaseModel):
     part: str = "phone_stand"
     summary: str = ""
-    params: dict[str, float] = Field(default_factory=dict)
+    # Raw LLM output may put "=expression" / "$param" strings here; the
+    # orchestrator resolves them to floats before compiling.
+    params: dict[str, float | str] = Field(default_factory=dict)
     features: list[Feature] = Field(default_factory=list)
     checks: list[CheckSpec] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)

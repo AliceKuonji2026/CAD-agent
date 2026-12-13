@@ -303,7 +303,7 @@ def extract_model_parts(
             {
                 "id": pid,
                 "name": pid,
-                "kind": "独立实体",
+                "kind": "独立部件",
                 "op": feat.op if feat else "solid",
                 "note": (feat.note if feat and feat.note else "独立部件")
                 + (f" (V={pinfo['volume']:.0f})" if isinstance(pinfo.get("volume"), (int, float)) else ""),
@@ -313,23 +313,45 @@ def extract_model_parts(
         )
         listed_ids.add(pid)
 
+    # For multi-body assemblies, only show the overall model + independent parts
+    # (each already aggregates its subtree parameters). For single-solid models,
+    # show only primary physical sub-components (skip boolean/finishing wrappers
+    # and pattern prototypes).
+    if len(independent_parts) > 1:
+        return rows
+
+    pattern_targets = {
+        feat.target
+        for feat in plan.features
+        if feat.op in {"radial_pattern", "linear_pattern"} and feat.target
+    }
+    primary_ops = {
+        "box",
+        "cylinder",
+        "sphere",
+        "cone",
+        "spur_gear",
+        "extrude_polyline",
+        "extrude_rectangle",
+        "extrude_sketch",
+        "revolve_polyline",
+        "loft",
+        "sweep",
+        "radial_pattern",
+        "linear_pattern",
+    }
     for i, feat in enumerate(plan.features):
         fid = feat.id.strip() or f"f{i}"
-        if fid in listed_ids or feat.op == "compound":
+        if fid in listed_ids or fid in pattern_targets or feat.op not in primary_ops:
             continue
-        direct_params: list[str] = []
-        _collect_expr_params(feat.args, valid_set, direct_params)
-        if feat.when:
-            _collect_expr_params("=" + feat.when, valid_set, direct_params)
-        # For boolean/finishing nodes without direct args, fall back to subtree params.
-        params = direct_params or subtree_params(fid)
+        params = subtree_params(fid)
         if not params:
             continue
         rows.append(
             {
                 "id": fid,
                 "name": fid,
-                "kind": "子特征",
+                "kind": "子部件",
                 "op": feat.op,
                 "note": feat.note or feat.op,
                 "params": params,

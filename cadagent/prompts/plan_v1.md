@@ -42,6 +42,7 @@ Feature 字段：
 - `cylinder(radius, height, bottom_face_center=[0,0,0], axis=[0,0,1])`。
 - `sphere(radius, center=[0,0,0])`。
 - `cone(bottom_radius, height, top_radius=0, bottom_face_center=[0,0,0], axis=[0,0,1])`。
+- `spur_gear(teeth, module=2.0, height=10.0, pressure_angle=20.0, bore_r=0.0, hub_r=0.0, hub_h=0.0)`：**标准渐开线直齿轮**（分度圆直径 `= module * teeth`，外径 `= module * (teeth + 2)`）。制作齿轮或啮合齿轮副时优先使用它！
 - `extrude_polyline(points, distance, direction=[0,0,1], closed=true, normal=[0,0,1])`：平面多边形拉伸。
 - `extrude_rectangle(width, height, distance, center=[0,0,0], normal=[0,0,1], direction=[0,0,1])`。
 - `extrude_sketch(outer, distance, holes=[], direction=[0,0,1], normal=[0,0,1])`：外轮廓带内孔一次拉伸；轮廓可用 `{"type":"circle","center":[0,0,0],"radius":20}`、`{"type":"rectangle","center":[0,0,0],"width":40,"height":30}` 或 `[[x,y,z], ...]`。
@@ -67,7 +68,10 @@ Feature 字段：
 ## 工程建模质量要求
 
 不要只画一个光秃秃的基础几何体！在满足用户给定外轮廓尺寸的前提下，请体现合理的工程结构细节：
-- **齿轮 / 法兰 / 传动件**：优先用 `radial_pattern` 生成完整齿圈（12~24 齿，梯形或矩形齿）或螺栓孔阵列；加轮毂凸台（hub）、键槽或倒角（`chamfer`）。
+- **齿轮 / 啮合齿轮副 / 传动件**：
+  - 单个或啮合齿轮优先用 `spur_gear` 生成真实渐开线齿形！
+  - **两个外啮合齿轮**：中心距必须为 `=m * (z1 + z2) / 2`，且第二个齿轮必须绕 z 轴旋转相位角 `=(1 - z2 % 2) * 180 / z2` 度（使齿顶对准齿槽），再平移到 `[center_dist, 0, 0]`，最后用 `compound` 组合。**严禁用 `mirror` 复制啮合齿轮**（镜面会导致齿顶撞齿顶或齿形反向）。
+  - 若自行用 `radial_pattern` 建齿，需加轮毂凸台与倒角。
 - **杯子 / 壶 / 容器**：用 `loft` 做流畅渐变杯身 + `shell(open_faces="top")` 抽壳出均匀壁厚 + `sweep` 做圆润弯柄（注意手柄两端须伸入杯壁内 1~2mm 以保证 `union` 成功）+ 必要时口沿 `fillet`。
 - **螺母 / 紧固件**：`extrude_polyline` 建六边形 + `chamfer(edges="top_and_bottom")` 倒角 + `cut` 中心通孔。
 - **支架 / 外壳 / 板件**：合理添加加强筋、对称安装孔、沉孔或 `fillet`/`chamfer` 圆角倒角。
@@ -83,29 +87,24 @@ Feature 字段：
 6. 只输出一个 JSON 对象，不要代码围栏或解释。
 7. 自定义零件的 `checks` 只写 STEP 可测项：`solid_valid`、`volume_positive`、`volume`、`surface_area`、`solid_count`、`bbox_x/y/z`，或与 `params` 同名的键。
 
-## 示例 1：20 齿直齿轮（轮毂 + 阵列齿 + 倒角）
+## 示例 1：一对啮合渐开线直齿轮（`spur_gear` + 相位旋转 + `compound`）
 
 ```json
 {
-  "part": "gear",
-  "summary": "20 齿直齿轮，带中心轮毂、轴孔与顶缘倒角。",
-  "params": {"R": 30, "T": 10, "bore_r": 5, "rim_r": 25, "hub_r": 12, "hub_h": 4, "tooth_w": 3.6, "teeth": 20},
+  "part": "meshing_gears",
+  "summary": "一对模数 2、20 齿与 16 齿外啮合渐开线直齿轮。",
+  "params": {"m": 2, "z1": 20, "z2": 16, "T": 10, "bore_r": 5, "hub_r": 10, "hub_h": 4},
   "features": [
-    {"id": "rim", "op": "cylinder", "args": {"radius": "$rim_r", "height": "$T"}},
-    {"id": "hub", "op": "cylinder", "args": {"radius": "$hub_r", "height": "=T + hub_h"}},
-    {"id": "tooth_proto", "op": "box", "args": {"width": "=R - rim_r + 2", "height": "$tooth_w", "depth": "$T", "bottom_face_center": ["=R - (R - rim_r + 2) / 2", 0, 0]}},
-    {"id": "teeth", "op": "radial_pattern", "target": "tooth_proto", "args": {"count": "$teeth", "center": [0, 0, 0], "axis": [0, 0, 1], "angle": 360}},
-    {"id": "body", "op": "union", "inputs": ["rim", "hub", "teeth"]},
-    {"id": "bore", "op": "cylinder", "args": {"radius": "$bore_r", "height": "=T + hub_h + 2", "bottom_face_center": [0, 0, -1]}},
-    {"id": "drilled", "op": "cut", "inputs": ["body", "bore"]},
-    {"id": "gear", "op": "chamfer", "target": "drilled", "args": {"distance": 0.6, "edges": "bottom"}}
+    {"id": "gear1", "op": "spur_gear", "args": {"teeth": "$z1", "module": "$m", "height": "$T", "bore_r": "$bore_r", "hub_r": "$hub_r", "hub_h": "$hub_h"}, "note": "主动齿轮"},
+    {"id": "gear2_raw", "op": "spur_gear", "args": {"teeth": "$z2", "module": "$m", "height": "$T", "bore_r": "$bore_r"}},
+    {"id": "gear2_rot", "op": "rotate", "target": "gear2_raw", "args": {"angle": "=(1 - z2 % 2) * 180 / z2", "axis": [0, 0, 1], "origin": [0, 0, 0]}},
+    {"id": "gear2", "op": "translate", "target": "gear2_rot", "args": {"vector": ["=m * (z1 + z2) / 2", 0, 0]}, "note": "从动齿轮（啮合相位对齐）"},
+    {"id": "pair", "op": "compound", "inputs": ["gear1", "gear2"]}
   ],
   "checks": [
     {"id": "solid_valid", "kind": "geometry", "expected": true},
     {"id": "volume_positive", "kind": "geometry", "expected": true},
-    {"id": "bbox_x", "kind": "requirement", "expected": "=2 * R", "tol": 1.0, "unit": "mm"},
-    {"id": "bbox_y", "kind": "requirement", "expected": "=2 * R", "tol": 1.0, "unit": "mm"},
-    {"id": "bbox_z", "kind": "requirement", "expected": "=T + hub_h", "tol": 0.5, "unit": "mm"}
+    {"id": "solid_count", "kind": "geometry", "expected": 2}
   ]
 }
 ```

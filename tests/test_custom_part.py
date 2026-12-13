@@ -308,8 +308,8 @@ def test_compound_multi_part_export_and_model_table(tmp_path):
     metrics = json.loads((tmp_path / "runs" / session.session_id / f"v{resp.version}" / "metrics.json").read_text(encoding="utf-8"))
     parts = extract_model_parts(resp.plan, metrics)
     by_id = {p["id"]: p for p in parts}
-    assert by_id["cup_body"]["kind"] == "独立实体"
-    assert by_id["lid"]["kind"] == "独立实体"
+    assert by_id["cup_body"]["kind"] == "独立部件"
+    assert by_id["lid"]["kind"] == "独立部件"
     assert by_id["cup_body"]["stl"] and by_id["lid"]["stl"]
     assert "lid_h" in by_id["lid"]["params"]
     assert "wall" in by_id["cup_body"]["params"]

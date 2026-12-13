@@ -20,6 +20,7 @@ import simplecadapi as sca  # noqa: E402
 from simplecadapi import ql  # noqa: E402
 from simplecadapi.inspect.brep import inspect_step_rbrepinspection  # noqa: E402
 from simplecadapi.kernel.ocp_export import export_step_shapes, export_stl_shape  # noqa: E402
+from simplecadapi.std.gear import make_spur_gear_rsolid  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,7 @@ def export_model(
     if not solids:
         raise ValueError("export_model received an empty shape list")
 
-    out = Path(out_dir)
+    out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     step_path = out / "model.step"
     stl_path = out / "model.stl"
@@ -431,6 +432,36 @@ def cone(bottom_radius, height, top_radius=0.0,
     )
 
 
+def spur_gear(
+    teeth,
+    module=2.0,
+    height=10.0,
+    pressure_angle=20.0,
+    bore_r=0.0,
+    hub_r=0.0,
+    hub_h=0.0,
+):
+    """Involute spur gear centered at origin on XY plane, optionally with hub and bore."""
+    n = int(round(float(teeth)))
+    m = float(module)
+    h = float(height)
+    gear = make_spur_gear_rsolid(
+        n, m, pressure_angle=float(pressure_angle), gear_height=h
+    )
+    hr = float(hub_r)
+    hh = float(hub_h)
+    if hr > 0 and hh > 0:
+        hub = sca.make_cylinder_rsolid(hr, h + hh, bottom_face_center=(0, 0, 0))
+        gear = union(gear, hub)
+    br = float(bore_r)
+    if br > 0:
+        bore = sca.make_cylinder_rsolid(
+            br, h + max(hh, 0.0) + 2.0, bottom_face_center=(0, 0, -1.0)
+        )
+        gear = cut(gear, bore)
+    return gear
+
+
 def extrude_polyline(points, distance, direction=(0, 0, 1),
                      closed=True, normal=(0, 0, 1)):
     """Make a planar face from 3D points and extrude it."""
@@ -591,6 +622,7 @@ GENERIC_INPUT_MODE: dict[str, str] = {
     "cylinder": "none",
     "sphere": "none",
     "cone": "none",
+    "spur_gear": "none",
     "extrude_polyline": "none",
     "extrude_rectangle": "none",
     "extrude_sketch": "none",
@@ -617,6 +649,7 @@ GENERIC_OPS: dict[str, Callable[..., Any]] = {
     "cylinder": cylinder,
     "sphere": sphere,
     "cone": cone,
+    "spur_gear": spur_gear,
     "extrude_polyline": extrude_polyline,
     "extrude_rectangle": extrude_rectangle,
     "extrude_sketch": extrude_sketch,

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import html
 import json
+import re
+import struct
 import uuid
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 try:
     import gradio as gr
@@ -344,6 +348,192 @@ def _parts_dataframe_rows(parts: list[dict[str, Any]]) -> list[list[str]]:
     ]
 
 
+def _read_stl_triangles(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    data = path.read_bytes()
+    if data[:5].lower() == b"solid" and b"facet normal" in data[:512]:
+        text = data.decode("utf-8", errors="replace")
+        normals: list[list[float]] = []
+        verts: list[list[float]] = []
+        cur_n = [0.0, 0.0, 1.0]
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("facet normal"):
+                parts = s.split()
+                if len(parts) >= 5:
+                    cur_n = [float(parts[2]), float(parts[3]), float(parts[4])]
+            elif s.startswith("vertex"):
+                parts = s.split()
+                if len(parts) >= 4:
+                    verts.append([float(parts[1]), float(parts[2]), float(parts[3])])
+                    normals.append(cur_n)
+        if not verts:
+            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
+        return np.array(verts, dtype=np.float32), np.array(normals, dtype=np.float32)
+
+    if len(data) < 84:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
+    n_tri = struct.unpack_from("<I", data, 80)[0]
+    dt = np.dtype([
+        ("normal", "<f4", (3,)),
+        ("v0", "<f4", (3,)),
+        ("v1", "<f4", (3,)),
+        ("v2", "<f4", (3,)),
+        ("attr", "<u2"),
+    ])
+    arr = np.frombuffer(data, dtype=dt, count=n_tri, offset=84)
+    pos = np.stack([arr["v0"], arr["v1"], arr["v2"]], axis=1).reshape(-1, 3).astype(np.float32)
+    nrm = np.repeat(arr["normal"], 3, axis=0).astype(np.float32)
+    return pos, nrm
+
+
+def _build_highlighted_glb(
+    part_stls: list[tuple[str, Path]],
+    selected_id: str,
+    out_glb: Path,
+) -> Path | None:
+    """Combine per-part STLs into one GLB with selected part highlighted."""
+    bin_chunks: list[bytes] = []
+    buffer_views: list[dict[str, Any]] = []
+    accessors: list[dict[str, Any]] = []
+    meshes: list[dict[str, Any]] = []
+    nodes: list[dict[str, Any]] = []
+    byte_offset = 0
+
+    for pid, stl_path in part_stls:
+        if not stl_path.exists():
+            continue
+        pos, nrm = _read_stl_triangles(stl_path)
+        if len(pos) == 0:
+            continue
+        pos_bytes = pos.tobytes()
+        nrm_bytes = nrm.tobytes()
+
+        bv_pos = len(buffer_views)
+        buffer_views.append(
+            {"buffer": 0, "byteOffset": byte_offset, "byteLength": len(pos_bytes), "target": 34962}
+        )
+        bin_chunks.append(pos_bytes)
+        byte_offset += len(pos_bytes)
+
+        bv_nrm = len(buffer_views)
+        buffer_views.append(
+            {"buffer": 0, "byteOffset": byte_offset, "byteLength": len(nrm_bytes), "target": 34962}
+        )
+        bin_chunks.append(nrm_bytes)
+        byte_offset += len(nrm_bytes)
+
+        acc_pos = len(accessors)
+        accessors.append(
+            {
+                "bufferView": bv_pos,
+                "componentType": 5126,
+                "count": len(pos),
+                "type": "VEC3",
+                "min": pos.min(axis=0).tolist(),
+                "max": pos.max(axis=0).tolist(),
+            }
+        )
+        acc_nrm = len(accessors)
+        accessors.append(
+            {"bufferView": bv_nrm, "componentType": 5126, "count": len(nrm), "type": "VEC3"}
+        )
+
+        if selected_id == "__all__":
+            mat_idx = 0
+        elif pid == selected_id:
+            mat_idx = 2
+        else:
+            mat_idx = 1
+
+        meshes.append(
+            {
+                "name": pid,
+                "primitives": [
+                    {"attributes": {"POSITION": acc_pos, "NORMAL": acc_nrm}, "material": mat_idx}
+                ],
+            }
+        )
+        nodes.append({"mesh": len(meshes) - 1, "name": pid})
+
+    if not nodes:
+        return None
+
+    bin_blob = b"".join(bin_chunks)
+    while len(bin_blob) % 4 != 0:
+        bin_blob += b"\x00"
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "cadagent"},
+        "scene": 0,
+        "scenes": [{"nodes": list(range(len(nodes)))}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": [
+            {
+                "name": "default",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.72, 0.77, 0.85, 1.0],
+                    "metallicFactor": 0.25,
+                    "roughnessFactor": 0.45,
+                },
+            },
+            {
+                "name": "dimmed",
+                "alphaMode": "BLEND",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.75, 0.78, 0.84, 0.35],
+                    "metallicFactor": 0.1,
+                    "roughnessFactor": 0.7,
+                },
+            },
+            {
+                "name": "highlight",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.15, 0.48, 0.98, 1.0],
+                    "metallicFactor": 0.3,
+                    "roughnessFactor": 0.3,
+                },
+            },
+        ],
+        "buffers": [{"byteLength": len(bin_blob)}],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(json_bytes) % 4 != 0:
+        json_bytes += b" "
+
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_blob)
+    header = struct.pack("<III", 0x46546C67, 2, total_len)
+    c0 = struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes
+    c1 = struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    out_glb.write_bytes(header + c0 + c1)
+    return out_glb
+
+
+def _preview_model_path(
+    parts: list[dict[str, Any]],
+    selected_id: str,
+    full_stl: str | None,
+    log_dir: str | None,
+) -> str | None:
+    part_stls = []
+    for p in parts:
+        if not p.get("stl"):
+            continue
+        sp = Path(p["stl"])
+        if not sp.is_absolute() and log_dir:
+            sp = Path(log_dir) / sp
+        part_stls.append((p["id"], sp))
+    if len(part_stls) > 1 and log_dir:
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", selected_id or "all")
+        glb = _build_highlighted_glb(part_stls, selected_id, Path(log_dir) / f"preview_{safe}.glb")
+        if glb is not None:
+            return str(glb)
+    return full_stl
+
+
 def _read_model_py(path: str | None) -> str:
     if not path:
         return ""
@@ -378,9 +568,10 @@ def _patch(
         slider_updates = [gr.update(visible=False) for _ in range(MAX_PARAM_SLIDERS)]
         param_hint_upd = gr.update(value="生成模型后，可在左侧模型表选中任意部件并实时调节参数。")
 
-    preview_stl = (selected.get("stl") if selected else None) or artifacts.stl
-    model_value = gr.update(value=preview_stl) if preview_stl else gr.update()
-    show_full_btn = gr.update(visible=bool(selected and selected.get("stl") and artifacts.stl))
+    preview_path = _preview_model_path(parts, selected_part_id, artifacts.stl, artifacts.log_dir)
+    model_value = gr.update(value=preview_path) if preview_path else gr.update()
+    has_multi = sum(1 for p in parts if p.get("stl")) > 1
+    show_full_btn = gr.update(visible=bool(has_multi and selected_part_id != "__all__"))
 
     has_after = bool(artifacts.viewport_after)
     has_before = bool(artifacts.viewport_before)
@@ -389,12 +580,12 @@ def _patch(
     after_value = gr.update(value=artifacts.viewport_after, visible=has_after)
 
     table_rows = _parts_dataframe_rows(parts)
-    independent_count = sum(1 for p in parts if p["kind"] == "独立实体")
+    independent_count = sum(1 for p in parts if p["kind"] == "独立部件")
     parts_summary = (
-        f"检测到 **{independent_count} 个独立实体**（非单一整体），点击行可单独预览与调参："
+        f"检测到 **{independent_count} 个独立部件**，点击行可高亮该部件并调参："
         if independent_count > 1
-        else "点击任意部件/特征行，右侧参数表将联动筛选并支持实时拖拽更新："
-    ) if parts else "生成模型后显示部件与特征结构。"
+        else "点击任意部件行，右侧参数表将联动筛选并支持实时拖拽更新："
+    ) if parts else "生成模型后显示主要部件。"
 
     return (
         "",
@@ -490,9 +681,17 @@ def select_part_fn(
         selected["name"],
     )
     full_stl = session.last_artifacts.stl
-    preview_stl = selected.get("stl") or full_stl
-    model_upd = gr.update(value=preview_stl) if preview_stl else gr.update()
-    show_full_upd = gr.update(visible=bool(selected.get("stl") and full_stl))
+    has_multi = sum(1 for p in parts if p.get("stl")) > 1
+    if has_multi:
+        preview_path = _preview_model_path(
+            parts, selected["id"], full_stl, session.last_artifacts.log_dir
+        )
+        model_upd = gr.update(value=preview_path) if preview_path else gr.update()
+        show_full_upd = gr.update(visible=selected["id"] != "__all__")
+    else:
+        # Single-solid model: keep current Model3D untouched so it never clears/flashes.
+        model_upd = gr.update()
+        show_full_upd = gr.update(visible=False)
     return (
         active_keys,
         selected["id"],
@@ -517,10 +716,13 @@ def show_full_model_fn(parts: list[dict[str, Any]] | None, session_id: str | Non
         root["params"],
         root["name"],
     )
+    preview_path = _preview_model_path(
+        parts, "__all__", session.last_artifacts.stl, session.last_artifacts.log_dir
+    )
     return (
         active_keys,
         "__all__",
-        gr.update(value=session.last_artifacts.stl) if session.last_artifacts.stl else gr.update(),
+        gr.update(value=preview_path) if preview_path else gr.update(),
         gr.update(visible=False),
         param_hint_upd,
         *slider_updates,
@@ -865,11 +1067,30 @@ def build_demo() -> gr.Blocks:
     return demo
 
 
+def _find_free_port(preferred: int = 7860) -> int | None:
+    import socket
+
+    for port in range(preferred, preferred + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return None
+
+
 def main() -> None:
+    import os
+
     SETTINGS.runs_dir.mkdir(parents=True, exist_ok=True)
+    env_port = os.environ.get("GRADIO_SERVER_PORT")
+    port = int(env_port) if env_port else _find_free_port(7860)
+    if port is not None and port != 7860 and not env_port:
+        print(f"[cadagent] 端口 7860 已被占用或系统保留，自动切换到 http://127.0.0.1:{port}")
     build_demo().launch(
         server_name="127.0.0.1",
-        server_port=7860,
+        server_port=port,
         show_error=True,
         allowed_paths=[str(SETTINGS.runs_dir)],
         theme=THEME,

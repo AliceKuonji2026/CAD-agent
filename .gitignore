@@ -9,3 +9,4 @@ runs/*
 
 .gradio/
 flagged/
+.simplecad/

@@ -5,10 +5,12 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import platform
+import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import providers
 from .schemas import Versions
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +30,21 @@ def _read_dotenv(path: Path) -> dict[str, str]:
         if key:
             values[key] = value
     return values
+
+
+def _read_secret_file(value: str) -> str:
+    """Read a key from a file path, tolerating Windows paths under WSL."""
+    raw_path = value.strip().strip('"').strip("'")
+    if not raw_path:
+        return ""
+    path = Path(raw_path)
+    if not path.exists() and re.match(r"^[A-Za-z]:[\\/]", raw_path):
+        rest = raw_path[2:].lstrip("\\/").replace("\\", "/")
+        path = Path(f"/mnt/{raw_path[0].lower()}/{rest}")
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip().strip('"').strip("'")
+    except OSError:
+        return ""
 
 
 def _git_commit() -> str | None:
@@ -53,12 +70,60 @@ class Settings:
     temperature: float = 0.2
     timeout_s: int = 60
     max_repairs: int = 2
+    # Keys collected from the environment / .env, keyed by env var name.
+    # ``with_model`` falls back to these when the UI field is left empty.
+    api_keys: dict[str, str] = field(default_factory=dict)
     project_root: Path = field(default_factory=lambda: PROJECT_ROOT)
     runs_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "runs")
 
     @property
+    def preset(self) -> providers.ProviderPreset:
+        return providers.get_provider(self.provider)
+
+    @property
     def using_mock(self) -> bool:
-        return self.provider.lower() == "mock" or not self.api_key
+        """True when requests would actually be served by the offline mock."""
+        if self.preset.key == "mock":
+            return True
+        if not self.base_url:
+            return True
+        if not self.preset.needs_key:
+            return False
+        return not self.api_key
+
+    def with_model(
+        self,
+        provider: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        temperature: float | None = None,
+    ) -> "Settings":
+        """Return a copy pointed at another provider/model.
+
+        Empty ``api_key`` falls back to a key already detected in the
+        environment for that provider.  ``api_key=None`` keeps the current key
+        (handy when switching model on the same provider).
+        """
+        preset = providers.get_provider(provider if provider is not None else self.provider)
+        key = self.api_key if api_key is None else api_key.strip()
+        if not key and preset.api_key_env:
+            key = self.api_keys.get(preset.api_key_env, "")
+        chosen_model = (model or "").strip() or preset.default_model or self.model
+        # base_url=None means "use the preset default"; an explicit empty
+        # string is kept (useful for an incomplete custom configuration).
+        if base_url is None:
+            chosen_url = preset.base_url or self.base_url
+        else:
+            chosen_url = base_url.strip()
+        return replace(
+            self,
+            provider=preset.key,
+            model=chosen_model,
+            api_key=key,
+            base_url=chosen_url,
+            temperature=self.temperature if temperature is None else float(temperature),
+        )
 
     def versions(self) -> Versions:
         try:
@@ -80,14 +145,32 @@ def load_settings(env_file: Path | None = None) -> Settings:
     def pick(key: str, default: str) -> str:
         return os.environ.get(key, dotenv.get(key, default))
 
+    provider = providers.get_provider(pick("LLM_PROVIDER", "mock"))
+
+    # Collect every key that is available locally so a UI provider switch can
+    # pick up the right one without exposing it in the page.
+    api_keys: dict[str, str] = {}
+    for preset in providers.PROVIDERS.values():
+        if preset.api_key_env:
+            value = os.environ.get(preset.api_key_env) or dotenv.get(preset.api_key_env, "")
+            if value:
+                api_keys[preset.api_key_env] = value
+
+    api_key = pick("LLM_API_KEY", "")
+    if not api_key and provider.api_key_env:
+        api_key = api_keys.get(provider.api_key_env, "")
+    if not api_key:
+        api_key = _read_secret_file(pick("LLM_API_KEY_FILE", ""))
+
     runs_dir = Path(pick("CADAGENT_RUNS_DIR", str(PROJECT_ROOT / "runs")))
     return Settings(
-        provider=pick("LLM_PROVIDER", "mock"),
-        model=pick("LLM_MODEL", "deepseek-chat"),
-        api_key=pick("LLM_API_KEY", ""),
-        base_url=pick("LLM_BASE_URL", "https://api.deepseek.com"),
+        provider=provider.key,
+        model=pick("LLM_MODEL", provider.default_model or "deepseek-chat"),
+        api_key=api_key,
+        base_url=pick("LLM_BASE_URL", provider.base_url),
         temperature=float(pick("LLM_TEMPERATURE", "0.2")),
         timeout_s=int(pick("SCA_TIMEOUT_S", "60")),
         max_repairs=int(pick("MAX_REPAIRS", "2")),
+        api_keys=api_keys,
         runs_dir=runs_dir,
     )

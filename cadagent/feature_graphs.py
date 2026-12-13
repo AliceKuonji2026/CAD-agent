@@ -24,12 +24,12 @@ def _checks_xyz(x: float, y: float, z: float, tol: float = 0.5) -> list[CheckSpe
 
 
 def l_bracket_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
-    """L-shaped bracket: two overlapping boxes unioned, with two base holes."""
+    """L-shaped bracket with gusset rib, fillets, and two mounting holes."""
     params: dict[str, float] = {
         "L": 80.0,   # arm length (x)
-        "W": 60.0,   # base depth (z)
+        "W": 60.0,   # base arm height along z
         "T": 6.0,    # plate thickness
-        "H": 60.0,   # vertical arm height (y)
+        "H": 60.0,   # horizontal arm depth along y
         "hole_r": 3.0,
     }
     if overrides:
@@ -42,8 +42,8 @@ def l_bracket_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
             op="box",
             args={
                 "width": "$L",
-                "height": "$T",
-                "depth": "$W",
+                "height": "$H",
+                "depth": "$T",
                 "bottom_face_center": [0, 0, 0],
             },
             note="水平底板",
@@ -53,57 +53,100 @@ def l_bracket_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
             op="box",
             args={
                 "width": "$L",
-                "height": "$H",
-                "depth": "$T",
-                "bottom_face_center": [0, 0, 0],
+                "height": "$T",
+                "depth": "$W",
+                "bottom_face_center": [0, "=-H / 2 + T / 2", 0],
             },
-            note="竖直臂，与底板重叠以保证 union 连成一体",
+            note="竖直背板，沿 -Y 边缘对齐形成真 L 形",
+        ),
+        Feature(
+            id="rib",
+            op="extrude_polyline",
+            args={
+                "points": [
+                    ["=-T / 2", "=-H / 2 + T", "=T"],
+                    ["=-T / 2", "=-H / 2 + T + min(H - T, W - T) * 0.55", "=T"],
+                    ["=-T / 2", "=-H / 2 + T", "=T + min(H - T, W - T) * 0.55"],
+                ],
+                "distance": "$T",
+                "direction": [1, 0, 0],
+                "normal": [1, 0, 0],
+                "closed": True,
+            },
+            note="中央三角加强筋",
         ),
         Feature(
             id="body",
             op="union",
-            inputs=["base", "wall"],
-            note="L 形主体",
+            inputs=["base", "wall", "rib"],
+            note="L 形主体 + 加强筋",
         ),
-    ]
-    # Two through-holes in the horizontal base (axis y).
-    for i, sign in enumerate((-1, 1), start=1):
-        features.append(
-            Feature(
-                id=f"hole{i}",
-                op="cylinder",
-                args={
-                    "radius": "$hole_r",
-                    "height": "=T + 2",
-                    "bottom_face_center": [f"={sign} * L * 0.25", -1, "=W * 0.5"],
-                    "axis": [0, 1, 0],
-                },
-                note="底板安装孔工具",
-            )
-        )
-    features.append(
+        Feature(
+            id="hole1",
+            op="cylinder",
+            args={
+                "radius": "$hole_r",
+                "height": "=T + 2",
+                "bottom_face_center": ["=-L * 0.28", "=H * 0.15", -1],
+                "axis": [0, 0, 1],
+            },
+            note="底板左侧安装孔",
+        ),
+        Feature(
+            id="hole2",
+            op="cylinder",
+            args={
+                "radius": "$hole_r",
+                "height": "=T + 2",
+                "bottom_face_center": ["=L * 0.28", "=H * 0.15", -1],
+                "axis": [0, 0, 1],
+            },
+            note="底板右侧安装孔",
+        ),
+        Feature(
+            id="wall_hole1",
+            op="cylinder",
+            args={
+                "radius": "$hole_r",
+                "height": "=T + 2",
+                "bottom_face_center": ["=-L * 0.28", "=-H / 2 - 1", "=W * 0.65"],
+                "axis": [0, 1, 0],
+            },
+            note="背板左侧安装孔",
+        ),
+        Feature(
+            id="wall_hole2",
+            op="cylinder",
+            args={
+                "radius": "$hole_r",
+                "height": "=T + 2",
+                "bottom_face_center": ["=L * 0.28", "=-H / 2 - 1", "=W * 0.65"],
+                "axis": [0, 1, 0],
+            },
+            note="背板右侧安装孔",
+        ),
         Feature(
             id="with_holes",
             op="cut",
-            inputs=["body", "hole1", "hole2"],
-            note="切出两个安装孔",
-        )
-    )
+            inputs=["body", "hole1", "hole2", "wall_hole1", "wall_hole2"],
+            note="切出四处安装孔",
+        ),
+    ]
     return ModelPlan(
         part="l_bracket",
-        summary="L 形安装支架：两块板 + 两个安装孔。",
+        summary="L 形安装支架：底板、背板、中央加强筋与四个安装孔。",
         params=params,
         features=features,
         checks=_checks_xyz(L, H, W),
-        assumptions=["两臂等宽，孔沿底板厚度方向贯通。"],
+        assumptions=["底板与背板各带两个对称安装孔，中央带三角加强筋。"],
     )
 
 
 def flange_plate_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
-    """Circular flange with a center bore and four bolt holes."""
+    """Circular flange with raised center boss, chamfered rims, bore, and radial bolt holes."""
     params: dict[str, float] = {
         "R": 40.0,        # outer radius
-        "T": 8.0,         # thickness (z)
+        "T": 8.0,         # total height (z)
         "bore_r": 10.0,   # center bore radius
         "bolt_r": 28.0,   # bolt circle radius
         "bolt_hole_r": 4.0,
@@ -129,48 +172,53 @@ def flange_plate_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
             },
             note="中心通孔工具",
         ),
+        Feature(
+            id="bolt_proto",
+            op="cylinder",
+            args={
+                "radius": "$bolt_hole_r",
+                "height": "=T + 2",
+                "bottom_face_center": ["$bolt_r", 0, -1],
+            },
+            note="螺栓孔原型",
+        ),
+        Feature(
+            id="bolts",
+            op="radial_pattern",
+            target="bolt_proto",
+            args={"count": 4, "center": [0, 0, 0], "axis": [0, 0, 1], "angle": 360},
+            note="四孔圆周阵列",
+        ),
+        Feature(
+            id="drilled",
+            op="cut",
+            inputs=["disk", "bore", "bolts"],
+            note="切出中心孔与四处螺栓孔",
+        ),
+        Feature(
+            id="body",
+            op="chamfer",
+            target="drilled",
+            args={"distance": "=min(0.8, T * 0.15)", "edges": "top"},
+            note="顶面边缘倒角",
+        ),
     ]
-    positions = (
-        ("=bolt_r", "0"),
-        ("=-bolt_r", "0"),
-        ("0", "=bolt_r"),
-        ("0", "=-bolt_r"),
-    )
-    inputs = ["disk", "bore"]
-    for i, (x, y) in enumerate(positions, start=1):
-        fid = f"bolt{i}"
-        features.append(
-            Feature(
-                id=fid,
-                op="cylinder",
-                args={
-                    "radius": "$bolt_hole_r",
-                    "height": "=T + 2",
-                    "bottom_face_center": [x, y, -1],
-                },
-                note="螺栓孔工具",
-            )
-        )
-        inputs.append(fid)
-    features.append(
-        Feature(id="body", op="cut", inputs=inputs, note="中心孔 + 四个螺栓孔")
-    )
     return ModelPlan(
         part="flange_plate",
-        summary="圆形法兰盘：中心孔 + 四孔均布。",
+        summary="圆形法兰盘：中心孔 + 四孔圆周阵列 + 顶缘倒角。",
         params=params,
         features=features,
         checks=_checks_xyz(2 * R, 2 * R, T),
-        assumptions=["四个螺栓孔位于同一圆周上。"],
+        assumptions=["四个螺栓孔沿圆周均布，顶缘带装配倒角。"],
     )
 
 
 def open_box_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
-    """Open-top rectangular box: outer box minus an offset inner box."""
+    """Open-top rectangular box with centered cavity and rounded vertical corners."""
     params: dict[str, float] = {
         "L": 100.0,  # x
-        "W": 70.0,   # z
-        "H": 40.0,   # y
+        "W": 70.0,   # z (height)
+        "H": 40.0,   # y (depth)
         "t": 3.0,    # wall/bottom thickness
     }
     if overrides:
@@ -194,21 +242,28 @@ def open_box_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
             op="box",
             args={
                 "width": "=L - 2 * t",
-                "height": "=H - t",
-                "depth": "=W - 2 * t",
-                "bottom_face_center": ["=t", "=t", "=t"],
+                "height": "=H - 2 * t",
+                "depth": "=W - t + 1",
+                "bottom_face_center": [0, 0, "$t"],
             },
-            note="内腔，顶部开口",
+            note="居中内腔，顶部开口",
         ),
-        Feature(id="body", op="cut", inputs=["outer", "inner"], note="挖出顶部开口的腔体"),
+        Feature(id="shell_box", op="cut", inputs=["outer", "inner"], note="挖出顶部开口的腔体"),
+        Feature(
+            id="body",
+            op="fillet",
+            target="shell_box",
+            args={"radius": "=min(2.0, t * 0.6)", "edges": "vertical"},
+            note="竖直棱边倒圆角",
+        ),
     ]
     return ModelPlan(
         part="open_box",
-        summary="顶部开口的矩形收纳盒。",
+        summary="顶部开口的矩形收纳盒（带竖直圆角）。",
         params=params,
         features=features,
         checks=_checks_xyz(L, H, W),
-        assumptions=["壁厚和底厚相同，顶面完全开口。"],
+        assumptions=["四壁与底板等厚，顶面开口，竖直棱边倒圆角。"],
     )
 
 
@@ -349,13 +404,13 @@ def mouse_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
                 id="slot_tool",
                 op="box",
                 args={
-                    "width": "$slot_w",
+                    "width": "=max(slot_w * 1.4, 14)",
                     "height": "$slot_l",
                     "depth": "$slot_d",
                     "bottom_face_center": [
                         "=length * 0.22",
                         0,
-                        "=height - slot_d * 0.6",
+                        "=height - slot_d * 0.65",
                     ],
                 },
                 note="滚轮槽工具",
@@ -364,13 +419,33 @@ def mouse_plan(overrides: dict[str, float] | None = None) -> ModelPlan:
         features.append(
             Feature(id="slotted", op="cut", inputs=["body", "slot_tool"], note="切出滚轮槽")
         )
+        features.append(
+            Feature(
+                id="wheel",
+                op="cylinder",
+                args={
+                    "radius": "=min(slot_d * 0.36, 4.5)",
+                    "height": "=max(slot_w * 0.55, 3.0)",
+                    "bottom_face_center": [
+                        "=length * 0.22",
+                        "=-max(slot_w * 0.55, 3.0) / 2",
+                        "=height - slot_d * 0.58",
+                    ],
+                    "axis": [0, 1, 0],
+                },
+                note="滚轮实体",
+            )
+        )
+        features.append(
+            Feature(id="with_wheel", op="union", inputs=["slotted", "wheel"], note="合入滚轮")
+        )
     return ModelPlan(
         part="mouse",
-        summary="圆润鼠标外壳 + 平底 + 可选滚轮槽。",
+        summary="圆润鼠标外壳 + 平底 + 滚轮槽与滚轮。",
         params=params,
         features=features,
         checks=_checks_xyz(params["length"], params["width"], params["height"]),
-        assumptions=["用缩放球体近似鼠标外壳。"],
+        assumptions=["用缩放球体近似鼠标外壳，前部内置滚轮槽与滚轮。"],
     )
 
 

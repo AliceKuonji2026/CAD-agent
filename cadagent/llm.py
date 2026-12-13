@@ -16,6 +16,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import providers
 from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS
 
@@ -257,8 +258,11 @@ class MockLLM(LLMClient):
             return [
                 {
                     "slot": "part_type",
-                    "text": "要做手机支架还是鼠标？",
-                    "options": ["手机支架", "鼠标"],
+                    "text": (
+                        "离线 MockLLM 只内置手机支架、鼠标、L 型支架、法兰盘、开口盒；"
+                        "其他零件请到右侧「⚙️ 模型」页连接真实模型。想做哪一种？"
+                    ),
+                    "options": ["手机支架", "鼠标", "L 型支架", "法兰盘", "开口盒"],
                 }
             ]
 
@@ -460,10 +464,20 @@ def _merge_slots(slots: dict[str, Any], updates: dict[str, Any]) -> dict[str, An
 # ---------------------------------------------------------------------------
 
 class OpenAICompatClient(LLMClient):
+    """Adapter for any OpenAI-compatible ``/chat/completions`` endpoint.
+
+    Works with DeepSeek, OpenAI, Zhipu, DashScope, Moonshot, Ollama and any
+    custom gateway.  Provider quirks (JSON mode, no-key local servers) are
+    handled from the preset metadata.
+    """
+
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.preset = providers.get_provider(settings.provider)
         self.base_url = settings.base_url.rstrip("/")
         self.model = settings.model
+        self.json_mode = bool(self.preset.json_mode)
+        self.timeout_s = max(10, int(settings.timeout_s or 60))
 
     def complete(
         self,
@@ -473,11 +487,18 @@ class OpenAICompatClient(LLMClient):
         context: dict[str, Any] | None = None,
         temperature: float = 0.2,
     ) -> LLMResult:
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-        }
+        payload: dict[str, Any] = {"model": self.model, "messages": messages}
+        # DeepSeek's reasoner rejects sampling knobs and JSON mode; leave the
+        # request to the model defaults there.
+        if not str(self.model).startswith("deepseek-reasoner"):
+            payload["temperature"] = temperature
+            if self.json_mode and task in {"clarify", "plan", "repair"}:
+                payload["response_format"] = {"type": "json_object"}
+
+        headers = {"Content-Type": "application/json"}
+        if self.settings.api_key:
+            headers["Authorization"] = f"Bearer {self.settings.api_key}"
+
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         last_error: Exception | None = None
         for attempt in range(1, 4):
@@ -486,15 +507,15 @@ class OpenAICompatClient(LLMClient):
                 request = urllib.request.Request(
                     self.base_url + "/chat/completions",
                     data=data,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {self.settings.api_key}",
-                    },
+                    headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(request, timeout=90) as response:
+                with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                     body = json.loads(response.read().decode("utf-8"))
-                text = body["choices"][0]["message"]["content"]
+                message = (body.get("choices") or [{}])[0].get("message") or {}
+                text = message.get("content") or ""
+                if not text:
+                    raise LLMError(f"模型返回了空内容：{json.dumps(body, ensure_ascii=False)[:400]}")
                 return LLMResult(
                     text=text,
                     model=body.get("model", self.model),
@@ -509,13 +530,23 @@ class OpenAICompatClient(LLMClient):
             except Exception as exc:  # network errors
                 last_error = exc
             time.sleep(1.2 * attempt)
-        raise LLMError(f"LLM request failed: {last_error}")
+        raise LLMError(f"{self.preset.label} 请求失败：{last_error}")
 
 
 def build_llm(settings: Settings) -> LLMClient:
-    if settings.using_mock:
-        mock = MockLLM()
-        if settings.provider.lower() != "mock" and not settings.api_key:
-            mock.fallback_reason = "LLM_API_KEY 为空，已回退到 MockLLM。"
+    preset = providers.get_provider(settings.provider)
+    if preset.key == "mock":
+        return MockLLM()
+
+    mock = MockLLM()
+    if preset.needs_key and not settings.api_key:
+        target = f".env 的 {preset.api_key_env}" if preset.api_key_env else "环境变量"
+        mock.fallback_reason = (
+            f"未配置 {preset.label} 的 API Key（可在 {target} 或网页“模型设置”中填写），"
+            "已回退到 MockLLM。"
+        )
+        return mock
+    if not settings.base_url:
+        mock.fallback_reason = f"未配置 {preset.label} 的 base_url，已回退到 MockLLM。"
         return mock
     return OpenAICompatClient(settings)

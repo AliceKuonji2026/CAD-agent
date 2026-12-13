@@ -15,7 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-ui = ["gradio>=5"]
+ui = ["gradio>=6"]
 
 [project.scripts]
 cad-agent = "cadagent.cli:main"

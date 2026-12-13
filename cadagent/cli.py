@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from . import providers
 from .cases import append_metrics, load_case, run_case
 from .config import load_settings
 from .llm import build_llm
@@ -101,16 +102,34 @@ def chat() -> int:
         _print_response(response)
 
 
-def check_llm() -> int:
+def check_llm(
+    provider: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> int:
     settings = load_settings()
+    if provider or model or base_url is not None or api_key:
+        target = provider or settings.provider
+        same = target == settings.provider
+        settings = settings.with_model(
+            provider=target,
+            model=model,
+            api_key=api_key or (None if same else ""),
+            base_url=base_url,
+        )
     llm = build_llm(settings)
     if settings.using_mock:
         print("当前使用 MockLLM（离线规则模式）。")
         if getattr(llm, "fallback_reason", ""):
             print(f"回退原因：{llm.fallback_reason}")
-        print("如需接 DeepSeek，编辑项目根目录的 .env（参考 .env.example）。")
+        print("可用服务商：" + ", ".join(providers.PROVIDERS))
+        print("例如：python -m cadagent.cli check-llm --provider deepseek")
     else:
-        print(f"provider={settings.provider} model={settings.model} base_url={settings.base_url}")
+        print(
+            f"provider={settings.provider} ({settings.preset.label}) "
+            f"model={settings.model} base_url={settings.base_url or '-'}"
+        )
         print("API key 已配置（不会打印）。")
     try:
         result = llm.complete(
@@ -144,7 +163,11 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("demo", help="离线三轮回放：澄清 -> 建模 -> 参数修改")
     sub.add_parser("chat", help="交互式对话建模")
-    sub.add_parser("check-llm", help="检查当前 LLM 配置是否可用")
+    check_parser = sub.add_parser("check-llm", help="检查 LLM 配置是否可用（可临时切换服务商）")
+    check_parser.add_argument("--provider", help="deepseek / openai / zhipu / dashscope / moonshot / ollama / custom")
+    check_parser.add_argument("--model", help="模型 ID，默认用该服务商的推荐模型")
+    check_parser.add_argument("--base-url", help="覆盖 base_url（OpenAI 兼容）")
+    check_parser.add_argument("--api-key", help="临时 API Key（不写入磁盘）")
     case_parser = sub.add_parser("case", help="运行一个 case.json")
     case_parser.add_argument("path", help="cases/case01_phone_stand 或 case.json")
 
@@ -154,7 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "chat":
         return chat()
     if args.command == "check-llm":
-        return check_llm()
+        return check_llm(
+            provider=args.provider,
+            model=args.model,
+            base_url=args.base_url,
+            api_key=args.api_key,
+        )
     if args.command == "case":
         return run_one_case(args.path)
     return 2

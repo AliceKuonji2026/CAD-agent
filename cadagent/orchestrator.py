@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from .cadlib import GENERIC_OPS, OPS
-from .compiler import CompileError, compile_plan
+from .compiler import CompileError, compile_plan, eval_expression
 from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
-from .llm import LLMClient, LLMError, build_llm, parse_json
+from .llm import LLMClient, LLMError, MockLLM, build_llm, parse_json
 from .sandbox import execute
 from .schemas import (
     AgentResponse,
@@ -32,21 +32,29 @@ from .schemas import (
 )
 from .validator import validate
 
-ALLOWED_PATCHES: dict[str, tuple[float, float]] = {
-    "angle": (30.0, 85.0),
-    "notch_w": (0.0, 60.0),
+PARAM_RANGES: dict[str, tuple[float, float]] = {
     "base_w": (60.0, 220.0),
+    "base_d": (40.0, 160.0),
+    "base_t": (2.0, 12.0),
     "support_h": (30.0, 120.0),
+    "support_t": (2.0, 12.0),
+    "angle": (30.0, 85.0),
     "lip_h": (5.0, 30.0),
+    "lip_t": (2.0, 12.0),
+    "notch_w": (0.0, 60.0),
+    "notch_h": (2.0, 30.0),
+}
+MOUSE_RANGES: dict[str, tuple[float, float]] = {
+    "length": (60.0, 200.0),
+    "width": (30.0, 120.0),
+    "height": (15.0, 80.0),
+    "slot_w": (0.0, 30.0),
+    "slot_l": (2.0, 20.0),
+    "slot_d": (2.0, 24.0),
 }
 ALLOWED_PATCHES_BY_PART: dict[str, dict[str, tuple[float, float]]] = {
-    "phone_stand": ALLOWED_PATCHES,
-    "mouse": {
-        "length": (60.0, 200.0),
-        "width": (30.0, 120.0),
-        "height": (15.0, 80.0),
-        "slot_w": (0.0, 30.0),
-    },
+    "phone_stand": {k: PARAM_RANGES[k] for k in ("angle", "notch_w", "base_w", "support_h", "lip_h")},
+    "mouse": {k: MOUSE_RANGES[k] for k in ("length", "width", "height", "slot_w")},
     "l_bracket": {
         "L": (30.0, 200.0),
         "W": (20.0, 160.0),
@@ -70,6 +78,23 @@ ALLOWED_PATCHES_BY_PART: dict[str, dict[str, tuple[float, float]]] = {
 }
 
 GENERIC_PARTS = set(GENERIC_PLAN_BUILDERS)
+KNOWN_PARTS = {"phone_stand", "mouse"} | GENERIC_PARTS
+# Check ids the validator can measure from the STEP, or from a plan param of
+# the same name (metrics.json exposes every param).
+MEASURABLE_CHECK_IDS = {
+    "solid_valid",
+    "volume_positive",
+    "volume",
+    "surface_area",
+    "solid_count",
+    "face_count",
+    "edge_count",
+    "bbox_x",
+    "bbox_y",
+    "bbox_z",
+    "support_angle",
+    "notch_width",
+}
 GENERIC_BBOX_PARAMS: dict[str, dict[str, str]] = {
     "l_bracket": {"bbox_x": "L", "bbox_y": "H", "bbox_z": "W"},
     "flange_plate": {"bbox_x": "R", "bbox_y": "R", "bbox_z": "T"},
@@ -97,26 +122,6 @@ DEFAULT_MOUSE_PARAMS: dict[str, float] = {
     "slot_d": 12.0,
 }
 DEFAULT_PHONE_SIZE = [160.0, 78.0, 12.0]
-PARAM_RANGES: dict[str, tuple[float, float]] = {
-    "base_w": (60.0, 220.0),
-    "base_d": (40.0, 160.0),
-    "base_t": (2.0, 12.0),
-    "support_h": (30.0, 120.0),
-    "support_t": (2.0, 12.0),
-    "angle": (30.0, 85.0),
-    "lip_h": (5.0, 30.0),
-    "lip_t": (2.0, 12.0),
-    "notch_w": (0.0, 60.0),
-    "notch_h": (2.0, 30.0),
-}
-MOUSE_RANGES: dict[str, tuple[float, float]] = {
-    "length": (60.0, 200.0),
-    "width": (30.0, 120.0),
-    "height": (15.0, 80.0),
-    "slot_w": (0.0, 30.0),
-    "slot_l": (2.0, 20.0),
-    "slot_d": (2.0, 24.0),
-}
 CANONICAL_CHECKS = {
     "solid_valid",
     "volume_positive",
@@ -128,8 +133,12 @@ CANONICAL_CHECKS = {
 }
 
 
-def parse_modification(text: str, part: str = "phone_stand") -> dict[str, float] | None:
-    """Small deterministic NL->parameter patch parser for the offline demo."""
+def parse_modification(
+    text: str,
+    part: str = "phone_stand",
+    plan_params: dict[str, Any] | None = None,
+) -> dict[str, float] | None:
+    """Deterministic NL -> parameter patch parser for fast numeric edits."""
     patch: dict[str, float] = {}
     if part == "mouse":
         patterns: dict[str, list[str]] = {
@@ -146,30 +155,210 @@ def parse_modification(text: str, part: str = "phone_stand") -> dict[str, float]
                     break
         return patch or None
 
-    patterns = {
-        "angle": [
-            r"角度\s*(?:改成|调整为|改为|换成|设为|调到|到)?\s*(\d+(?:\.\d+)?)",
-            r"(\d+(?:\.\d+)?)\s*(?:°|度)",
-        ],
-        "notch_w": [
-            r"缺口[^0-9]{0,12}(\d+(?:\.\d+)?)",
-            r"缺口.{0,6}宽[^0-9]{0,6}(\d+(?:\.\d+)?)",
-        ],
-        "base_w": [r"底座[^0-9]{0,12}宽[^0-9]{0,6}(\d+(?:\.\d+)?)"],
-        "support_h": [r"支撑[^0-9]{0,12}高[^0-9]{0,6}(\d+(?:\.\d+)?)"],
-        "lip_h": [r"托唇[^0-9]{0,12}高[^0-9]{0,6}(\d+(?:\.\d+)?)"],
-    }
-    for key, alternatives in patterns.items():
-        for pattern in alternatives:
-            match = re.search(pattern, text)
-            if match:
-                patch[key] = float(match.group(1))
+    if part == "phone_stand":
+        patterns = {
+            "angle": [
+                r"角度\s*(?:改成|调整为|改为|换成|设为|调到|到)?\s*(\d+(?:\.\d+)?)",
+                r"(\d+(?:\.\d+)?)\s*(?:°|度)",
+            ],
+            "notch_w": [
+                r"缺口[^0-9]{0,12}(\d+(?:\.\d+)?)",
+                r"缺口.{0,6}宽[^0-9]{0,6}(\d+(?:\.\d+)?)",
+            ],
+            "base_w": [r"底座[^0-9]{0,12}宽[^0-9]{0,6}(\d+(?:\.\d+)?)"],
+            "support_h": [r"支撑[^0-9]{0,12}高[^0-9]{0,6}(\d+(?:\.\d+)?)"],
+            "lip_h": [r"托唇[^0-9]{0,12}高[^0-9]{0,6}(\d+(?:\.\d+)?)"],
+        }
+        for key, alternatives in patterns.items():
+            for pattern in alternatives:
+                match = re.search(pattern, text)
+                if match:
+                    patch[key] = float(match.group(1))
+                    break
+        if re.search(r"(去掉|不要|取消).{0,4}缺口", text):
+            patch["notch_w"] = 0.0
+        elif "缺口" in text and "notch_w" not in patch:
+            patch["notch_w"] = 20.0
+        return patch or None
+
+    if not plan_params:
+        return None
+
+    # Generic / custom parts: match explicit `<param>=<val>` or common Chinese aliases
+    # against keys that actually exist in plan.params.
+    for key in plan_params:
+        m = re.search(rf"\b{re.escape(key)}\s*(?:=|改成|改为|设为|调到|为)\s*(-?\d+(?:\.\d+)?)", text)
+        if m:
+            patch[key] = float(m.group(1))
+
+    cn_aliases: list[tuple[str, tuple[str, ...], float]] = [
+        (r"(?:厚度|壁厚|板厚|厚)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("T", "t", "thickness", "wall", "wall_t"), 1.0),
+        (r"(?:外径|总直径)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("D", "outer_d", "diameter"), 1.0),
+        (r"(?:外径|总直径)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("R", "outer_r", "radius"), 0.5),
+        (r"(?:半径)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("R", "outer_r", "radius"), 1.0),
+        (r"(?:内径|中心孔|孔径)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("bore_d", "inner_d", "hole_d"), 1.0),
+        (r"(?:内径|中心孔|孔径)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("bore_r", "r", "inner_r", "hole_r"), 0.5),
+        (r"(?:高度|总高|高)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("H", "height", "total_h"), 1.0),
+        (r"(?:长度|总长|长)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("L", "length"), 1.0),
+        (r"(?:宽度|总宽|宽)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("W", "width"), 1.0),
+        (r"(?:圆角|倒圆)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("fillet_r", "r_fillet"), 1.0),
+        (r"(?:倒角)\s*(?:改成|调整为|改为|换成|设为|调到|为)?\s*(\d+(?:\.\d+)?)", ("chamfer_d", "chamfer"), 1.0),
+    ]
+    for pattern, candidates, scale in cn_aliases:
+        m = re.search(pattern, text)
+        if not m:
+            continue
+        val = float(m.group(1)) * scale
+        for cand in candidates:
+            if cand in plan_params and cand not in patch:
+                patch[cand] = val
                 break
-    if re.search(r"(去掉|不要|取消).{0,4}缺口", text):
-        patch["notch_w"] = 0.0
-    elif "缺口" in text and "notch_w" not in patch:
-        patch["notch_w"] = 20.0
     return patch or None
+
+
+def _collect_expr_params(value: Any, valid_params: set[str], out: list[str]) -> None:
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("$"):
+            name = text[1:]
+            if name in valid_params and name not in out:
+                out.append(name)
+        elif text.startswith("="):
+            for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text[1:]):
+                if tok in valid_params and tok not in out:
+                    out.append(tok)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_expr_params(item, valid_params, out)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_expr_params(item, valid_params, out)
+
+
+def extract_model_parts(
+    plan: ModelPlan | None,
+    metrics: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a structured component/feature table for the frontend.
+
+    When a model has multiple disconnected solids (``compound`` / ``metrics['parts']``),
+    each independent solid is listed first as ``独立实体`` with its own STL path and
+    dependent parameters; key sub-features are also listed so selecting any row
+    filters the live parameter panel.
+    """
+    if plan is None:
+        return []
+    numeric_params = [
+        k
+        for k, v in plan.params.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    valid_set = set(numeric_params)
+    rows: list[dict[str, Any]] = [
+        {
+            "id": "__all__",
+            "name": f"整体模型 ({plan.part})",
+            "kind": "整体",
+            "op": "-",
+            "note": plan.summary or plan.part,
+            "params": list(numeric_params),
+            "stl": None,
+        }
+    ]
+
+    by_id = {
+        (f.id.strip() or f"f{i}"): f
+        for i, f in enumerate(plan.features)
+    }
+
+    def subtree_params(fid: str, seen: set[str] | None = None) -> list[str]:
+        seen = seen if seen is not None else set()
+        if fid in seen or fid not in by_id:
+            return []
+        seen.add(fid)
+        feat = by_id[fid]
+        found: list[str] = []
+        _collect_expr_params(feat.args, valid_set, found)
+        if feat.when:
+            _collect_expr_params("=" + feat.when, valid_set, found)
+        if feat.target:
+            for p in subtree_params(feat.target, seen):
+                if p not in found:
+                    found.append(p)
+        for inp in feat.inputs:
+            for p in subtree_params(inp, seen):
+                if p not in found:
+                    found.append(p)
+        return found
+
+    independent_parts = (metrics or {}).get("parts") or []
+    listed_ids: set[str] = set()
+    for pinfo in independent_parts:
+        pid = str(pinfo.get("id", ""))
+        if not pid:
+            continue
+        feat = by_id.get(pid)
+        params = subtree_params(pid) or list(numeric_params)
+        rows.append(
+            {
+                "id": pid,
+                "name": pid,
+                "kind": "独立部件",
+                "op": feat.op if feat else "solid",
+                "note": (feat.note if feat and feat.note else "独立部件")
+                + (f" (V={pinfo['volume']:.0f})" if isinstance(pinfo.get("volume"), (int, float)) else ""),
+                "params": params,
+                "stl": pinfo.get("stl"),
+            }
+        )
+        listed_ids.add(pid)
+
+    # For multi-body assemblies, only show the overall model + independent parts
+    # (each already aggregates its subtree parameters). For single-solid models,
+    # show only primary physical sub-components (skip boolean/finishing wrappers
+    # and pattern prototypes).
+    if len(independent_parts) > 1:
+        return rows
+
+    pattern_targets = {
+        feat.target
+        for feat in plan.features
+        if feat.op in {"radial_pattern", "linear_pattern"} and feat.target
+    }
+    primary_ops = {
+        "box",
+        "cylinder",
+        "sphere",
+        "cone",
+        "spur_gear",
+        "extrude_polyline",
+        "extrude_rectangle",
+        "extrude_sketch",
+        "revolve_polyline",
+        "loft",
+        "sweep",
+        "radial_pattern",
+        "linear_pattern",
+    }
+    for i, feat in enumerate(plan.features):
+        fid = feat.id.strip() or f"f{i}"
+        if fid in listed_ids or fid in pattern_targets or feat.op not in primary_ops:
+            continue
+        params = subtree_params(fid)
+        if not params:
+            continue
+        rows.append(
+            {
+                "id": fid,
+                "name": fid,
+                "kind": "子部件",
+                "op": feat.op,
+                "note": feat.note or feat.op,
+                "params": params,
+                "stl": None,
+            }
+        )
+    return rows
 
 
 class AgentSession:
@@ -191,38 +380,99 @@ class AgentSession:
         self.state = RequirementState()
         self._init_slots()
         self.plan: ModelPlan | None = None
+        self._uses_builder: bool = False
+        self._raw_checks: list[CheckSpec] = []
         self.version = 0
         self.repair_count = 0
         self.last_artifacts = Artifacts(log_dir=str(self.session_dir))
         self.last_validation: ValidationReport | None = None
+        self.last_failed: bool = False
+        self._last_request: str = ""
         self.last_success_viewport: str | None = None
         self.pending_questions: list[Question] = []
+        # Tail of the last sandbox stderr, fed to the repair prompt so the
+        # model can see SCA's own error (e.g. "operands are separated in space").
+        self.last_error_log = ""
         self._persist()
 
     # -- public ------------------------------------------------------------
+    def set_llm(self, settings: Settings, llm: LLMClient | None = None) -> None:
+        """Point this session at another provider/model mid-conversation.
+
+        Slots, plans and artifacts are kept; only the model adapter (and the
+        settings that feed prompts/timeouts) changes.  New sessions inherit
+        the settings from the web frontend instead.
+        """
+        self.settings = settings
+        self.llm = llm or build_llm(settings)
+        self._log_event(
+            "model_switch",
+            {
+                "provider": settings.provider,
+                "model": settings.model,
+                "using_mock": settings.using_mock,
+                "fallback_reason": getattr(self.llm, "fallback_reason", ""),
+            },
+        )
+        self._persist()
+
+    def _is_new_part_request(self, text: str) -> bool:
+        """Detect when the user wants a brand-new part rather than editing self.plan."""
+        if self.plan is None:
+            return False
+        heuristic = self._heuristic_updates(text)
+        new_part = heuristic.get("part_type", {}).get("value")
+        if new_part and new_part != self.plan.part:
+            return True
+        if re.search(r"^(?:请|帮我|给我)?\s*(?:重新|另|再|新)?(?:做|画|建|生成|设计)一个", text):
+            if not re.search(
+                r"(在.*上|加上|加个|增加|添加|修改|改成|改为|调整|倒角|圆角|打孔|开孔|挖槽|去掉|取消)",
+                text,
+            ):
+                return True
+        return False
+
+    def _reset_for_new_part(self) -> None:
+        self.plan = None
+        self._uses_builder = False
+        self._raw_checks = []
+        self.pending_questions = []
+        self.last_validation = None
+        self.last_error_log = ""
+        self._init_slots()
+
     def handle(self, text: str) -> AgentResponse:
         text = text.strip()
         self._log_event("user", {"text": text})
         try:
+            if self.last_failed or (self.last_validation and not self.last_validation.passed):
+                recovery = self._handle_failed_followup(text)
+                if recovery is not None:
+                    return recovery
+            self._last_request = text
             if self.plan is not None:
-                patch = parse_modification(text, self.plan.part)
+                patch = parse_modification(text, self.plan.part, self.plan.params)
                 if patch:
                     return self.apply_params(patch, note=text)
-                if self.settings.using_mock:
-                    fields = (
-                        "长度、宽度、高度、滚轮槽宽"
-                        if self.plan.part == "mouse"
-                        else "支撑角度、缺口宽度、底座宽、支撑高、托唇高"
-                    )
-                    return self._response(
-                        AgentStatus.MODEL_READY,
-                        f"当前模型已生成。本轮只支持参数修改：{fields}。请给出具体数值。",
-                    )
-                # A real model can handle structural edits; keep existing state
-                # as context and re-plan.
-                plan_data = self._complete_json("plan", text)
-                self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
-                return self._build(self.plan)
+                if self._is_new_part_request(text):
+                    self._reset_for_new_part()
+                else:
+                    if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+                        if self.plan.part == "mouse":
+                            fields = "长度、宽度、高度、滚轮槽宽"
+                        elif self.plan.part == "phone_stand":
+                            fields = "支撑角度、缺口宽度、底座宽、支撑高、托唇高"
+                        else:
+                            fields = ", ".join(self.plan.params.keys()) or "尺寸参数"
+                        return self._response(
+                            AgentStatus.MODEL_READY,
+                            f"当前模型已生成。本轮只支持参数修改（{fields}），请给出具体数值；或输入「做一个…」切换新零件。",
+                        )
+                    # A real model can handle structural edits; keep existing state
+                    # as context and re-plan.
+                    plan_data = self._complete_json("plan", text)
+                    self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
+                    return self._build(self.plan)
 
             # Deterministic updates first: part inference, typical sizes, and
             # short replies to the previous question.  This prevents the
@@ -260,16 +510,91 @@ class AgentSession:
             self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
             return self._build(self.plan)
         except (CompileError, LLMError, ValueError, json.JSONDecodeError) as exc:
+            self.last_failed = True
+            self.last_error_log = str(exc)
             self._log_event("error", {"text": str(exc)})
-            return self._response(AgentStatus.FAILED, f"处理失败：{exc}")
+            return self._response(
+                AgentStatus.FAILED,
+                f"处理失败：{exc}",
+                questions=self._recovery_questions(),
+            )
         except Exception as exc:  # defensive: keep the session alive
-            self._log_event("error", {"text": f"{type(exc).__name__}: {exc}"})
-            return self._response(AgentStatus.FAILED, f"内部错误：{type(exc).__name__}: {exc}")
+            self.last_failed = True
+            self.last_error_log = f"{type(exc).__name__}: {exc}"
+            self._log_event("error", {"text": self.last_error_log})
+            return self._response(
+                AgentStatus.FAILED,
+                f"内部错误：{type(exc).__name__}: {exc}",
+                questions=self._recovery_questions(),
+            )
+
+    def _resolve_checks(
+        self,
+        raw_checks: list[CheckSpec],
+        params: dict[str, float],
+    ) -> tuple[list[CheckSpec], list[str]]:
+        checks: list[CheckSpec] = []
+        dropped: list[str] = []
+        for check in raw_checks:
+            if check.id not in MEASURABLE_CHECK_IDS and check.id not in params:
+                dropped.append(check.id)
+                continue
+            resolved = check.model_copy(deep=True)
+            if isinstance(resolved.expected, str):
+                raw = resolved.expected.strip()
+                try:
+                    if raw.startswith("="):
+                        resolved.expected = eval_expression(raw[1:], params)
+                    elif raw.startswith("$") and raw[1:] in params:
+                        resolved.expected = params[raw[1:]]
+                except Exception:
+                    pass
+            elif resolved.id in params and not isinstance(resolved.expected, bool):
+                resolved.expected = params[resolved.id]
+            checks.append(resolved)
+        ids = {check.id for check in checks}
+        if "solid_valid" not in ids:
+            checks.insert(0, CheckSpec(id="solid_valid", kind="geometry", expected=True))
+        if "volume_positive" not in ids:
+            checks.insert(1, CheckSpec(id="volume_positive", kind="geometry", expected=True))
+        return checks, dropped
 
     def apply_params(self, patch: dict[str, float], note: str = "") -> AgentResponse:
         if self.plan is None:
             return self._response(AgentStatus.FAILED, "还没有模型，无法修改参数。")
         part = self.plan.part
+        if not self._uses_builder and part not in {"phone_stand", "mouse"} or (
+            not self._uses_builder and self.plan.features and all(f.op in GENERIC_OPS for f in self.plan.features)
+            and part not in {"phone_stand", "mouse"}
+        ):
+            clean: dict[str, float] = {}
+            for key, value in patch.items():
+                if key not in self.plan.params:
+                    continue
+                try:
+                    clean[key] = float(value)
+                except (TypeError, ValueError):
+                    continue
+            if not clean:
+                return self._response(AgentStatus.FAILED, "没有识别到可修改的参数。")
+            plan = self.plan.model_copy(deep=True)
+            plan.params.update(clean)
+            resolved_params = {k: float(v) for k, v in plan.params.items()}
+            if self._raw_checks:
+                plan.checks, _ = self._resolve_checks(self._raw_checks, resolved_params)
+            else:
+                mapping = GENERIC_BBOX_PARAMS.get(part, {})
+                for check in plan.checks:
+                    if check.id in clean:
+                        check.expected = clean[check.id]
+                    elif check.id in mapping and mapping[check.id] in resolved_params:
+                        val = resolved_params[mapping[check.id]]
+                        if part == "flange_plate" and check.id in {"bbox_x", "bbox_y"}:
+                            val *= 2.0
+                        check.expected = val
+            self.plan = plan
+            self._log_event("modify", {"patch": clean, "note": note})
+            return self._build(self.plan)
         if part in GENERIC_PARTS:
             allowed = ALLOWED_PATCHES_BY_PART.get(part, {})
             clean: dict[str, float] = {}
@@ -387,9 +712,17 @@ class AgentSession:
         self._compute_ready()
 
     def _part_type(self) -> str:
+        """Return the requested part name.
+
+        Known parts get optimized builders; any other non-empty name is a
+        custom part expressed with the generic FeatureGraph.  Do not silently
+        coerce unknown names to ``phone_stand`` — that made the agent refuse
+        everything outside the five built-in examples.
+        """
         value = self.state.slots.get("part_type")
-        allowed = {"phone_stand", "mouse"} | GENERIC_PARTS
-        return str(value.value) if value and value.value in allowed else ""
+        if not value or value.value is None:
+            return ""
+        return str(value.value).strip()
 
     def _required_slots(self) -> tuple[str, ...]:
         part = self._part_type()
@@ -515,8 +848,8 @@ class AgentSession:
                 "source": "user",
                 "status": "confirmed",
             }
-        elif "支架" in text or (
-            "手机" in text
+        elif ("手机" in text and "支架" in text) or (
+            "支架" in text
             and re.search(r"(托唇|充电|插线|角度|横竖|竖放|横放)", text)
         ):
             updates["part_type"] = {
@@ -617,19 +950,77 @@ class AgentSession:
         self.state.ready_to_plan = not missing and not self.state.conflicts
         return self.state.ready_to_plan
 
+    def _resolve_params(self, raw: dict[str, Any]) -> dict[str, float]:
+        """Turn ``params`` values into floats.
+
+        Real models sometimes write ``"=19 / sqrt(3)"`` or ``"$T"`` directly in
+        ``params``; resolve those in dependency order instead of failing
+        Pydantic validation.
+        """
+        resolved: dict[str, float] = {}
+        pending = dict(raw)
+        for _ in range(len(pending) + 1):
+            progressed = False
+            for key, value in list(pending.items()):
+                try:
+                    if isinstance(value, bool):
+                        continue
+                    if isinstance(value, (int, float)):
+                        resolved[key] = float(value)
+                    elif isinstance(value, str):
+                        text = value.strip()
+                        if text.startswith("="):
+                            resolved[key] = float(eval_expression(text[1:], resolved))
+                        elif text.startswith("$") and text[1:] in resolved:
+                            resolved[key] = float(resolved[text[1:]])
+                        else:
+                            resolved[key] = float(text)
+                    else:
+                        continue
+                except Exception:
+                    continue
+                pending.pop(key)
+                progressed = True
+            if not pending or not progressed:
+                break
+        for key, value in pending.items():
+            try:
+                resolved[key] = float(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"参数 {key} 无法解析为数值：{value!r}")
+        return resolved
+
     def _normalize_plan(
         self, plan: ModelPlan, fallback: ModelPlan | None = None
     ) -> ModelPlan:
         """Make an LLM plan executable: fill params, infer features, fix checks.
 
-        The LLM is good at choosing values, but unreliable at arithmetic and at
-        repeating the feature list.  This deterministic normalizer keeps the
-        generated script runnable and makes repair plans safe.
+        For real LLMs emitting a valid generic FeatureGraph, preserve their
+        geometry even when the part name matches one of the 5 presets (so users
+        can request custom 8-hole flanges, ribbed brackets, etc.).  MockLLM and
+        legacy op plans fall back to the deterministic builders.
         """
-        part = self._part_type()
-        if part not in {"phone_stand", "mouse"} | GENERIC_PARTS:
-            part = plan.part if plan.part in {"phone_stand", "mouse"} | GENERIC_PARTS else "phone_stand"
+        raw_checks = [check.model_copy(deep=True) for check in plan.checks]
+        plan = plan.model_copy(deep=True)
+        plan.params = self._resolve_params(dict(plan.params))
+        part = str(plan.part or "").strip() or self._part_type() or "phone_stand"
+        if self._part_type() and self._part_type() in KNOWN_PARTS and not plan.features:
+            part = self._part_type()
 
+        has_generic_graph = bool(plan.features) and all(
+            feature.op in GENERIC_OPS for feature in plan.features
+        )
+        is_mock = isinstance(self.llm, MockLLM)
+
+        if part not in KNOWN_PARTS or (
+            has_generic_graph and not is_mock and part not in {"phone_stand", "mouse"}
+        ):
+            self._uses_builder = False
+            self._raw_checks = raw_checks
+            return self._normalize_custom_plan(plan, part)
+
+        self._uses_builder = True
+        self._raw_checks = []
         if part in GENERIC_PARTS:
             builder = GENERIC_PLAN_BUILDERS[part]
             default = builder()
@@ -765,6 +1156,31 @@ class AgentSession:
             assumptions=plan.assumptions,
         )
 
+    def _normalize_custom_plan(self, plan: ModelPlan, part: str) -> ModelPlan:
+        """Keep the LLM's generic FeatureGraph and resolve check expressions."""
+        features = [feature for feature in plan.features if feature.op]
+        if not features:
+            raise ValueError(
+                f"模型没有为「{part}」生成特征图。请补充关键尺寸后重试，"
+                "并确认网页右上角显示的不是 Mock（离线）模式。"
+            )
+        params = {k: float(v) for k, v in plan.params.items()}
+        checks, dropped = self._resolve_checks(plan.checks, params)
+
+        assumptions = list(plan.assumptions)
+        if dropped:
+            assumptions.append(
+                "以下检查项目前无法自动测量，已跳过：" + ", ".join(dropped)
+            )
+        return ModelPlan(
+            part=part,
+            summary=plan.summary or f"通用特征图：{part}",
+            params=params,
+            features=features,
+            checks=checks,
+            assumptions=assumptions,
+        )
+
     def _sync_checks(self, params: dict[str, float]) -> list[CheckSpec]:
         """Keep derived checks consistent after a deterministic parameter edit."""
         if self.plan and self.plan.part == "mouse":
@@ -824,6 +1240,76 @@ class AgentSession:
             checks = [check for check in checks if check.id != "notch_width"]
         return checks
 
+    def _diagnose_failure(self, report: ValidationReport) -> str:
+        err = (self.last_error_log or "").lower()
+        if "separated solids" in err:
+            return "部分实体互不接触，布尔 union 无法合并（可改用 compound 或增加 1~2 mm 重叠）"
+        if "step brep is invalid" in err:
+            return "生成的几何体拓扑无效（常见于孔贴近/超出边界、自交或空实体）"
+        if "fillet" in err or "chamfer" in err:
+            return "倒圆角或倒角参数过大，或边集无法光滑过渡"
+        if "shell" in err:
+            return "抽壳壁厚与截面曲率冲突"
+        if "sweep" in err or "loft" in err:
+            return "放样或扫掠截面/路径自交或法向不一致"
+        return "; ".join(f.message for f in report.failures[:3]) or "未知校验失败"
+
+    def _recovery_questions(self) -> list[Question]:
+        return [
+            Question(
+                slot="recovery",
+                text="请选择下一步操作，或直接输入补充修改要求：",
+                options=[
+                    "继续自动修复",
+                    "简化特征重试",
+                    "改为多部件组合",
+                    "重新描述需求",
+                ],
+            )
+        ]
+
+    def _handle_failed_followup(self, text: str) -> AgentResponse | None:
+        t = text.strip()
+        if re.search(r"(重新描述|重新开始|换个|重做)", t):
+            self._reset_for_new_part()
+            return self._response(
+                AgentStatus.NEED_CLARIFICATION,
+                "已重置当前失败方案，请重新描述零件类型和关键尺寸。",
+            )
+        if re.search(r"(继续|重试|再修|自动修复)", t) and not re.search(r"(简化|多部件|compound)", t):
+            if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+                return None
+            if self.plan is not None:
+                repair_data = self._complete_json("repair", "请根据上次失败日志继续最小修复。")
+            else:
+                repair_data = self._complete_json(
+                    "plan",
+                    f"{self._last_request}\n上次规划/编译失败：{self.last_error_log}\n请修正表达式括号或参数后重新输出合法 ModelPlan。",
+                )
+            self.plan = self._normalize_plan(ModelPlan.model_validate(repair_data), fallback=self.plan)
+            return self._build(self.plan)
+        if re.search(r"(简化|基础|去掉圆角|去掉倒角)", t):
+            if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+                return None
+            prompt = (
+                f"{self._last_request}\n上一次模型生成失败（{self.last_error_log}），请简化特征图重试："
+                "去掉 fillet/chamfer/复杂嵌套公式，改用基础 box/cylinder + union/cut（孔心须完全在板内）重建。"
+            )
+            plan_data = self._complete_json("plan", prompt)
+            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
+            return self._build(self.plan)
+        if re.search(r"(多部件|compound|分体)", t):
+            if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+                return None
+            prompt = (
+                f"{self._last_request}\n请将当前模型各独立零件分别建模后用 compound 组合，"
+                "避免 union 分离实体报错与过长嵌套表达式。"
+            )
+            plan_data = self._complete_json("plan", prompt)
+            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
+            return self._build(self.plan)
+        return None
+
     # -- build / repair ----------------------------------------------------
     def _build(self, plan: ModelPlan) -> AgentResponse:
         self.repair_count = 0
@@ -849,8 +1335,11 @@ class AgentSession:
             )
             report = validate(plan, execution, self.acceptance)
             self.last_validation = report
-            (run_dir / "stdout.log").write_text(execution.stdout, encoding="utf-8")
-            (run_dir / "stderr.log").write_text(execution.stderr, encoding="utf-8")
+            stdout_text = execution.stdout or ""
+            stderr_text = execution.stderr or ""
+            self.last_error_log = "" if report.passed else stderr_text[-4000:]
+            (run_dir / "stdout.log").write_text(stdout_text, encoding="utf-8")
+            (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
             (run_dir / "validation.json").write_text(
                 report.model_dump_json(indent=2), encoding="utf-8"
             )
@@ -886,6 +1375,7 @@ class AgentSession:
         self._persist()
 
         if report.passed:
+            self.last_failed = False
             message = (
                 f"模型已生成并通过校验（v{self.version}）。"
                 f"STEP: {artifacts.step}；截图: {artifacts.viewport_after}"
@@ -893,10 +1383,12 @@ class AgentSession:
             if self.repair_count:
                 message += f"；修复 {self.repair_count} 次后通过"
             return self._response(AgentStatus.MODEL_READY, message, artifacts=artifacts)
-        failures = "; ".join(f.message for f in report.failures[:3]) or "未知校验失败"
+        self.last_failed = True
+        diagnosis = self._diagnose_failure(report)
         return self._response(
             AgentStatus.FAILED,
-            f"模型生成失败（v{self.version}，重试 {self.repair_count} 次）：{failures}",
+            f"模型生成失败（v{self.version}，重试 {self.repair_count} 次）：{diagnosis}",
+            questions=self._recovery_questions(),
             artifacts=artifacts,
         )
 
@@ -960,6 +1452,7 @@ class AgentSession:
             },
             "plan": self.plan.model_dump(mode="json") if self.plan else None,
             "validation": self.last_validation.model_dump(mode="json") if self.last_validation else None,
+            "error_log": self.last_error_log,
             "version": self.version,
         }
 

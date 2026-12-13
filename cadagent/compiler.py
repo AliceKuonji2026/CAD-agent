@@ -61,12 +61,20 @@ _FUNCS = {
     "sin": math.sin,
     "cos": math.cos,
     "tan": math.tan,
+    "asin": math.asin,
+    "acos": math.acos,
+    "atan": math.atan,
+    "atan2": math.atan2,
     "radians": math.radians,
+    "degrees": math.degrees,
     "sqrt": math.sqrt,
+    "hypot": math.hypot,
     "abs": abs,
     "min": min,
     "max": max,
     "round": round,
+    "floor": math.floor,
+    "ceil": math.ceil,
 }
 _CONSTS = {"pi": math.pi, "e": math.e}
 
@@ -301,7 +309,14 @@ def _compile_generic(plan: ModelPlan, run_dir: Path) -> CompileResult:
             call = f"ops.{feature.op}({inputs})"
         lines.append(f"# {fid}: {feature.note or feature.op}")
         lines.append(f"{var} = {call}")
-    lines.append(f"ops.export_model({final_var}, '.', meta={{k: P[k] for k in P}})")
+    final_feature = ordered[-1][0]
+    if final_feature.op == "compound" and final_feature.inputs:
+        parts_arg = ", ".join(f"({item!r}, {vars_by_id[item]})" for item in final_feature.inputs)
+        lines.append(
+            f"ops.export_model({final_var}, '.', meta={{k: P[k] for k in P}}, parts=[{parts_arg}])"
+        )
+    else:
+        lines.append(f"ops.export_model({final_var}, '.', meta={{k: P[k] for k in P}})")
     lines.append("")
     return _write(plan, run_dir, params_json, lines)
 

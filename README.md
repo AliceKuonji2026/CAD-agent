@@ -10,7 +10,9 @@ Phase 1 已把几何层从“零件宏”迁移为**通用 FeatureGraph**：
   `translate` / `rotate` / `scale`；
 - 新零件只需组合这些特征，不再新增 `xxx_body()` 宏；
 - 当前示例：手机支架、鼠标、L 型支架、法兰盘、开口收纳盒；
-- `phone_stand` / `mouse` 的澄清与参数编辑逻辑保留，但编译时也走通用特征图。
+- `phone_stand` / `mouse` 的澄清与参数编辑逻辑保留，但编译时也走通用特征图；
+- **接真实模型后不再限制为这 5 类**：垫圈、齿轮、六角螺母、杯子等任意零件都会
+  由 LLM 写成通用特征图后编译执行（`part` 使用自由字符串）。
 
 ## 一步启动（Windows）
 
@@ -108,12 +110,17 @@ cad-agent-ui
 
 浏览器打开 `http://127.0.0.1:7860`。当前前端支持：
 
-- **对话**：左侧聊天，走 `AgentSession.handle()`；
+- **对话**：左侧聊天，走 `AgentSession.handle()`；顶部徽章实时显示当前模型；
+- **模型切换**：右侧 **⚙️ 模型** 标签页可选服务商 / 模型、填 Key 和 Base URL、
+  **测试连接** / **应用模型**，切换对当前会话立即生效；
 - **实时 3D 预览**：右侧 `Model3D` 直接加载 `model.stl`，可旋转/缩放；
 - **参数修改**：支架（角度/底座宽/支撑高/托唇高/缺口宽）和鼠标（长度/宽度/高度/滚轮槽宽）滑条，点应用后确定性重跑，不经过 LLM；
 - **前后对比**：修改前/修改后截图并排；
 - **校验与计划**：查看 `ValidationReport` 和 `ModelPlan`；
 - **下载**：STEP、STL 和运行目录。
+
+界面使用 Gradio 6 + `Soft` 主题和自定义 CSS（渐变标题卡、卡片式布局、气泡对话），
+并强制浅色模式，避免系统深色主题把 3D 预览和聊天气泡压暗。
 
 前端只依赖 `AgentSession` 的两个方法，不直接 import SCA；以后换 Streamlit/React 不会动核心逻辑。
 
@@ -157,28 +164,54 @@ runs/<session_id>/
 `v1`、`v2` 对应修改前后的模型；`viewport_before` / `viewport_after` 在
 `AgentResponse.artifacts` 中可直接拿来做前后对比。
 
-## 接真实大模型（DeepSeek / GLM / 其他 OpenAI 兼容服务）
+## 多模型支持（DeepSeek / OpenAI / GLM / Qwen / Kimi / Ollama / 自定义）
 
-默认是 **MockLLM**（本地离线程序简易模拟），所以仓库 clone 下来不需要任何 key 就能跑 demo。
-要用你自己的 DeepSeek：
+默认是 **MockLLM**（本地离线规则），所以仓库 clone 下来不需要任何 key 就能跑 demo。
+所有真实模型都走同一个 OpenAI-compatible `/chat/completions` 适配器，
+服务商预设集中在 `cadagent/providers.py`：
+
+| provider | 预设模型 | 默认 Base URL | 密钥环境变量 |
+|---|---|---|---|
+| `deepseek` | `deepseek-chat` / `deepseek-reasoner` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
+| `openai` | `gpt-4o-mini` / `gpt-4o` / `gpt-4.1-*` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `zhipu` | `glm-4-flash` / `glm-4-air` / `glm-4-plus` | `https://open.bigmodel.cn/api/paas/v4` | `ZHIPU_API_KEY` |
+| `dashscope` | `qwen-plus` / `qwen-max` / `qwen-turbo` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` |
+| `moonshot` | `moonshot-v1-8k/32k/128k` | `https://api.moonshot.cn/v1` | `MOONSHOT_API_KEY` |
+| `ollama` | `qwen2.5:7b` / `llama3.1:8b` … | `http://localhost:11434/v1` | 无需 |
+| `custom` | 任意模型 ID | 自填 | `CUSTOM_API_KEY`（可选） |
+
+两种切换方式：
+
+**1）网页里随时切换（推荐）**
+
+打开 UI → 右侧 **⚙️ 模型** 标签页 → 选服务商 / 模型（也可手输任意模型 ID）→
+填 Key / Base URL → 点 **应用模型**。当前会话立即换模型，已生成的模型和参数不会丢；
+点 **测试连接** 可以在不切换的情况下先 ping 一次。密钥只留在进程内，不写磁盘。
+
+**2）`.env` 固定默认值**
 
 ```bash
 cp .env.example .env
 ```
 
-编辑 `.env`：
-
 ```bash
 LLM_PROVIDER=deepseek
 LLM_MODEL=deepseek-chat
 LLM_API_KEY=sk-你的key
+# 也可以不写 key，直接从文件读（一行，引号可选）：
+# LLM_API_KEY_FILE=C:\Users\A\Desktop\key.txt
 LLM_BASE_URL=https://api.deepseek.com
+# 按服务商分别放 key，UI/CLI 切过去时自动复用：
+# OPENAI_API_KEY=sk-...
+# ZHIPU_API_KEY=...
 ```
 
-然后先测连通性：
+测连通性（可临时指定服务商，不写盘）：
 
 ```bash
 python -m cadagent.cli check-llm
+python -m cadagent.cli check-llm --provider deepseek --model deepseek-chat
+python -m cadagent.cli check-llm --provider ollama --model qwen2.5:7b
 ```
 
 再跑对话：
@@ -191,7 +224,11 @@ python -m cadagent.cli chat
 
 - `.env` 已在 `.gitignore` 里，**不要把 key 提交到 GitHub**。
 - 代码使用 OpenAI-compatible `/chat/completions`，没有引入 agent 框架。
-  `cadagent/llm.py` 里的 `OpenAICompatClient` 就是全部网络层。
+  `cadagent/llm.py` 里的 `OpenAICompatClient` 就是全部网络层；
+  `cadagent/providers.py` 只放服务商元数据（URL、推荐模型、环境变量名）。
+- DeepSeek / OpenAI 会自动带 `response_format=json_object`；`deepseek-reasoner`
+  会自动跳过 temperature 和 JSON 模式。缺少 Key 或 Base URL 时会回退到 MockLLM，
+  并在 UI 状态栏说明原因。
 - 接真实模型后，`clarify` / `plan` / `repair` 的 prompt 需要按实际输出继续调；
   MockLLM 只是保证 demo 可复现，不是最终方案。
 
@@ -212,6 +249,7 @@ cad-agent/
 │  ├─ schemas.py          # 5 个契约（Pydantic）
 │  ├─ config.py           # 环境变量 / 版本记录
 │  ├─ llm.py              # LLM 接口 + MockLLM + OpenAI 兼容客户端
+│  ├─ providers.py        # 多服务商预设（URL / 模型 / 环境变量名）
 │  ├─ prompts/            # 澄清/规划/修复提示词
 │  ├─ cadlib/ops.py       # 自研 SCA 工具封装（stand_body / cut_charging_notch / export）
 │  ├─ compiler.py         # ModelPlan -> model.py
@@ -249,7 +287,12 @@ cad-agent/
 
 ## 当前限制
 
-- MockLLM 只覆盖 5 类零件；任意新零件需要真实 LLM + 通用特征图。
+- MockLLM 只覆盖 5 类内置零件；任意新零件需要真实 LLM + 通用特征图。
+- 自定义零件的自动校验只覆盖 STEP 可测量：`solid_valid` / `volume_positive` /
+  `volume` / `surface_area` / `bbox_x/y/z`，以及与 `params` 同名的键；
+  其它 check id 会被跳过并在 `assumptions` 里注明。
+- 自定义零件的几何精度取决于 LLM：复杂阵列可能一次不通过，修复循环会带着
+  SCA 的 stderr（如“实体分离”“布尔失败”）重试；必要时换个描述或补关键尺寸。
 - 鼠标仍是“缩放球体 + 平底”的近似模型，不是工业级人机工学曲面。
 - 圆角/倒角/线性/圆周阵列留到 Phase 2；Phase 1 用多个 `cut` 工具或多次布尔实现。
 - 截图来自 SCA 官方渲染，不是自研渲染器。

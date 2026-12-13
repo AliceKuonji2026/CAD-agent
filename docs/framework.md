@@ -5,9 +5,11 @@
 将自然语言需求变成**可查看、可改参、可校验、可导出**的单零件 CAD 模型。
 基本任务限定为单零件、单智能体；不训练模型、不自研几何内核、不做复杂装配。
 
-当前示例：`phone_stand`、`mouse`、`l_bracket`、`flange_plate`、`open_box`。
-Phase 1 起，几何层统一走通用 FeatureGraph（box/cylinder/sphere/extrude/union/cut/transform）；
-`phone_stand` / `mouse` 只保留澄清与参数编辑逻辑，特征也由通用图生成。
+当前内置示例：`phone_stand`、`mouse`、`l_bracket`、`flange_plate`、`open_box`；
+接真实模型后**不限于这 5 类**，`part` 为自由字符串（如 `gear`、`cup`、`hex_nut`、`washer` 等），
+全部通过通用 FeatureGraph（基础体、放样 `loft`、扫掠 `sweep`、圆周/线性阵列 `radial_pattern`/`linear_pattern`、
+倒圆角/倒角/抽壳 `fillet`/`chamfer`/`shell`、布尔与变换）从零组合生成。
+MockLLM 用于离线演示与回归测试；真实大模型启用时，即使对内置零件名称也优先保留模型生成的通用特征图。
 用户说“正常大小”时使用常见尺寸，不再追问长宽高；鼠标默认 115×62×38 mm，
 手机支架默认 160×78×12 mm、65°。
 
@@ -70,7 +72,8 @@ Validate ─► ValidationReport（进程/几何/需求）
    修复只改图、沙箱风险小。
 
 2. **参数修改走确定性路径。**
-   用户说“角度改成 70°” → 直接更新 `params.json` 并重编译；只有结构变化才回 PLAN。
+   用户说“角度改成 70°”或在网页“参数微调”面板调整任意零件参数 → 直接更新 `params.json`、
+   重算 checks 表达式并重编译，不经过 LLM；只有结构变化才回 PLAN。
    这样多轮修改快、稳定，也不会覆盖未修改的需求。
 
 3. **校验不能只看 exit code。**

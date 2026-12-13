@@ -5,6 +5,12 @@
 将自然语言需求变成**可查看、可改参、可校验、可导出**的单零件 CAD 模型。
 基本任务限定为单零件、单智能体；不训练模型、不自研几何内核、不做复杂装配。
 
+当前示例：`phone_stand`、`mouse`、`l_bracket`、`flange_plate`、`open_box`。
+Phase 1 起，几何层统一走通用 FeatureGraph（box/cylinder/sphere/extrude/union/cut/transform）；
+`phone_stand` / `mouse` 只保留澄清与参数编辑逻辑，特征也由通用图生成。
+用户说“正常大小”时使用常见尺寸，不再追问长宽高；鼠标默认 115×62×38 mm，
+手机支架默认 160×78×12 mm、65°。
+
 自主实现的部分：
 
 | 模块 | 作用 | 文件 |
@@ -23,14 +29,14 @@ SCA 只作为几何内核；LLM 只做澄清、规划和修复。参数修改不
 用户
  │
  ▼
-CLI（后续 Streamlit）
+CLI / Gradio 前端
  │  AgentSession.handle(text)
  ▼
 Clarify ──► RequirementState（槽位 + 来源 + 状态）
  │
-Plan ────► ModelPlan（params + features + checks）
+Plan ────► FeatureGraph（params + features + checks；特征可引用 $param、前序 id、=表达式）
  │
-Compile ─► model.py + params.json
+Compile ─► 拓扑排序 → model.py + params.json
  │
 Execute ─► 子进程执行 model.py（60 s 超时）
  │            └─ SCA：拉伸/布尔/导出 STEP/STL/PNG
@@ -57,9 +63,11 @@ Validate ─► ValidationReport（进程/几何/需求）
 
 ## 4. 三个关键决策
 
-1. **Plan-based 编译，而不是让 LLM 直接写任意 Python。**
-   LLM 输出结构化 `ModelPlan`，编译器生成参数化 `model.py`。好处：可校验、可复现、
-   修复只改 plan、沙箱风险小。若 TA 明确要求直接 codegen，可加 `code_mode`，复用同一套 `cadlib`。
+1. **通用 FeatureGraph 编译，而不是让 LLM 直接写任意 Python。**
+   LLM 输出 `params + features`，每个 feature 是 `box`/`cylinder`/`cut` 等通用操作，
+   可引用参数（`$L`）、前序特征（`target`/`inputs`）和编译期表达式（`=L/2`）。
+   编译器做拓扑排序并生成参数化 `model.py`。好处：新零件只需组合特征、可校验、可复现、
+   修复只改图、沙箱风险小。
 
 2. **参数修改走确定性路径。**
    用户说“角度改成 70°” → 直接更新 `params.json` 并重编译；只有结构变化才回 PLAN。
@@ -76,7 +84,7 @@ Validate ─► ValidationReport（进程/几何/需求）
 | 人 | 主责 | 交付 |
 |---|---|---|
 | 组长 | `schemas.py`、`orchestrator.py`、`cadlib/`、`compiler.py`、`sandbox.py`、`validator.py`、集成 | 可运行闭环 + 接口 v0 + 测试 |
-| 组员 | `prompts/`、CLI/Streamlit 展示层、`cases/` 输入与验收、`docs/`、演示视频 | prompt v1、case 验收表、演示脚本、报告素材 |
+| 组员 | `prompts/`、Gradio 展示层、`cases/` 输入与验收、`docs/`、演示视频 | prompt v1、case 验收表、演示脚本、报告素材 |
 
 组员不碰几何内核和沙箱；所有工作对着 `AgentResponse` 和 `case.json` 的契约做。
 

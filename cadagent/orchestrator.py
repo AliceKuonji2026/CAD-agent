@@ -10,8 +10,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .cadlib import GENERIC_OPS, OPS
 from .compiler import CompileError, compile_plan
 from .config import Settings
+from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
 from .llm import LLMClient, LLMError, build_llm, parse_json
 from .sandbox import execute
 from .schemas import (
@@ -30,7 +32,6 @@ from .schemas import (
 )
 from .validator import validate
 
-REQUIRED_SLOTS = ("device_size", "orientation", "support_angle", "charging")
 ALLOWED_PATCHES: dict[str, tuple[float, float]] = {
     "angle": (30.0, 85.0),
     "notch_w": (0.0, 60.0),
@@ -38,12 +39,114 @@ ALLOWED_PATCHES: dict[str, tuple[float, float]] = {
     "support_h": (30.0, 120.0),
     "lip_h": (5.0, 30.0),
 }
+ALLOWED_PATCHES_BY_PART: dict[str, dict[str, tuple[float, float]]] = {
+    "phone_stand": ALLOWED_PATCHES,
+    "mouse": {
+        "length": (60.0, 200.0),
+        "width": (30.0, 120.0),
+        "height": (15.0, 80.0),
+        "slot_w": (0.0, 30.0),
+    },
+    "l_bracket": {
+        "L": (30.0, 200.0),
+        "W": (20.0, 160.0),
+        "T": (2.0, 20.0),
+        "H": (20.0, 160.0),
+        "hole_r": (1.0, 10.0),
+    },
+    "flange_plate": {
+        "R": (15.0, 150.0),
+        "T": (2.0, 40.0),
+        "bore_r": (2.0, 80.0),
+        "bolt_r": (10.0, 130.0),
+        "bolt_hole_r": (1.0, 12.0),
+    },
+    "open_box": {
+        "L": (30.0, 250.0),
+        "W": (20.0, 200.0),
+        "H": (10.0, 150.0),
+        "t": (1.0, 15.0),
+    },
+}
+
+GENERIC_PARTS = set(GENERIC_PLAN_BUILDERS)
+GENERIC_BBOX_PARAMS: dict[str, dict[str, str]] = {
+    "l_bracket": {"bbox_x": "L", "bbox_y": "H", "bbox_z": "W"},
+    "flange_plate": {"bbox_x": "R", "bbox_y": "R", "bbox_z": "T"},
+    "open_box": {"bbox_x": "L", "bbox_y": "H", "bbox_z": "W"},
+}
+
+DEFAULT_STAND_PARAMS: dict[str, float] = {
+    "base_w": 120.0,
+    "base_d": 80.0,
+    "base_t": 4.0,
+    "support_h": 72.0,
+    "support_t": 4.0,
+    "angle": 65.0,
+    "lip_h": 14.0,
+    "lip_t": 4.0,
+    "notch_w": 0.0,
+    "notch_h": 12.0,
+}
+DEFAULT_MOUSE_PARAMS: dict[str, float] = {
+    "length": 115.0,
+    "width": 62.0,
+    "height": 38.0,
+    "slot_w": 10.0,
+    "slot_l": 8.0,
+    "slot_d": 12.0,
+}
+DEFAULT_PHONE_SIZE = [160.0, 78.0, 12.0]
+PARAM_RANGES: dict[str, tuple[float, float]] = {
+    "base_w": (60.0, 220.0),
+    "base_d": (40.0, 160.0),
+    "base_t": (2.0, 12.0),
+    "support_h": (30.0, 120.0),
+    "support_t": (2.0, 12.0),
+    "angle": (30.0, 85.0),
+    "lip_h": (5.0, 30.0),
+    "lip_t": (2.0, 12.0),
+    "notch_w": (0.0, 60.0),
+    "notch_h": (2.0, 30.0),
+}
+MOUSE_RANGES: dict[str, tuple[float, float]] = {
+    "length": (60.0, 200.0),
+    "width": (30.0, 120.0),
+    "height": (15.0, 80.0),
+    "slot_w": (0.0, 30.0),
+    "slot_l": (2.0, 20.0),
+    "slot_d": (2.0, 24.0),
+}
+CANONICAL_CHECKS = {
+    "solid_valid",
+    "volume_positive",
+    "bbox_x",
+    "bbox_y",
+    "bbox_z",
+    "support_angle",
+    "notch_width",
+}
 
 
-def parse_modification(text: str) -> dict[str, float] | None:
+def parse_modification(text: str, part: str = "phone_stand") -> dict[str, float] | None:
     """Small deterministic NL->parameter patch parser for the offline demo."""
     patch: dict[str, float] = {}
-    patterns: dict[str, list[str]] = {
+    if part == "mouse":
+        patterns: dict[str, list[str]] = {
+            "length": [r"(?:长度|长)\s*(?:改成|调整为|改为|换成|设为|调到|到)?\s*(\d+(?:\.\d+)?)"],
+            "width": [r"(?:宽度|宽)\s*(?:改成|调整为|改为|换成|设为|调到|到)?\s*(\d+(?:\.\d+)?)"],
+            "height": [r"(?:高度|高)\s*(?:改成|调整为|改为|换成|设为|调到|到)?\s*(\d+(?:\.\d+)?)"],
+            "slot_w": [r"(?:滚轮|槽)\s*(?:宽|宽度)?\s*(?:改成|调整为|改为|换成|设为|调到|到)?\s*(\d+(?:\.\d+)?)"],
+        }
+        for key, alternatives in patterns.items():
+            for pattern in alternatives:
+                match = re.search(pattern, text)
+                if match:
+                    patch[key] = float(match.group(1))
+                    break
+        return patch or None
+
+    patterns = {
         "angle": [
             r"角度\s*(?:改成|调整为|改为|换成|设为|调到|到)?\s*(\d+(?:\.\d+)?)",
             r"(\d+(?:\.\d+)?)\s*(?:°|度)",
@@ -93,6 +196,7 @@ class AgentSession:
         self.last_artifacts = Artifacts(log_dir=str(self.session_dir))
         self.last_validation: ValidationReport | None = None
         self.last_success_viewport: str | None = None
+        self.pending_questions: list[Question] = []
         self._persist()
 
     # -- public ------------------------------------------------------------
@@ -101,19 +205,34 @@ class AgentSession:
         self._log_event("user", {"text": text})
         try:
             if self.plan is not None:
-                patch = parse_modification(text)
+                patch = parse_modification(text, self.plan.part)
                 if patch:
                     return self.apply_params(patch, note=text)
                 if self.settings.using_mock:
+                    fields = (
+                        "长度、宽度、高度、滚轮槽宽"
+                        if self.plan.part == "mouse"
+                        else "支撑角度、缺口宽度、底座宽、支撑高、托唇高"
+                    )
                     return self._response(
                         AgentStatus.MODEL_READY,
-                        "当前模型已生成。本轮只支持参数修改：支撑角度、缺口宽度、底座宽、支撑高、托唇高。"
-                        "请给出具体数值，例如“把角度改成 70 度”。",
+                        f"当前模型已生成。本轮只支持参数修改：{fields}。请给出具体数值。",
                     )
                 # A real model can handle structural edits; keep existing state
                 # as context and re-plan.
                 plan_data = self._complete_json("plan", text)
-                self.plan = ModelPlan.model_validate(plan_data)
+                self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
+                return self._build(self.plan)
+
+            # Deterministic updates first: part inference, typical sizes, and
+            # short replies to the previous question.  This prevents the
+            # "需要 → 还问需要 → 再问需要" loop.
+            self._apply_updates(self._pending_updates(text))
+            self._apply_updates(self._heuristic_updates(text))
+            if self._compute_ready():
+                self.pending_questions = []
+                plan_data = self._complete_json("plan", text)
+                self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
                 return self._build(self.plan)
 
             data = self._complete_json("clarify", text)
@@ -130,13 +249,15 @@ class AgentSession:
                         )
                     )
             if not self._compute_ready():
+                self.pending_questions = questions
                 message = data.get("message") or "我需要再确认几个条件："
                 self._log_event("agent", {"text": message, "questions": [q.model_dump() for q in questions]})
                 self._persist()
                 return self._response(AgentStatus.NEED_CLARIFICATION, message, questions=questions)
 
+            self.pending_questions = []
             plan_data = self._complete_json("plan", text)
-            self.plan = ModelPlan.model_validate(plan_data)
+            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
             return self._build(self.plan)
         except (CompileError, LLMError, ValueError, json.JSONDecodeError) as exc:
             self._log_event("error", {"text": str(exc)})
@@ -148,11 +269,42 @@ class AgentSession:
     def apply_params(self, patch: dict[str, float], note: str = "") -> AgentResponse:
         if self.plan is None:
             return self._response(AgentStatus.FAILED, "还没有模型，无法修改参数。")
+        part = self.plan.part
+        if part in GENERIC_PARTS:
+            allowed = ALLOWED_PATCHES_BY_PART.get(part, {})
+            clean: dict[str, float] = {}
+            for key, value in patch.items():
+                if key not in allowed:
+                    continue
+                low, high = allowed[key]
+                if not (low <= float(value) <= high):
+                    return self._response(
+                        AgentStatus.FAILED,
+                        f"参数 {key}={value} 超出允许范围 [{low}, {high}]，请换一个值。",
+                    )
+                clean[key] = float(value)
+            if not clean:
+                return self._response(AgentStatus.FAILED, "没有识别到可修改的参数。")
+            plan = self.plan.model_copy(deep=True)
+            plan.params.update(clean)
+            mapping = GENERIC_BBOX_PARAMS.get(part, {})
+            for check in plan.checks:
+                param = mapping.get(check.id)
+                if param is None or param not in plan.params:
+                    continue
+                value = float(plan.params[param])
+                if part == "flange_plate" and check.id in {"bbox_x", "bbox_y"}:
+                    value *= 2.0
+                check.expected = value
+            self.plan = plan
+            self._log_event("modify", {"patch": clean, "note": note})
+            return self._build(self.plan)
+        allowed = ALLOWED_PATCHES_BY_PART.get(part, {})
         clean: dict[str, float] = {}
         for key, value in patch.items():
-            if key not in ALLOWED_PATCHES:
+            if key not in allowed:
                 continue
-            low, high = ALLOWED_PATCHES[key]
+            low, high = allowed[key]
             if not (low <= float(value) <= high):
                 return self._response(
                     AgentStatus.FAILED,
@@ -164,18 +316,19 @@ class AgentSession:
 
         params = dict(self.plan.params)
         params.update(clean)
-        features = [f for f in self.plan.features if f.op != "cut_charging_notch"]
-        if float(params.get("notch_w", 0.0)) > 0:
-            features.append(Feature(op="cut_charging_notch", note="参数修改：保留充电缺口"))
+        if part == "mouse":
+            features = PART_GRAPH_BUILDERS["mouse"](params).features
+        else:
+            features = PART_GRAPH_BUILDERS["phone_stand"](params).features
         self.plan = ModelPlan(
-            part=self.plan.part,
+            part=part,
             summary=self.plan.summary,
             params=params,
             features=features,
             checks=self._sync_checks(params),
             assumptions=self.plan.assumptions,
         )
-        if "angle" in clean:
+        if part == "phone_stand" and "angle" in clean:
             self.state.slots["support_angle"] = Slot(
                 name="support_angle",
                 value=params["angle"],
@@ -190,6 +343,9 @@ class AgentSession:
     # -- dialogue ----------------------------------------------------------
     def _init_slots(self) -> None:
         self.state.slots = {
+            "part_type": Slot(
+                name="part_type", source=SlotSource.USER, status=SlotStatus.MISSING
+            ),
             "device_size": Slot(
                 name="device_size", unit="mm", source=SlotSource.USER, status=SlotStatus.MISSING
             ),
@@ -203,8 +359,13 @@ class AgentSession:
                 source=SlotSource.AGENT,
                 status=SlotStatus.SUGGESTED,
             ),
+            # Charging notch is optional.  Defaulting to "no" avoids the
+            # endless "需要缺口吗" loop when the user does not care.
             "charging": Slot(
-                name="charging", source=SlotSource.USER, status=SlotStatus.MISSING
+                name="charging",
+                value=False,
+                source=SlotSource.AGENT,
+                status=SlotStatus.CONFIRMED,
             ),
             "structure": Slot(
                 name="structure",
@@ -225,10 +386,229 @@ class AgentSession:
             self.state.slots[name] = Slot(**merged)
         self._compute_ready()
 
+    def _part_type(self) -> str:
+        value = self.state.slots.get("part_type")
+        allowed = {"phone_stand", "mouse"} | GENERIC_PARTS
+        return str(value.value) if value and value.value in allowed else ""
+
+    def _required_slots(self) -> tuple[str, ...]:
+        part = self._part_type()
+        if part == "mouse" or part in GENERIC_PARTS:
+            return ("part_type",)
+        if part == "phone_stand":
+            return ("part_type", "device_size", "orientation", "support_angle")
+        return ("part_type",)
+
+    def _pending_updates(self, text: str) -> dict[str, Any]:
+        """Handle short replies to the previous clarification questions."""
+        if not self.pending_questions:
+            return {}
+        updates: dict[str, Any] = {}
+        negative = re.search(r"(不需要|不要|不用|否|去掉|取消)", text)
+        positive = None if negative else re.search(
+            r"(需要|要|可以|好|行|没问题|是|对|用|采用|照你说的|按你说的|正常|随便|你定|合适)",
+            text,
+        )
+        for question in self.pending_questions:
+            slot = question.slot
+            if slot == "charging":
+                if negative:
+                    updates["charging"] = {
+                        "value": False,
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+                elif positive:
+                    updates["charging"] = {
+                        "value": True,
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+            elif slot == "support_angle":
+                if positive:
+                    current = self.state.slots.get("support_angle")
+                    updates["support_angle"] = {
+                        "value": current.value if current and current.value is not None else 65.0,
+                        "unit": "deg",
+                        "source": "agent",
+                        "status": "confirmed",
+                    }
+            elif slot == "orientation":
+                if "横竖" in text or "都可以" in text or "都放" in text:
+                    updates["orientation"] = {
+                        "value": "both",
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+                elif "竖" in text:
+                    updates["orientation"] = {
+                        "value": "portrait",
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+                elif "横" in text:
+                    updates["orientation"] = {
+                        "value": "landscape",
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+            elif slot == "device_size":
+                match = re.search(
+                    r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
+                    r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
+                    r"(\d+(?:\.\d+)?)",
+                    text,
+                )
+                if match:
+                    updates["device_size"] = {
+                        "value": [float(match.group(1)), float(match.group(2)), float(match.group(3))],
+                        "unit": "mm",
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+                elif positive:
+                    updates["device_size"] = {
+                        "value": list(DEFAULT_PHONE_SIZE),
+                        "unit": "mm",
+                        "source": "agent",
+                        "status": "confirmed",
+                    }
+            elif slot == "part_type":
+                if "鼠标" in text:
+                    updates["part_type"] = {
+                        "value": "mouse",
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+                elif "支架" in text or "手机" in text:
+                    updates["part_type"] = {
+                        "value": "phone_stand",
+                        "source": "user",
+                        "status": "confirmed",
+                    }
+        return updates
+
+    def _heuristic_updates(self, text: str) -> dict[str, Any]:
+        """Cheap intent extraction before the LLM; keeps common cases moving."""
+        updates: dict[str, Any] = {}
+        if "鼠标" in text:
+            updates["part_type"] = {
+                "value": "mouse",
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif re.search(r"(法兰|法兰盘|flange)", text):
+            updates["part_type"] = {
+                "value": "flange_plate",
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif re.search(r"(L\s*型|角码|角铁|直角).{0,8}支架|支架.{0,8}(L\s*型|角码|角铁)", text):
+            updates["part_type"] = {
+                "value": "l_bracket",
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif re.search(r"(收纳盒|开口盒|方盒|盒子)", text):
+            updates["part_type"] = {
+                "value": "open_box",
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif "支架" in text or (
+            "手机" in text
+            and re.search(r"(托唇|充电|插线|角度|横竖|竖放|横放)", text)
+        ):
+            updates["part_type"] = {
+                "value": "phone_stand",
+                "source": "user",
+                "status": "confirmed",
+            }
+
+        part = updates.get("part_type", {}).get("value") or self._part_type()
+        if part == "phone_stand":
+            match = re.search(
+                r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
+                r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
+                r"(\d+(?:\.\d+)?)",
+                text,
+            )
+            if match:
+                updates["device_size"] = {
+                    "value": [float(match.group(1)), float(match.group(2)), float(match.group(3))],
+                    "unit": "mm",
+                    "source": "user",
+                    "status": "confirmed",
+                }
+            if re.search(r"(横竖|竖横|都放|都可以|横放.*竖放|竖放.*横放)", text):
+                updates["orientation"] = {
+                    "value": "both",
+                    "source": "user",
+                    "status": "confirmed",
+                }
+            elif "竖" in text:
+                updates["orientation"] = {
+                    "value": "portrait",
+                    "source": "user",
+                    "status": "confirmed",
+                }
+            elif "横" in text:
+                updates["orientation"] = {
+                    "value": "landscape",
+                    "source": "user",
+                    "status": "confirmed",
+                }
+            angle = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|度)", text)
+            if angle:
+                updates["support_angle"] = {
+                    "value": float(angle.group(1)),
+                    "unit": "deg",
+                    "source": "user",
+                    "status": "confirmed",
+                }
+
+        if re.search(r"(充电|插线|数据线|缺口|避让)", text):
+            updates["charging"] = {
+                "value": not bool(re.search(r"(不需要|不要|不用|去掉|取消)", text)),
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif re.search(r"(不需要|不要).{0,4}(缺口|充电)", text):
+            updates["charging"] = {
+                "value": False,
+                "source": "user",
+                "status": "confirmed",
+            }
+
+        delegate = re.search(
+            r"(正常大小|普通大小|常规|随便|你定|照你说的|按你说的|尺寸合适|都可以|默认)",
+            text,
+        )
+        if delegate:
+            if part == "phone_stand":
+                updates.setdefault(
+                    "device_size",
+                    {
+                        "value": list(DEFAULT_PHONE_SIZE),
+                        "unit": "mm",
+                        "source": "agent",
+                        "status": "confirmed",
+                    },
+                )
+                updates.setdefault(
+                    "orientation",
+                    {"value": "both", "source": "agent", "status": "confirmed"},
+                )
+                updates.setdefault(
+                    "support_angle",
+                    {"value": 65.0, "unit": "deg", "source": "agent", "status": "confirmed"},
+                )
+        return updates
+
     def _compute_ready(self) -> bool:
         missing = [
             name
-            for name in REQUIRED_SLOTS
+            for name in self._required_slots()
             if name not in self.state.slots
             or self.state.slots[name].status != SlotStatus.CONFIRMED
             or self.state.slots[name].value is None
@@ -237,8 +617,183 @@ class AgentSession:
         self.state.ready_to_plan = not missing and not self.state.conflicts
         return self.state.ready_to_plan
 
+    def _normalize_plan(
+        self, plan: ModelPlan, fallback: ModelPlan | None = None
+    ) -> ModelPlan:
+        """Make an LLM plan executable: fill params, infer features, fix checks.
+
+        The LLM is good at choosing values, but unreliable at arithmetic and at
+        repeating the feature list.  This deterministic normalizer keeps the
+        generated script runnable and makes repair plans safe.
+        """
+        part = self._part_type()
+        if part not in {"phone_stand", "mouse"} | GENERIC_PARTS:
+            part = plan.part if plan.part in {"phone_stand", "mouse"} | GENERIC_PARTS else "phone_stand"
+
+        if part in GENERIC_PARTS:
+            builder = GENERIC_PLAN_BUILDERS[part]
+            default = builder()
+            overrides: dict[str, float] = {}
+            for key, value in plan.params.items():
+                if key in default.params:
+                    try:
+                        overrides[key] = float(value)
+                    except (TypeError, ValueError):
+                        continue
+            built = builder(overrides)
+            built.summary = plan.summary or built.summary
+            if plan.assumptions:
+                built.assumptions = plan.assumptions
+            return built
+
+        if part == "mouse":
+            params = dict(DEFAULT_MOUSE_PARAMS)
+            if fallback is not None:
+                params.update(fallback.params)
+            for key, value in plan.params.items():
+                if key not in params:
+                    continue
+                try:
+                    params[key] = float(value)
+                except (TypeError, ValueError):
+                    continue
+            for key, (low, high) in MOUSE_RANGES.items():
+                if key in params:
+                    params[key] = min(high, max(low, float(params[key])))
+            features = PART_GRAPH_BUILDERS["mouse"](params).features
+            extras = [c for c in plan.checks if c.id not in CANONICAL_CHECKS]
+            checks: list[CheckSpec] = list(extras)
+            checks.extend(
+                [
+                    CheckSpec(id="solid_valid", kind="geometry", expected=True),
+                    CheckSpec(id="volume_positive", kind="geometry", expected=True),
+                    CheckSpec(
+                        id="bbox_x",
+                        kind="requirement",
+                        expected=params["length"],
+                        tol=0.5,
+                        unit="mm",
+                    ),
+                    CheckSpec(
+                        id="bbox_y",
+                        kind="requirement",
+                        expected=params["width"],
+                        tol=0.5,
+                        unit="mm",
+                    ),
+                    CheckSpec(
+                        id="bbox_z",
+                        kind="requirement",
+                        expected=params["height"],
+                        tol=0.5,
+                        unit="mm",
+                    ),
+                ]
+            )
+            return ModelPlan(
+                part="mouse",
+                summary=plan.summary or "常见尺寸的无线鼠标外壳，顶部带滚轮槽。",
+                params=params,
+                features=features,
+                checks=checks,
+                assumptions=plan.assumptions,
+            )
+
+        params = dict(DEFAULT_STAND_PARAMS)
+        if fallback is not None:
+            params.update(fallback.params)
+        for key, value in plan.params.items():
+            if key not in params:
+                continue
+            try:
+                params[key] = float(value)
+            except (TypeError, ValueError):
+                continue
+        for key, (low, high) in PARAM_RANGES.items():
+            if key in params:
+                params[key] = min(high, max(low, float(params[key])))
+        if params["notch_w"] > 0:
+            params["notch_h"] = max(2.0, float(params.get("notch_h", 12.0)))
+
+        features = PART_GRAPH_BUILDERS["phone_stand"](params).features
+
+        extras = [c for c in plan.checks if c.id not in CANONICAL_CHECKS]
+        checks = list(extras)
+        checks.extend(
+            [
+                CheckSpec(id="solid_valid", kind="geometry", expected=True),
+                CheckSpec(id="volume_positive", kind="geometry", expected=True),
+                CheckSpec(
+                    id="bbox_x",
+                    kind="requirement",
+                    expected=params["base_w"],
+                    tol=0.5,
+                    unit="mm",
+                ),
+                CheckSpec(
+                    id="bbox_z",
+                    kind="requirement",
+                    expected=round(params["base_t"] + params["support_h"], 1),
+                    tol=0.5,
+                    unit="mm",
+                ),
+                CheckSpec(
+                    id="support_angle",
+                    kind="requirement",
+                    expected=params["angle"],
+                    tol=2.0,
+                    unit="deg",
+                ),
+            ]
+        )
+        if params["notch_w"] > 0:
+            checks.append(
+                CheckSpec(
+                    id="notch_width",
+                    kind="requirement",
+                    expected=params["notch_w"],
+                    tol=0.5,
+                    unit="mm",
+                )
+            )
+        return ModelPlan(
+            part="phone_stand",
+            summary=plan.summary or "桌面手机支架：底板、后支撑、前托唇，可选充电缺口。",
+            params=params,
+            features=features,
+            checks=checks,
+            assumptions=plan.assumptions,
+        )
+
     def _sync_checks(self, params: dict[str, float]) -> list[CheckSpec]:
         """Keep derived checks consistent after a deterministic parameter edit."""
+        if self.plan and self.plan.part == "mouse":
+            return [
+                CheckSpec(id="solid_valid", kind="geometry", expected=True),
+                CheckSpec(id="volume_positive", kind="geometry", expected=True),
+                CheckSpec(
+                    id="bbox_x",
+                    kind="requirement",
+                    expected=float(params["length"]),
+                    tol=0.5,
+                    unit="mm",
+                ),
+                CheckSpec(
+                    id="bbox_y",
+                    kind="requirement",
+                    expected=float(params["width"]),
+                    tol=0.5,
+                    unit="mm",
+                ),
+                CheckSpec(
+                    id="bbox_z",
+                    kind="requirement",
+                    expected=float(params["height"]),
+                    tol=0.5,
+                    unit="mm",
+                ),
+            ]
+
         checks: list[CheckSpec] = []
         source_checks = self.plan.checks if self.plan else []
         for check in source_checks:
@@ -281,6 +836,10 @@ class AgentSession:
         while True:
             self.version += 1
             run_dir = self.session_dir / f"v{self.version}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "plan.json").write_text(
+                plan.model_dump_json(indent=2), encoding="utf-8"
+            )
             compile_result = compile_plan(plan, run_dir)
             execution = execute(
                 compile_result.model_py,
@@ -307,7 +866,9 @@ class AgentSession:
                 break
             self.repair_count += 1
             repair_data = self._complete_json("repair", "")
-            plan = ModelPlan.model_validate(repair_data)
+            plan = self._normalize_plan(
+                ModelPlan.model_validate(repair_data), fallback=plan
+            )
             self.plan = plan
 
         artifacts = Artifacts(
@@ -375,6 +936,7 @@ class AgentSession:
                     "model": result.model,
                     "latency_ms": result.latency_ms,
                     "usage": result.usage,
+                    "raw": result.text[:4000],
                 },
             )
             try:

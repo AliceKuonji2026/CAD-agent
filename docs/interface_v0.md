@@ -29,10 +29,10 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `part` | str | 零件类型，当前 `phone_stand` |
+| `part` | str | 零件类型：`phone_stand` / `mouse` |
 | `summary` | str | 一句话说明 |
 | `params` | dict[str, float] | 关键尺寸，参数化源 |
-| `features` | list[Feature] | 工具调用序列，如 `stand_body`、`cut_charging_notch` |
+| `features` | list[Feature] | 工具调用序列，如 `stand_body`、`cut_charging_notch`、`mouse_body`、`cut_scroll_slot` |
 | `checks` | list[CheckSpec] | 自检项 |
 | `assumptions` | list[str] | Agent 假设 |
 

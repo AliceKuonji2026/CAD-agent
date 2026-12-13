@@ -6,19 +6,22 @@
 >
 > 1. 环境：Python 3.12 + simplecadapi 2.3.0.post1 已跑通，能导出 STEP 并在 SCA 编辑器查看。
 > 2. 技术路线：自研轻量状态机 + SCA 工具封装 + 三层校验；LLM 负责澄清/规划/修复，不直接用现成 CAD agent。
-> 3. 目前 demo：从“做个小支架”开始追问设备尺寸和放置方式，生成参数化手机支架，导出 STEP；再说“角度改成 70 度”会保留其他参数并重建。
+> 3. 目前 demo：支持手机支架和鼠标；“做一个鼠标模型，正常大小”会直接按 115×62×38 mm 生成，不追问尺寸；支架说“角度改成 70 度”会保留其他参数并重建。
 > 4. 分工：我负责核心闭环；组员负责澄清 prompt、测试用例、展示层和文档。
-> 5. 本周目标：接真实 LLM，补第二个零件和 3 组 case；下周做多轮修改和报告草稿。
+> 5. 本周目标：已接上 DeepSeek（`check-llm` 通过），补第二个零件和 3 组 case；下周做多轮修改和报告草稿。
 
 ## 30 秒演示
 
 ```bash
-cd ~/Desktop/Lab/L01/projects/project3/cad-agent
+cd ~/Desktop/cad-agent-project3
 # 已激活 Windows .venv 或 WSL cadagent 环境后：
 python -m cadagent.cli demo
+# 可选：网页前端
+python app.py
 ```
 
 展示 `runs/<session>/v1/viewport.png` 和 `v2/viewport.png` 的前后对比，以及 `model.step`。
+如果网络正常，打开 `http://127.0.0.1:7860`，演示聊天 + 右侧 STL 实时预览 + 参数滑条修改；再输入“做一个鼠标模型，正常大小”展示默认尺寸与鼠标预览。
 
 ## 想确认的问题（按优先级）
 

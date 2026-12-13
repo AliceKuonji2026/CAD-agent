@@ -17,6 +17,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import Settings
+from .feature_graphs import GENERIC_PLAN_BUILDERS
+
+GENERIC_PARTS = set(GENERIC_PLAN_BUILDERS)
 
 
 class LLMError(RuntimeError):
@@ -124,46 +127,95 @@ class MockLLM(LLMClient):
         slots = dict(context.get("slots", {}))
         updates: dict[str, Any] = {}
 
-        m = re.search(
-            r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
-            r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
-            r"(\d+(?:\.\d+)?)",
-            text,
-        )
-        if m:
-            updates["device_size"] = {
-                "value": [float(m.group(1)), float(m.group(2)), float(m.group(3))],
-                "unit": "mm",
+        if "鼠标" in text:
+            updates["part_type"] = {"value": "mouse", "source": "user", "status": "confirmed"}
+        elif re.search(r"(法兰|法兰盘|flange)", text):
+            updates["part_type"] = {
+                "value": "flange_plate",
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif re.search(r"(L\s*型|角码|角铁|直角).{0,8}支架|支架.{0,8}(L\s*型|角码|角铁)", text):
+            updates["part_type"] = {
+                "value": "l_bracket",
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif re.search(r"(收纳盒|开口盒|方盒|盒子)", text):
+            updates["part_type"] = {
+                "value": "open_box",
+                "source": "user",
+                "status": "confirmed",
+            }
+        elif "支架" in text or (
+            "手机" in text and re.search(r"(托唇|充电|插线|角度|横竖|竖放|横放)", text)
+        ):
+            updates["part_type"] = {
+                "value": "phone_stand",
                 "source": "user",
                 "status": "confirmed",
             }
 
-        if re.search(r"(横竖|竖横|都放|都可以|横放.*竖放|竖放.*横放)", text):
-            updates["orientation"] = {"value": "both", "source": "user", "status": "confirmed"}
-        elif "竖" in text:
-            updates["orientation"] = {"value": "portrait", "source": "user", "status": "confirmed"}
-        elif "横" in text:
-            updates["orientation"] = {"value": "landscape", "source": "user", "status": "confirmed"}
+        merged = _merge_slots(slots, updates)
+        part = str(_slot_value(merged, "part_type", ""))
+        if part == "phone_stand":
+            m = re.search(
+                r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
+                r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[×xX*]\s*"
+                r"(\d+(?:\.\d+)?)",
+                text,
+            )
+            if m:
+                updates["device_size"] = {
+                    "value": [float(m.group(1)), float(m.group(2)), float(m.group(3))],
+                    "unit": "mm",
+                    "source": "user",
+                    "status": "confirmed",
+                }
 
-        angle = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|度)", text)
-        if angle:
-            updates["support_angle"] = {
-                "value": float(angle.group(1)),
-                "unit": "deg",
-                "source": "user",
-                "status": "confirmed",
-            }
+            if re.search(r"(横竖|竖横|都放|都可以|横放.*竖放|竖放.*横放)", text):
+                updates["orientation"] = {"value": "both", "source": "user", "status": "confirmed"}
+            elif "竖" in text:
+                updates["orientation"] = {"value": "portrait", "source": "user", "status": "confirmed"}
+            elif "横" in text:
+                updates["orientation"] = {"value": "landscape", "source": "user", "status": "confirmed"}
 
-        if re.search(r"(充电|插线|数据线|缺口|避让)", text):
-            updates["charging"] = {
-                "value": not bool(_NEGATIVE.search(text)),
-                "source": "user",
-                "status": "confirmed",
-            }
-        elif _NEGATIVE.search(text) and "充" in text:
-            updates["charging"] = {"value": False, "source": "user", "status": "confirmed"}
-        elif re.search(r"不需要|不要", text) and _slot_status(slots, "charging") != "confirmed":
-            updates["charging"] = {"value": False, "source": "user", "status": "confirmed"}
+            angle = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|度)", text)
+            if angle:
+                updates["support_angle"] = {
+                    "value": float(angle.group(1)),
+                    "unit": "deg",
+                    "source": "user",
+                    "status": "confirmed",
+                }
+
+            if re.search(r"(充电|插线|数据线|缺口|避让)", text):
+                updates["charging"] = {
+                    "value": not bool(_NEGATIVE.search(text)),
+                    "source": "user",
+                    "status": "confirmed",
+                }
+            elif re.search(r"(不需要|不要).{0,4}(缺口|充电)", text):
+                updates["charging"] = {"value": False, "source": "user", "status": "confirmed"}
+
+            if re.search(r"(正常大小|普通大小|常规|随便|你定|照你说的|按你说的|尺寸合适|默认)", text):
+                updates.setdefault(
+                    "device_size",
+                    {
+                        "value": [160.0, 78.0, 12.0],
+                        "unit": "mm",
+                        "source": "agent",
+                        "status": "confirmed",
+                    },
+                )
+                updates.setdefault(
+                    "orientation",
+                    {"value": "both", "source": "agent", "status": "confirmed"},
+                )
+                updates.setdefault(
+                    "support_angle",
+                    {"value": 65.0, "unit": "deg", "source": "agent", "status": "confirmed"},
+                )
 
         if re.search(r"(一体|一体式|固定式)", text):
             updates["structure"] = {
@@ -182,27 +234,47 @@ class MockLLM(LLMClient):
 
         merged = _merge_slots(slots, updates)
         questions = self._questions(merged)
-        ready = all(
-            _slot_status(merged, name) == "confirmed"
-            for name in ("device_size", "orientation", "support_angle", "charging")
-        )
+        ready = self._ready(merged)
         message = "条件已齐，开始规划模型。" if ready else "我需要再确认几个条件："
         return {"updates": updates, "questions": questions, "message": message, "ready_to_plan": ready}
 
+    def _ready(self, slots: dict[str, Any]) -> bool:
+        part = str(_slot_value(slots, "part_type", ""))
+        if part == "mouse" or part in GENERIC_PARTS:
+            return True
+        if part != "phone_stand":
+            return False
+        return all(
+            _slot_status(slots, name) == "confirmed"
+            for name in ("device_size", "orientation", "support_angle")
+        )
+
     def _questions(self, slots: dict[str, Any]) -> list[dict[str, Any]]:
+        part = str(_slot_value(slots, "part_type", ""))
+        if part == "mouse" or part in GENERIC_PARTS:
+            return []
+        if part != "phone_stand":
+            return [
+                {
+                    "slot": "part_type",
+                    "text": "要做手机支架还是鼠标？",
+                    "options": ["手机支架", "鼠标"],
+                }
+            ]
+
         questions: list[dict[str, Any]] = []
         if _slot_status(slots, "device_size") != "confirmed":
             questions.append(
                 {
                     "slot": "device_size",
-                    "text": "需要承托什么设备？请给出大约长×宽×厚（mm），例如 160×78×12。",
+                    "text": "承托设备大概多大？可直接说“正常大小”，我按 160×78×12 mm 处理。",
                 }
             )
         if _slot_status(slots, "orientation") != "confirmed":
             questions.append(
                 {
                     "slot": "orientation",
-                    "text": "手机是横放、竖放，还是都可以？",
+                    "text": "设备是横放、竖放，还是都可以？不指定我就按都可以。",
                     "options": ["横放", "竖放", "都可以"],
                 }
             )
@@ -217,19 +289,41 @@ class MockLLM(LLMClient):
                     "options": ["65°", "70°", "75°"],
                 }
             )
-        if _slot_status(slots, "charging") != "confirmed":
-            questions.append(
-                {
-                    "slot": "charging",
-                    "text": "需要预留充电线缺口吗？",
-                    "options": ["需要", "不需要"],
-                }
-            )
         return questions[:2]
 
     # -- plan --------------------------------------------------------------
     def _plan(self, context: dict[str, Any]) -> dict[str, Any]:
         slots = context.get("slots", {})
+        part = str(_slot_value(slots, "part_type", "phone_stand"))
+        if part in GENERIC_PARTS:
+            return GENERIC_PLAN_BUILDERS[part]().model_dump(mode="json")
+        if part == "mouse":
+            params = {
+                "length": 115.0,
+                "width": 62.0,
+                "height": 38.0,
+                "slot_w": 10.0,
+                "slot_l": 8.0,
+                "slot_d": 12.0,
+            }
+            return {
+                "part": "mouse",
+                "summary": "常见尺寸的无线鼠标外壳，顶部带滚轮槽。",
+                "params": params,
+                "features": [
+                    {"op": "mouse_body", "note": "缩放球体 + 平底，形成鼠标外壳"},
+                    {"op": "cut_scroll_slot", "note": "顶部切出滚轮槽"},
+                ],
+                "checks": [
+                    {"id": "solid_valid", "kind": "geometry", "expected": True},
+                    {"id": "volume_positive", "kind": "geometry", "expected": True},
+                    {"id": "bbox_x", "kind": "requirement", "expected": 115.0, "tol": 0.5, "unit": "mm"},
+                    {"id": "bbox_y", "kind": "requirement", "expected": 62.0, "tol": 0.5, "unit": "mm"},
+                    {"id": "bbox_z", "kind": "requirement", "expected": 38.0, "tol": 0.5, "unit": "mm"},
+                ],
+                "assumptions": ["按常见无线鼠标尺寸 115×62×38 mm 设计。"],
+            }
+
         device = _slot_value(slots, "device_size", [160.0, 78.0, 12.0])
         if isinstance(device, str):
             nums = re.findall(r"\d+(?:\.\d+)?", device)
@@ -315,6 +409,26 @@ class MockLLM(LLMClient):
         plan["features"] = [dict(f) for f in plan.get("features", [])]
         report = context.get("validation", {}) or {}
         params = plan["params"]
+        if plan.get("part") in GENERIC_PARTS:
+            # The generic graph examples are already constrained by their
+            # builders; keep the plan unchanged and let the caller report the
+            # validation failure instead of inventing a bad repair.
+            return plan
+        if plan.get("part") == "mouse":
+            for failure in report.get("failures", []):
+                cid = failure.get("id")
+                expected = failure.get("expected")
+                if cid == "bbox_x" and expected is not None:
+                    params["length"] = float(expected)
+                elif cid == "bbox_y" and expected is not None:
+                    params["width"] = float(expected)
+                elif cid == "bbox_z" and expected is not None:
+                    params["height"] = float(expected)
+            plan["features"] = [{"op": "mouse_body"}]
+            if float(params.get("slot_w", 0.0)) > 0:
+                plan["features"].append({"op": "cut_scroll_slot"})
+            return plan
+
         for failure in report.get("failures", []):
             cid = failure.get("id")
             expected = failure.get("expected")

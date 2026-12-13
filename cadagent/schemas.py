@@ -56,10 +56,20 @@ class RequirementState(BaseModel):
 
 
 class Feature(BaseModel):
-    """One modeling tool call. Arguments come from ModelPlan.params."""
+    """One node in a feature graph.
 
+    ``args`` values may be literals, ``$param`` references, or compile-time
+    expressions starting with ``=`` (for example ``"=base_d / 2"``).
+    ``target``/``inputs`` reference earlier feature ids.  Legacy ops use only
+    ``op`` and read all arguments from ModelPlan.params.
+    """
+
+    id: str = ""
     op: str
     args: dict[str, Any] = Field(default_factory=dict)
+    target: str | None = None
+    inputs: list[str] = Field(default_factory=list)
+    when: str | None = None
     note: str | None = None
 
 

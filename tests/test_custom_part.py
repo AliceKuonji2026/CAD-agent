@@ -313,3 +313,57 @@ def test_compound_multi_part_export_and_model_table(tmp_path):
     assert by_id["cup_body"]["stl"] and by_id["lid"]["stl"]
     assert "lid_h" in by_id["lid"]["params"]
     assert "wall" in by_id["cup_body"]["params"]
+
+
+def test_failed_response_provides_recovery_options_and_continues(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        max_repairs=0,
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    bad_plan = {
+        "part": "bracket",
+        "summary": "bad",
+        "params": {"W": 40, "T": 10},
+        "features": [
+            {"id": "a", "op": "box", "args": {"width": "$W", "height": "$T", "depth": "$T"}},
+            {"id": "b", "op": "box", "args": {"width": "$W", "height": "$T", "depth": "$T", "bottom_face_center": [0, 0, 50]}},
+            {"id": "u", "op": "union", "inputs": ["a", "b"]},
+        ],
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "volume_positive", "kind": "geometry", "expected": True},
+        ],
+    }
+    good_plan = {
+        "part": "bracket",
+        "summary": "good",
+        "params": {"W": 40, "T": 10},
+        "features": [
+            {"id": "a", "op": "box", "args": {"width": "$W", "height": "$T", "depth": "$T"}},
+            {"id": "b", "op": "box", "args": {"width": "$W", "height": "$T", "depth": "$T", "bottom_face_center": [0, 0, 50]}},
+            {"id": "u", "op": "compound", "inputs": ["a", "b"]},
+        ],
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "volume_positive", "kind": "geometry", "expected": True},
+            {"id": "solid_count", "kind": "geometry", "expected": 2},
+        ],
+    }
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [{"updates": {"part_type": {"value": "bracket", "source": "user", "status": "confirmed"}}, "questions": [], "message": "ok", "ready_to_plan": True}],
+            "plan": [bad_plan, good_plan],
+            "repair": [good_plan],
+        }
+    )
+    session = AgentSession(settings=settings, llm=llm)
+    r1 = session.handle("做一个分体支架")
+    assert r1.status.value == "failed"
+    assert r1.questions and "继续自动修复" in r1.questions[0].options
+    assert "union" in r1.message or "compound" in r1.message
+
+    r2 = session.handle("继续自动修复")
+    assert r2.status.value == "model_ready", r2.message

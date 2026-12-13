@@ -444,6 +444,10 @@ class AgentSession:
         self._log_event("user", {"text": text})
         try:
             if self.plan is not None:
+                if self.last_validation and not self.last_validation.passed:
+                    recovery = self._handle_failed_followup(text)
+                    if recovery is not None:
+                        return recovery
                 patch = parse_modification(text, self.plan.part, self.plan.params)
                 if patch:
                     return self.apply_params(patch, note=text)
@@ -1221,6 +1225,67 @@ class AgentSession:
             checks = [check for check in checks if check.id != "notch_width"]
         return checks
 
+    def _diagnose_failure(self, report: ValidationReport) -> str:
+        err = (self.last_error_log or "").lower()
+        if "separated solids" in err:
+            return "部分实体互不接触，布尔 union 无法合并（可改用 compound 或增加 1~2 mm 重叠）"
+        if "step brep is invalid" in err:
+            return "生成的几何体拓扑无效（常见于孔贴近/超出边界、自交或空实体）"
+        if "fillet" in err or "chamfer" in err:
+            return "倒圆角或倒角参数过大，或边集无法光滑过渡"
+        if "shell" in err:
+            return "抽壳壁厚与截面曲率冲突"
+        if "sweep" in err or "loft" in err:
+            return "放样或扫掠截面/路径自交或法向不一致"
+        return "; ".join(f.message for f in report.failures[:3]) or "未知校验失败"
+
+    def _recovery_questions(self) -> list[Question]:
+        return [
+            Question(
+                slot="recovery",
+                text="请选择下一步操作，或直接输入补充修改要求：",
+                options=[
+                    "继续自动修复",
+                    "简化特征重试",
+                    "改为多部件组合",
+                    "重新描述需求",
+                ],
+            )
+        ]
+
+    def _handle_failed_followup(self, text: str) -> AgentResponse | None:
+        t = text.strip()
+        if re.search(r"(重新描述|重新开始|换个|重做)", t):
+            self._reset_for_new_part()
+            return self._response(
+                AgentStatus.NEED_CLARIFICATION,
+                "已重置当前失败方案，请重新描述零件类型和关键尺寸。",
+            )
+        if re.search(r"(继续|重试|再修|自动修复)", t) and not re.search(r"(简化|多部件|compound)", t):
+            if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+                return None
+            repair_data = self._complete_json("repair", "请根据上次失败日志继续最小修复。")
+            self.plan = self._normalize_plan(ModelPlan.model_validate(repair_data), fallback=self.plan)
+            return self._build(self.plan)
+        if re.search(r"(简化|基础|去掉圆角|去掉倒角)", t):
+            if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+                return None
+            prompt = (
+                "上一次模型生成失败，请简化特征图重试：去掉 fillet/chamfer/复杂 extrude_sketch 内孔，"
+                "改用基础 box/cylinder + union/cut（孔心须完全在板内）重建。"
+            )
+            plan_data = self._complete_json("plan", prompt)
+            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
+            return self._build(self.plan)
+        if re.search(r"(多部件|compound|分体)", t):
+            if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+                return None
+            prompt = "请将当前模型各独立零件分别建模后用 compound 组合，避免 union 分离实体报错。"
+            plan_data = self._complete_json("plan", prompt)
+            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
+            return self._build(self.plan)
+        return None
+
     # -- build / repair ----------------------------------------------------
     def _build(self, plan: ModelPlan) -> AgentResponse:
         self.repair_count = 0
@@ -1293,10 +1358,11 @@ class AgentSession:
             if self.repair_count:
                 message += f"；修复 {self.repair_count} 次后通过"
             return self._response(AgentStatus.MODEL_READY, message, artifacts=artifacts)
-        failures = "; ".join(f.message for f in report.failures[:3]) or "未知校验失败"
+        diagnosis = self._diagnose_failure(report)
         return self._response(
             AgentStatus.FAILED,
-            f"模型生成失败（v{self.version}，重试 {self.repair_count} 次）：{failures}",
+            f"模型生成失败（v{self.version}，重试 {self.repair_count} 次）：{diagnosis}",
+            questions=self._recovery_questions(),
             artifacts=artifacts,
         )
 

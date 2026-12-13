@@ -45,7 +45,7 @@ Feature 字段：
 - `spur_gear(teeth, module=2.0, height=10.0, pressure_angle=20.0, bore_r=0.0, hub_r=0.0, hub_h=0.0)`：**标准渐开线直齿轮**（分度圆直径 `= module * teeth`，外径 `= module * (teeth + 2)`）。制作齿轮或啮合齿轮副时优先使用它！
 - `extrude_polyline(points, distance, direction=[0,0,1], closed=true, normal=[0,0,1])`：平面多边形拉伸。
 - `extrude_rectangle(width, height, distance, center=[0,0,0], normal=[0,0,1], direction=[0,0,1])`。
-- `extrude_sketch(outer, distance, holes=[], direction=[0,0,1], normal=[0,0,1])`：外轮廓带内孔一次拉伸；轮廓可用 `{"type":"circle","center":[0,0,0],"radius":20}`、`{"type":"rectangle","center":[0,0,0],"width":40,"height":30}` 或 `[[x,y,z], ...]`。
+- `extrude_sketch(outer, distance, holes=[], direction=[0,0,1], normal=[0,0,1])`：外轮廓带内孔一次拉伸（⚠️ **所有 `holes` 必须完全落在 `outer` 内部，孔心距边缘须 > `hole_r + 1 mm`；若孔在杆件两端，请把矩形长度两端各延长 `end_r`，不要让孔压在矩形边界上**）。
 - `revolve_polyline(points, angle=360, axis=[0,0,1], origin=[0,0,0], closed=true, normal=[0,0,1])`。
 - `loft(profiles, ruled=false)`：沿 2 个及以上截面放样（如杯身、渐变壳体）；每个截面可以是 `{"type":"circle","center":[0,0,z],"radius":r}`、`{"type":"rectangle",...}` 或点列表。
 - `sweep(profile, path, is_frenet=false)`：截面沿 3D 路径扫掠（如杯柄、管路、弯钩）；`path` 可为 `{"type":"spline","points":[...]}` 或 `{"type":"polyline","points":[...],"closed":false}`，`profile` 为 `{"type":"circle","center":[...],"radius":r,"normal":[...]}`。

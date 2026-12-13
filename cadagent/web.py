@@ -27,7 +27,7 @@ from .orchestrator import (
     AgentSession,
     extract_model_parts,
 )
-from .schemas import AgentResponse
+from .schemas import AgentResponse, AgentStatus
 
 SETTINGS = load_settings()
 ACTIVE_SETTINGS: Settings = SETTINGS
@@ -600,6 +600,7 @@ def _patch(
         parts_summary,
         param_hint_upd,
         *slider_updates,
+        gr.update(visible=response.status == AgentStatus.FAILED),
         compare_acc,
         before_value,
         after_value,
@@ -638,10 +639,10 @@ def live_param_fn(
     *slider_vals, selected_part_id, history, session_id = rest
     session, session_id = _session_for(session_id)
     if session.plan is None:
-        return (gr.update(),) * (22 + MAX_PARAM_SLIDERS)
+        return (gr.update(),) * (23 + MAX_PARAM_SLIDERS)
     keys = list(param_keys or [])
     if not keys:
-        return (gr.update(),) * (22 + MAX_PARAM_SLIDERS)
+        return (gr.update(),) * (23 + MAX_PARAM_SLIDERS)
     patch = {
         key: float(slider_vals[idx])
         for idx, key in enumerate(keys)
@@ -649,7 +650,7 @@ def live_param_fn(
     }
     # Skip redundant rebuild when values have not changed.
     if all(abs(float(session.plan.params.get(k, 0.0)) - v) < 1e-6 for k, v in patch.items()):
-        return (gr.update(),) * (22 + MAX_PARAM_SLIDERS)
+        return (gr.update(),) * (23 + MAX_PARAM_SLIDERS)
     response = session.apply_params(patch, note="实时参数调整")
     user_text = "实时调参：" + ", ".join(f"{k}={v:g}" for k, v in patch.items())
     history = _append_history(history, user_text, _assistant_text(response))
@@ -844,6 +845,7 @@ def reset_fn(session_id: str | None):
         gr.update(value="生成模型后，可在左侧模型表选中任意部件并实时调节参数。"),
         *hidden_sliders,
         gr.update(visible=False),
+        gr.update(visible=False),
         gr.update(value=None, visible=False),
         gr.update(value=None, visible=False),
         "尚未运行建模校验。",
@@ -881,6 +883,10 @@ def build_demo() -> gr.Blocks:
                                 scale=5,
                             )
                             send = gr.Button("发送", variant="primary", scale=1, elem_classes="cg-primary")
+                        with gr.Row(visible=False) as recovery_row:
+                            retry_btn = gr.Button("🔄 继续自动修复", size="sm", variant="secondary")
+                            simplify_btn = gr.Button("🧹 简化特征重试", size="sm", variant="secondary")
+                            compound_btn = gr.Button("🧩 改为多部件组合", size="sm", variant="secondary")
                         with gr.Row():
                             status = gr.Markdown(
                                 f"**模式**：`{_llm_label(ACTIVE_SETTINGS)}` ｜ 就绪，输入需求开始建模。",
@@ -1007,6 +1013,7 @@ def build_demo() -> gr.Blocks:
             parts_hint,
             param_hint,
             *param_sliders,
+            recovery_row,
             compare_acc,
             before_image,
             after_image,
@@ -1021,6 +1028,21 @@ def build_demo() -> gr.Blocks:
         ]
         send.click(chat_fn, inputs=[msg, chatbot, session_state], outputs=outputs)
         msg.submit(chat_fn, inputs=[msg, chatbot, session_state], outputs=outputs)
+        retry_btn.click(
+            lambda h, s: chat_fn("继续自动修复", h, s),
+            inputs=[chatbot, session_state],
+            outputs=outputs,
+        )
+        simplify_btn.click(
+            lambda h, s: chat_fn("简化特征重试", h, s),
+            inputs=[chatbot, session_state],
+            outputs=outputs,
+        )
+        compound_btn.click(
+            lambda h, s: chat_fn("改为多部件组合", h, s),
+            inputs=[chatbot, session_state],
+            outputs=outputs,
+        )
         reset.click(reset_fn, inputs=[session_state], outputs=outputs)
 
         select_outputs = [

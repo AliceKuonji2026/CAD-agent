@@ -16,14 +16,14 @@ from typing import Any, Callable
 from .sandbox import execute
 from .sca_docs import _DOCS_DIRS
 
-MAX_HARNESS_STEPS = 5
+MAX_HARNESS_STEPS = 6
 
 
-def read_full_api_docs(names: list[str], *, max_chars: int = 7000) -> str:
+def read_full_api_docs(names: list[str], *, max_chars: int = 9000) -> str:
     """Read full SimpleCADAPI markdown docs (including Parameters/Returns) for Rule R13."""
     sections: list[str] = []
     total = 0
-    for raw_name in names[:6]:
+    for raw_name in names[:8]:
         name = str(raw_name).strip().removesuffix(".md")
         if not name:
             continue
@@ -35,7 +35,7 @@ def read_full_api_docs(names: list[str], *, max_chars: int = 7000) -> str:
                 break
         if not found_text:
             found_text = f"# {name}\n未找到同名文档，请确认函数全名（如 make_sketch_rsketch / add_point_rsketch）。"
-        snippet = found_text[:2200]
+        snippet = found_text[:2800]
         if total + len(snippet) > max_chars and sections:
             break
         sections.append(snippet)
@@ -58,6 +58,7 @@ def run_probe(
         "import math",
         "import simplecadapi as scad",
         "from simplecadapi import ql",
+        "from cadagent.cadlib import sca_helpers as H",
         "",
         "P = " + repr(dict(params or {})),
         "",
@@ -82,15 +83,18 @@ def run_sca_harness(
     project_root: Path,
     timeout_s: int,
     on_trace: Callable[[dict[str, Any]], None] | None = None,
+    require_probe: bool = False,
 ) -> dict[str, Any]:
     """Execute up to ``MAX_HARNESS_STEPS`` of doc-read / probe before model submission.
 
     ``llm_complete(messages)`` must return ``(parsed_json_dict, meta_dict)``.
-    If the model immediately returns a final plan (``code`` or ``features`` without
-    ``action == 'read_doc'|'probe'``), this returns in 1 step with zero overhead.
+    If ``require_probe`` is True on a complex request and step 1 attempts to skip
+    directly to final submission without probing, hold submission once so the
+    agent runs a ``probe`` verification first (teacher Role 3/4 Verify-First).
     """
     messages = list(initial_messages)
     probe_idx = 0
+    probe_nudged = False
 
     for step in range(1, MAX_HARNESS_STEPS + 1):
         started = time.perf_counter()
@@ -150,13 +154,49 @@ def run_sca_harness(
                     }
                 )
             messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            diagnostic_hint = ""
+            if probe_res["returncode"] != 0:
+                err_low = probe_res["stderr"].lower()
+                if "get_faces" in err_low or "get_edges" in err_low or "get_wires" in err_low:
+                    diagnostic_hint = "\n提示（Rule R6）：复数 getter（get_faces/get_edges/get_wires）不支持无参调用，请改用 ql.faces().resolve(shape) / ql.edges().resolve(shape)。"
+                elif "translate_rsolid" in err_low or "rotate_rsolid" in err_low:
+                    diagnostic_hint = "\n提示：请使用 scad.translate_shape / scad.rotate_shape。"
             messages.append(
                 {
                     "role": "user",
                     "content": (
                         "探针执行结果：\n"
                         + json.dumps(probe_res, ensure_ascii=False, indent=2)
-                        + "\n请根据探针结果修正或提交最终模型 JSON（不要再返回 probe，除非必须验证关键修正）。"
+                        + diagnostic_hint
+                        + "\n请根据探针结果修正或提交最终模型 JSON（不要再重复相同探针）。"
+                    ),
+                }
+            )
+            continue
+
+        # Enforce teacher's Verify-First gate on complex tasks when requested
+        if require_probe and probe_idx == 0 and not probe_nudged:
+            probe_nudged = True
+            if on_trace:
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "verify_gate",
+                        "detail": "复杂任务要求先执行至少一次 probe 校验",
+                        "ok": True,
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "规范检查（Role 3/4 Verify-First）：这是一个复杂结构或装配体任务。"
+                        "在提交最终模型前，请先返回一个 {\"action\": \"probe\", \"params\": {...}, \"code\": \"...\"} "
+                        "试算关键特征/装配代码并调用 H.probe_summary(RESULT) 验证有效体积、分件包围盒与是否存在悬浮孤立部件，"
+                        "确认探针输出全部正常后再提交最终模型 JSON。"
                     ),
                 }
             )

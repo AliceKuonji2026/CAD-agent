@@ -18,7 +18,12 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 import simplecadapi as sca  # noqa: E402
 from simplecadapi import ql  # noqa: E402
-from simplecadapi.inspect.brep import inspect_step_rbrepinspection  # noqa: E402
+from simplecadapi.inspect.brep import (  # noqa: E402
+    inspect_shape_rbrepinspection,
+    inspect_step_rbrepinspection,
+    render_step_components_colored_rpath,
+    render_step_views_rpath,
+)
 from simplecadapi.kernel.ocp_export import export_step_shapes, export_stl_shape  # noqa: E402
 from simplecadapi.std.gear import make_spur_gear_rsolid  # noqa: E402
 
@@ -310,6 +315,78 @@ def _normalize_export_target(
     return solids_out, entries, constraint_solved, constraint_residuals
 
 
+def _bbox_gap(box_a: Sequence[float] | list[float], box_b: Sequence[float] | list[float]) -> float:
+    dx = max(0.0, float(box_a[0]) - float(box_b[3]), float(box_b[0]) - float(box_a[3]))
+    dy = max(0.0, float(box_a[1]) - float(box_b[4]), float(box_b[1]) - float(box_a[4]))
+    dz = max(0.0, float(box_a[2]) - float(box_b[5]), float(box_b[2]) - float(box_a[5]))
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _assembly_spatial_diagnostics(parts_info: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(parts_info) < 2:
+        return {"floating_parts": [], "disconnected_count": len(parts_info), "max_min_gap_mm": 0.0}
+    boxes = [p["bbox"] for p in parts_info if isinstance(p.get("bbox"), list) and len(p["bbox"]) == 6]
+    if len(boxes) < 2:
+        return {"floating_parts": [], "disconnected_count": len(parts_info), "max_min_gap_mm": 0.0}
+
+    all_mins = [min(b[i] for b in boxes) for i in range(3)]
+    all_maxs = [max(b[i + 3] for b in boxes) for i in range(3)]
+    diag = math.sqrt(sum((all_maxs[i] - all_mins[i]) ** 2 for i in range(3)))
+    float_tol = max(8.0, 0.12 * diag)
+
+    min_gaps: list[float] = []
+    floating: list[dict[str, Any]] = []
+    n = len(parts_info)
+    adj: list[list[int]] = [[] for _ in range(n)]
+    for i in range(n):
+        bi = parts_info[i].get("bbox")
+        if not bi:
+            continue
+        nearest = float("inf")
+        for j in range(n):
+            if i == j:
+                continue
+            bj = parts_info[j].get("bbox")
+            if not bj:
+                continue
+            g = _bbox_gap(bi, bj)
+            nearest = min(nearest, g)
+            if g <= 2.5:
+                adj[i].append(j)
+        if nearest < float("inf"):
+            min_gaps.append(nearest)
+            if nearest > float_tol:
+                floating.append(
+                    {
+                        "id": parts_info[i]["id"],
+                        "name": parts_info[i].get("name", parts_info[i]["id"]),
+                        "min_gap_mm": round(nearest, 2),
+                    }
+                )
+
+    seen = [False] * n
+    comps = 0
+    for i in range(n):
+        if seen[i]:
+            continue
+        comps += 1
+        stack = [i]
+        seen[i] = True
+        while stack:
+            cur = stack.pop()
+            for nxt in adj[cur]:
+                if not seen[nxt]:
+                    seen[nxt] = True
+                    stack.append(nxt)
+
+    return {
+        "floating_parts": floating,
+        "disconnected_count": comps,
+        "max_min_gap_mm": round(max(min_gaps), 2) if min_gaps else 0.0,
+        "float_threshold_mm": round(float_tol, 2),
+    }
+
+
 def export_model(
     shape,
     out_dir: str | Path = ".",
@@ -324,6 +401,7 @@ def export_model(
     step_path = out / "model.step"
     stl_path = out / "model.stl"
     png_path = out / "viewport.png"
+    views_4panel_path = out / "views_4panel.png"
 
     export_step_shapes([s.wrapped for s in solids], str(step_path))
     _export_stl_solids(solids, stl_path)
@@ -341,17 +419,39 @@ def export_model(
             safe_id = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in entry["id"])
             sub_stl = parts_dir / f"{safe_id}.stl"
             export_stl_shape(entry["solid"].wrapped, str(sub_stl))
+            part_insp = inspect_shape_rbrepinspection(entry["solid"].wrapped)
             parts_info.append(
                 {
                     "id": entry["id"],
                     "name": entry["name"],
                     "stl": str(sub_stl),
-                    "volume": float(entry["solid"].get_volume()),
+                    "volume": float(part_insp.volume),
+                    "bbox": [round(float(v), 3) for v in part_insp.bounding_box],
                     "color": entry["color"],
                 }
             )
 
+    try:
+        color_map = {
+            str(idx + 1): tuple(float(c) for c in entry["color"])
+            for idx, entry in enumerate(entries)
+            if entry.get("color") is not None
+        }
+        if len(entries) > 1 and color_map:
+            render_step_components_colored_rpath(
+                str(step_path),
+                color_map,
+                str(views_4panel_path),
+                show_legend=True,
+                dpi=140,
+            )
+        else:
+            render_step_views_rpath(str(step_path), str(views_4panel_path), dpi=140)
+    except Exception:
+        pass
+
     inspection = inspect_step_rbrepinspection(str(step_path))
+    assembly_diag = _assembly_spatial_diagnostics(parts_info)
     p = meta or {}
     metrics: dict[str, Any] = {
         "valid": bool(inspection.valid),
@@ -360,6 +460,8 @@ def export_model(
         "bbox": [float(v) for v in inspection.bounding_box],
         "counts": inspection.counts,
         "parts": parts_info,
+        "assembly_diagnostics": assembly_diag,
+        "views_4panel": str(views_4panel_path) if views_4panel_path.exists() else None,
         "constraint_solved": constraint_solved,
         "constraint_residuals": constraint_residuals,
         "angle": p["angle"] if "angle" in p else p.get("support_angle"),

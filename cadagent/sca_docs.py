@@ -60,21 +60,49 @@ _TOPIC_APIS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
         ("make_ball_bearing_rassembly", "build_ball_bearing"),
     ),
     (
-        re.compile(r"(连杆|曲柄|摇杆|机构|装配|分体|带盖|合页|铰链|夹具|组件|assembly|linkage|hinge|lid)", re.I),
+        re.compile(r"(连杆|曲柄|摇杆|机构|机械臂|关节|小车|轮|装配|分体|带盖|合页|铰链|夹具|组件|多部件|assembly|mechanism|robot|arm|linkage|hinge|lid|multi)", re.I),
         (
             "make_part_rpart",
             "set_body_appearance_rpart",
             "add_connector_rpart",
             "make_placement_rplacement",
+            "identity_placement_rplacement",
             "make_placement_connector_rconnector",
+            "make_face_connector_rconnector",
+            "make_edge_connector_rconnector",
             "make_assembly_rassembly",
             "add_component_rassembly",
             "ground_component_rassembly",
             "make_connector_ref_rconnectorref",
             "add_fixed_constraint_rassembly",
             "add_revolute_constraint_rassembly",
+            "add_prismatic_constraint_rassembly",
             "add_gear_constraint_rassembly",
             "solve_assembly_constraints_rassembly",
+            "inspect_assembly_constraints_rconstraintreport",
+            "measure_constraint_residual_rconstraintresidual",
+        ),
+    ),
+    (
+        re.compile(r"(鼠标|手机支架|人体工学|外壳|壳体|曲面|卡扣|翻盖|mouse|phone_stand|ergonomic|shell|cover|enclosure|case|housing)", re.I),
+        (
+            "loft_rsolid",
+            "loft_rshell",
+            "shell_rsolid",
+            "fillet_rsolid",
+            "chamfer_rsolid",
+            "make_interpolated_spline_rwire",
+            "make_polyline_rwire",
+            "make_circle_rwire",
+            "make_face_from_wire_rface",
+            "extrude_rsolid",
+            "inset_face_rsolid",
+            "press_pull_rsolid",
+            "make_part_rpart",
+            "set_body_appearance_rpart",
+            "make_assembly_rassembly",
+            "add_component_rassembly",
+            "make_placement_rplacement",
         ),
     ),
     (
@@ -128,16 +156,16 @@ def _read_api_summary(name: str) -> str | None:
                 continue
             if line.startswith("## "):
                 section = line[3:].strip().lower()
-                if section in {"parameters", "returns", "raises", "examples"}:
+                if section in {"returns", "raises", "examples"}:
                     break
                 continue
-            if section in {"api definition", "import surface", "description"}:
+            if section in {"api definition", "import surface", "description", "parameters"}:
                 if line.strip().startswith("```"):
                     in_code = not in_code
                 out.append(line)
         summary = "\n".join(out).strip()
         if summary:
-            return summary[:900]
+            return summary[:1150]
     return None
 
 

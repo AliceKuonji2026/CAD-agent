@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from cadagent import desktop, server
 from cadagent.config import PROJECT_ROOT, Settings
+from cadagent.harness import run_sca_harness
 from cadagent.llm import LLMClient, LLMResult
 from cadagent.orchestrator import AgentSession
 from cadagent.schemas import AgentStatus
@@ -219,6 +220,8 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
     assert snap1["model_url"]
     assert client.get(snap1["model_url"]).status_code == 200
     assert client.get(snap1["artifacts"]["step"]).status_code == 200
+    assert snap1["artifacts"]["views_4panel"]
+    assert client.get(snap1["artifacts"]["views_4panel"]).status_code == 200
     assert snap1["param_specs"]
 
     param_res = client.post(
@@ -255,3 +258,163 @@ def test_desktop_backend_thread_starts_and_stops(tmp_path, monkeypatch):
     finally:
         desktop.stop_backend_thread(uv_server, thread)
     assert not thread.is_alive()
+
+
+def test_real_llm_mouse_routes_through_sca_script(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="test-key",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [
+                {
+                    "updates": {"part_type": {"value": "mouse", "status": "confirmed"}},
+                    "next_questions": [],
+                    "ready_to_plan": True,
+                }
+            ],
+            "plan": [
+                {
+                    "action": "submit_model",
+                    "part": "mouse",
+                    "summary": "SimpleCADAPI 多部件鼠标",
+                    "params": {"length": 115.0, "width": 62.0, "height": 38.0, "wheel_r": 9.0},
+                    "features": [
+                        {
+                            "id": "body",
+                            "op": "sca_script",
+                            "args": {
+                                "code": (
+                                    "shell = scad.make_box_rsolid(P['length'], P['width'], P['height'] * 0.7)\n"
+                                    "wheel = scad.make_cylinder_rsolid(P['wheel_r'], 8.0, bottom_face_center=(-P['length']*0.2, 0.0, P['height']*0.5))\n"
+                                    "p_shell = scad.set_body_appearance_rpart(scad.make_part_rpart('mouse_shell', shell, name='鼠标上壳'), color=(0.2, 0.22, 0.28), name='鼠标上壳')\n"
+                                    "p_wheel = scad.set_body_appearance_rpart(scad.make_part_rpart('scroll_wheel', wheel, name='滚轮'), color=(0.9, 0.4, 0.15), name='滚轮')\n"
+                                    "asm = scad.make_assembly_rassembly('mouse_asm', name='鼠标')\n"
+                                    "asm = scad.add_component_rassembly(asm, p_shell, 'mouse_shell', scad.identity_placement_rplacement(), name='鼠标上壳')\n"
+                                    "asm = scad.add_component_rassembly(asm, p_wheel, 'scroll_wheel', scad.identity_placement_rplacement(), name='滚轮')\n"
+                                    "RESULT = asm\n"
+                                )
+                            },
+                        }
+                    ],
+                    "checks": [
+                        {"id": "solid_valid", "kind": "geometry", "expected": True},
+                        {"id": "volume_positive", "kind": "geometry", "expected": True},
+                    ],
+                    "assumptions": [],
+                }
+            ],
+        }
+    )
+
+    session = AgentSession(settings=settings, llm=llm)
+    resp = session.handle("做一个鼠标")
+    assert resp.status == AgentStatus.MODEL_READY, resp.message
+    assert session.plan is not None
+    assert session.plan.features[0].op == "sca_script"
+    assert not session._uses_builder
+
+    # Adjusting slider must stay in sca_script instead of falling back to legacy mouse builder
+    resp2 = session.apply_params({"length": 120.0})
+    assert resp2.status == AgentStatus.MODEL_READY, resp2.message
+    assert session.plan.features[0].op == "sca_script"
+    assert session.plan.params["length"] == 120.0
+
+
+def test_sca_helpers_floating_part_validator_and_4panel(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="test-key",
+        max_repairs=1,
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    floating_plan = {
+        "action": "submit_model",
+        "part": "bracket_asm",
+        "summary": "带悬浮零件的装配测试",
+        "params": {"W": 50.0, "H": 10.0, "gap": 60.0},
+        "features": [
+            {
+                "id": "body",
+                "op": "sca_script",
+                "args": {
+                    "code": (
+                        "b1 = H.rounded_box(P['W'], P['W'], P['H'], radius=3.0)\n"
+                        "b1 = H.safe_fillet(b1, 1.0)\n"
+                        "b2 = scad.make_cylinder_rsolid(8.0, 12.0)\n"
+                        "p1 = H.color_part('base', b1, (0.3, 0.4, 0.5), '底座')\n"
+                        "p2 = H.color_part('pin', b2, (0.9, 0.4, 0.1), '销轴')\n"
+                        "RESULT = H.assemble_parts('asm', [('base', p1, None), ('pin', p2, H.placement((0, 0, P['gap'])))], name='装配')\n"
+                    )
+                },
+            }
+        ],
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "volume_positive", "kind": "geometry", "expected": True},
+        ],
+        "assumptions": [],
+    }
+    connected_plan = dict(floating_plan)
+    connected_plan["params"] = {"W": 50.0, "H": 10.0, "gap": 10.0}
+
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [
+                {
+                    "updates": {"part_type": {"value": "bracket_asm", "status": "confirmed"}},
+                    "next_questions": [],
+                    "ready_to_plan": True,
+                }
+            ],
+            "plan": [floating_plan],
+            "repair": [connected_plan],
+        }
+    )
+
+    session = AgentSession(settings=settings, llm=llm)
+    resp = session.handle("做一个底座与销轴配合的支架装配体")
+    assert resp.status == AgentStatus.MODEL_READY, resp.message
+    # Validator caught the floating pin on v1 and repaired to v2!
+    assert resp.repair_count == 1
+    assert session.version == 2
+
+    vdir = session.session_dir / "v2"
+    assert (vdir / "views_4panel.png").stat().st_size > 0
+    metrics = json.loads((vdir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["assembly_diagnostics"]["floating_parts"] == []
+    assert len(metrics["parts"]) == 2
+    assert all(len(p["bbox"]) == 6 for p in metrics["parts"])
+
+
+def test_verify_gate_nudges_complex_probe_first(tmp_path):
+    calls: list[dict] = []
+    responses = [
+        {"action": "submit_model", "part": "arm", "params": {"W": 20}, "code": "RESULT = scad.make_box_rsolid(P['W'], 10, 10)"},
+        {"action": "probe", "params": {"W": 20}, "code": "b = H.rounded_box(P['W'], 10, 10, radius=1.5)\nH.probe_summary(b)"},
+        {"action": "submit_model", "part": "arm", "params": {"W": 20}, "code": "RESULT = H.rounded_box(P['W'], 10, 10, radius=1.5)"},
+    ]
+
+    def fake_complete(msgs):
+        calls.append({"n_msgs": len(msgs)})
+        return responses.pop(0), {"model": "scripted", "latency_ms": 1}
+
+    trace: list[dict] = []
+    out = run_sca_harness(
+        llm_complete=fake_complete,
+        initial_messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "arm"}],
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=25,
+        on_trace=trace.append,
+        require_probe=True,
+    )
+    assert out["part"] == "arm"
+    actions = [ev["action"] for ev in trace]
+    assert actions == ["verify_gate", "probe", "submit_model"]
+    assert trace[1]["ok"] is True
+    assert "PROBE_SUMMARY" in (trace[1].get("stdout") or "")

@@ -70,6 +70,10 @@ class Settings:
     temperature: float = 0.2
     timeout_s: int = 60
     max_repairs: int = 2
+    vision_provider: str = ""
+    vision_model: str = ""
+    vision_api_key: str = ""
+    vision_base_url: str = ""
     # Keys collected from the environment / .env, keyed by env var name.
     # ``with_model`` falls back to these when the UI field is left empty.
     api_keys: dict[str, str] = field(default_factory=dict)
@@ -171,6 +175,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
         temperature=float(pick("LLM_TEMPERATURE", "0.2")),
         timeout_s=int(pick("SCA_TIMEOUT_S", "60")),
         max_repairs=int(pick("MAX_REPAIRS", "2")),
+        vision_provider=pick("CADAGENT_VISION_PROVIDER", ""),
+        vision_model=pick("CADAGENT_VISION_MODEL", ""),
+        vision_api_key=pick("CADAGENT_VISION_API_KEY", "") or _read_secret_file(pick("CADAGENT_VISION_API_KEY_FILE", "")),
+        vision_base_url=pick("CADAGENT_VISION_BASE_URL", ""),
         api_keys=api_keys,
         runs_dir=runs_dir,
     )

@@ -9,6 +9,7 @@ generated model; the report must call that self-reported, not independent.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -183,6 +184,31 @@ def validate(
                     expected=True,
                     actual=False,
                     message="装配约束求解未全部收敛",
+                )
+            )
+        diag = metrics.get("assembly_diagnostics") or {}
+        floating = diag.get("floating_parts") or []
+        intentionally_split = (
+            any(f.op == "compound" for f in plan.features)
+            or "solid_count" in specs
+            or bool(
+                re.search(
+                    r"(分体|分离|悬空|爆炸|独立盖|杯盖|盖子|separate|split|detached|exploded|lid)",
+                    f"{plan.part} {plan.summary}",
+                    re.I,
+                )
+            )
+        )
+        if floating and not intentionally_split and "assembly_connected" not in specs:
+            desc = ", ".join(f"{fp['id']}({fp['min_gap_mm']}mm)" for fp in floating[:4])
+            checks.append(
+                CheckResult(
+                    id="assembly_connected",
+                    kind="geometry",
+                    ok=False,
+                    expected=True,
+                    actual=False,
+                    message=f"检测到孤立悬浮部件（距其余部件过远）：{desc}；请检查 Placement 坐标或改用装配约束对齐。",
                 )
             )
 

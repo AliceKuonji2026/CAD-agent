@@ -408,6 +408,7 @@ function renderSnapshot(snap, { fitCamera = true } = {}) {
         <tbody>${rows}</tbody>
       </table>
       ${assumptions ? `<div style="margin-top:10px; font-weight:600;">假设</div><ul style="padding-left:18px; margin:4px 0;">${assumptions}</ul>` : ''}
+      ${snap.artifacts?.views_4panel ? `<div style="margin-top:10px; font-weight:600;">四视图 BREP 检查图</div><img src="${snap.artifacts.views_4panel}" alt="4视图" style="width:100%; border-radius:8px; border:1px solid var(--border); margin-top:6px;" />` : ''}
       ${snap.error_log ? `<div style="margin-top:10px; font-weight:600; color:var(--err);">stderr</div><pre class="code-pre" style="margin-top:4px;">${escapeHtml(snap.error_log)}</pre>` : ''}
     `;
   }

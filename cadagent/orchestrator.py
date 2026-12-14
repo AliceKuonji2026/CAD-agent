@@ -15,7 +15,21 @@ from .compiler import CompileError, compile_plan, eval_expression
 from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
 from .harness import run_sca_harness
-from .llm import LLMClient, LLMError, MockLLM, build_llm, parse_json
+from .llm import (
+    LLMClient,
+    LLMError,
+    MockLLM,
+    OpenAICompatClient,
+    build_llm,
+    is_vision_configured,
+    parse_json,
+    review_render_with_vlm,
+)
+
+_COMPLEX_REQUEST_RE = re.compile(
+    r"(装配|机构|连杆|齿轮|轴承|鼠标|手机支架|机械臂|减速|壳体|放样|扫掠|带盖|合页|多部件|人体工学|assembly|mechanism|linkage|gear|bearing|mouse|robot|arm|loft|sweep|shell)",
+    re.I,
+)
 from .sandbox import execute
 from .sca_docs import retrieve_api_docs
 from .schemas import (
@@ -612,9 +626,15 @@ class AgentSession:
         if self.plan is None:
             return self._response(AgentStatus.FAILED, "还没有模型，无法修改参数。")
         part = self.plan.part
-        if not self._uses_builder and part not in {"phone_stand", "mouse"} or (
-            not self._uses_builder and self.plan.features and all(f.op in GENERIC_OPS for f in self.plan.features)
-            and part not in {"phone_stand", "mouse"}
+        if not self._uses_builder and (
+            part not in {"phone_stand", "mouse"}
+            or (
+                self.plan.features
+                and (
+                    self.plan.features[0].op == "sca_script"
+                    or all(f.op in GENERIC_OPS for f in self.plan.features)
+                )
+            )
         ):
             clean: dict[str, float] = {}
             for key, value in patch.items():
@@ -1082,7 +1102,7 @@ class AgentSession:
         is_mock = isinstance(self.llm, MockLLM)
 
         if has_sca_script or part not in KNOWN_PARTS or (
-            has_generic_graph and not is_mock and part not in {"phone_stand", "mouse"}
+            has_generic_graph and not is_mock
         ):
             self._uses_builder = False
             self._raw_checks = raw_checks
@@ -1433,6 +1453,42 @@ class AgentSession:
                     "latency_ms": report.runtime_ms,
                 }
             )
+            if report.passed and run_dir is not None and not isinstance(self.llm, MockLLM) and is_vision_configured(self.settings):
+                review_img = run_dir / "views_4panel.png"
+                if not review_img.exists():
+                    review_img = run_dir / "viewport.png"
+                try:
+                    vrev = review_render_with_vlm(
+                        self.settings,
+                        review_img,
+                        self._last_request,
+                        plan.summary,
+                    )
+                    if vrev.get("enabled"):
+                        self._record_trace(
+                            {
+                                "step": len(self.trace_events) + 1,
+                                "action": "visual_review",
+                                "detail": vrev.get("summary") or ("通过" if vrev.get("ok") else "未通过"),
+                                "ok": bool(vrev.get("ok", True)),
+                                "latency_ms": vrev.get("latency_ms", 0),
+                                "model": vrev.get("model", ""),
+                            }
+                        )
+                        if not vrev.get("ok", True) and self.repair_count < self.settings.max_repairs:
+                            issues_txt = "; ".join(vrev.get("issues") or [])
+                            hint_txt = vrev.get("fix_hint") or vrev.get("summary") or ""
+                            self.last_error_log = f"视觉审图未通过：{issues_txt}\n修改建议：{hint_txt}".strip()
+                            report = ValidationReport(
+                                passed=False,
+                                checks=report.checks,
+                                failures=report.failures,
+                                suggested_fix=hint_txt or "视觉审图发现造型/装配异常",
+                                runtime_ms=report.runtime_ms,
+                            )
+                            self.last_validation = report
+                except Exception:
+                    pass
             if report.passed or self.repair_count >= self.settings.max_repairs:
                 break
             self.repair_count += 1
@@ -1502,10 +1558,6 @@ class AgentSession:
         if task not in {"plan", "repair"}:
             return False
         if isinstance(self.llm, MockLLM) or self.settings.using_mock:
-            return False
-        if self._part_type() in {"phone_stand", "mouse"} and (
-            self.plan is None or self._uses_builder
-        ):
             return False
         return True
 
@@ -1591,6 +1643,11 @@ class AgentSession:
     def _complete_json(self, task: str, text: str) -> dict[str, Any]:
         messages = self._messages(task, text)
         if self._use_sca_native_prompt(task):
+            need_probe = (
+                task == "plan"
+                and isinstance(self.llm, OpenAICompatClient)
+                and bool(_COMPLEX_REQUEST_RE.search(f"{self._last_request}\n{text}\n{self._part_type()}"))
+            )
             return run_sca_harness(
                 llm_complete=lambda msgs: self._single_json_call(msgs, task, text),
                 initial_messages=messages,
@@ -1598,6 +1655,7 @@ class AgentSession:
                 project_root=self.settings.project_root,
                 timeout_s=self.settings.timeout_s,
                 on_trace=self._record_trace,
+                require_probe=need_probe,
             )
         payload, meta = self._single_json_call(messages, task, text)
         self._record_trace(

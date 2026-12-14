@@ -141,6 +141,11 @@ def _read_api_summary(name: str) -> str | None:
     return None
 
 
+def read_api_doc(name: str) -> str | None:
+    """Return compact API summary for initial context injection."""
+    return _read_api_summary(name)
+
+
 def _extract_api_names(text: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"\b([a-z0-9_]+_r[a-z]+)\b", text)))
 

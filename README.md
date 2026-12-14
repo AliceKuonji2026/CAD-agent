@@ -66,7 +66,9 @@ SCA 画图 → STEP / PNG
 | Python | 3.12.16（conda env `cadagent`） |
 | simplecadapi | 2.3.0.post1 |
 | pydantic | 2.14.4 |
-| Gradio | 6.x（可选，网页前端） |
+| FastAPI + Uvicorn | AI-CAD Studio Web 后端与静态资源服务 |
+| Three.js（本地 vendored） | 离线 WebGL 预览、分部件选中高亮、剖切面、3D 测量 |
+| Gradio | 6.x（可选，旧版网页前端 `cad-agent-gradio`） |
 | 平台 | WSL2 / Linux 已验证；PyPI 提供 `cp312-win_amd64` wheel，Windows 原生也可运行 |
 
 Windows 和 WSL 都能跑；代码使用 `pathlib`，不依赖特定系统。
@@ -87,9 +89,9 @@ python -m cadagent.cli check-llm
 python -m cadagent.cli demo
 python -m pytest -q
 
-# 启动网页前端
+# 启动 FastAPI + Three.js 网页工作室（默认端口 7860，若被 Windows 保留会自动顺延空闲端口）
 python app.py
-# 浏览器打开 http://127.0.0.1:7860
+# 终端会打印实际监听地址，例如 http://127.0.0.1:7860 或 7861
 ```
 
 安装后也可以用 console script：
@@ -97,10 +99,11 @@ python app.py
 ```bash
 cad-agent demo
 cad-agent chat
-cad-agent-ui          # 网页前端
+cad-agent-ui          # FastAPI + Three.js 工作室
+cad-agent-gradio      # 旧版 Gradio 前端（可选）
 ```
 
-## 网页前端（Gradio）
+## 网页前端（FastAPI + Three.js AI-CAD Studio）
 
 ```bash
 python app.py
@@ -108,21 +111,16 @@ python app.py
 cad-agent-ui
 ```
 
-浏览器打开 `http://127.0.0.1:7860`。当前前端支持：
+按终端输出打开 `http://127.0.0.1:<port>`。当前工作台支持：
 
-- **对话**：左侧聊天，走 `AgentSession.handle()`；顶部徽章实时显示当前模型；
-- **模型切换**：右侧 **⚙️ 模型** 标签页可选服务商 / 模型、填 Key 和 Base URL、
-  **测试连接** / **应用模型**，切换对当前会话立即生效；
-- **实时 3D 预览**：右侧 `Model3D` 直接加载 `model.stl`，可旋转/缩放；
-- **参数修改**：支架（角度/底座宽/支撑高/托唇高/缺口宽）和鼠标（长度/宽度/高度/滚轮槽宽）滑条，点应用后确定性重跑，不经过 LLM；
-- **前后对比**：修改前/修改后截图并排；
-- **校验与计划**：查看 `ValidationReport` 和 `ModelPlan`；
-- **下载**：STEP、STL 和运行目录。
+- **对话与连续迭代**：左侧聊天直连 `AgentSession.handle()`；在用户已手动拖动参数修改之后继续对话，LLM 会基于最新 `params` 增量迭代而非覆盖回初始默认值；
+- **模型切换**：顶部 **⚙ 模型配置** 弹窗可切换服务商 / 模型、填写 Key 或 Key 文件、**测试连接** / **应用模型**，切换对当前会话立即生效；
+- **离线 Three.js 3D 视口**：直接加载分部件 `.glb`（保留装配/零件颜色）或回退加载 `model.stl`，支持点击部件高亮（主列表只显示顶层部件）、爆炸视图滑条、X/Y/Z 实时剖切面、两点 3D 测量（测距可一键插入对话）；
+- **实时参数面板**：3D 视口、部件列表、参数滑条/输入与零 token 正值校验同屏可见，修改后自动确定性重跑；
+- **Harness 轨迹与对比**：右侧标签支持 **参数 / 版本对比（v-1 vs current） / 执行轨迹（Harness trace） / 校验报告 / model.py 代码**；
+- **导出下载**：一键下载 STEP、STL、GLB 和运行目录信息。
 
-界面使用 Gradio 6 + `Soft` 主题和自定义 CSS（渐变标题卡、卡片式布局、气泡对话），
-并强制浅色模式，避免系统深色主题把 3D 预览和聊天气泡压暗。
-
-前端只依赖 `AgentSession` 的两个方法，不直接 import SCA；以后换 Streamlit/React 不会动核心逻辑。
+前端只通过 FastAPI HTTP 接口调用 `AgentSession`，不直接 import SCA；离线 vendored Three.js 位于 `cadagent/static/vendor/three/`，无外网也能正常渲染。
 
 如果 pip 试图从源码编译 SCA，强制用 wheel：
 

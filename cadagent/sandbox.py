@@ -107,7 +107,7 @@ def execute(
 
     try:
         proc = subprocess.run(
-            [sys.executable, "-s", "model.py"],
+            [sys.executable, "-s", model_py.name],
             cwd=run_dir,
             env=env,
             capture_output=True,

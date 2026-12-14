@@ -31,7 +31,7 @@ if errorlevel 1 (
   echo [setup] installing core dependencies ...
   ".venv\Scripts\python.exe" -m pip install -e ".[ui,dev]"
 )
-".venv\Scripts\python.exe" -c "import gradio" >nul 2>&1
+".venv\Scripts\python.exe" -c "import fastapi, uvicorn" >nul 2>&1
 if errorlevel 1 (
   echo [setup] installing UI dependencies ...
   ".venv\Scripts\python.exe" -m pip install -e ".[ui,dev]"
@@ -58,7 +58,7 @@ if /I "%~1"=="case" (
   exit /b 0
 )
 
-echo [run] starting web UI at http://127.0.0.1:7860
+echo [run] starting FastAPI + Three.js AI-CAD Studio (default port 7860, auto-switches if reserved)
 echo [run] close this window to stop the server.
 ".venv\Scripts\python.exe" app.py
 pause

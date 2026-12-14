@@ -14,6 +14,7 @@ from .cadlib import GENERIC_OPS, OPS
 from .compiler import CompileError, compile_plan, eval_expression
 from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
+from .harness import run_sca_harness
 from .llm import LLMClient, LLMError, MockLLM, build_llm, parse_json
 from .sandbox import execute
 from .sca_docs import retrieve_api_docs
@@ -437,6 +438,7 @@ class AgentSession:
         self._last_request: str = ""
         self.last_success_viewport: str | None = None
         self.pending_questions: list[Question] = []
+        self.trace_events: list[dict[str, Any]] = []
         # Tail of the last sandbox stderr, fed to the repair prompt so the
         # model can see SCA's own error (e.g. "operands are separated in space").
         self.last_error_log = ""
@@ -619,11 +621,30 @@ class AgentSession:
                 if key not in self.plan.params:
                     continue
                 try:
-                    clean[key] = float(value)
+                    val = float(value)
                 except (TypeError, ValueError):
                     continue
+                # Zero-token geometric feasibility guard for strictly positive dimensions
+                k_low = key.lower()
+                can_be_zero = any(
+                    tok in k_low for tok in ("angle", "notch", "slot", "fillet", "chamfer", "gap", "offset", "phase")
+                )
+                if not can_be_zero and val <= 0.0:
+                    return self._response(
+                        AgentStatus.FAILED,
+                        f"零 Token 参数守卫拦截：尺寸参数 {key}={val} 必须大于 0。",
+                    )
+                clean[key] = val
             if not clean:
                 return self._response(AgentStatus.FAILED, "没有识别到可修改的参数。")
+            self._record_trace(
+                {
+                    "step": len(self.trace_events) + 1,
+                    "action": "modify_params",
+                    "detail": ", ".join(f"{k}={v:g}" for k, v in clean.items()),
+                    "ok": True,
+                }
+            )
             plan = self.plan.model_copy(deep=True)
             plan.params.update(clean)
             resolved_params = {k: float(v) for k, v in plan.params.items()}
@@ -1399,9 +1420,30 @@ class AgentSession:
                     "failures": [f.model_dump() for f in report.failures],
                 },
             )
+            self._record_trace(
+                {
+                    "step": len(self.trace_events) + 1,
+                    "action": "validate",
+                    "detail": (
+                        f"v{self.version} 通过 ({len(report.checks)} 项)"
+                        if report.passed
+                        else f"v{self.version} 未通过: {report.failures[0].message if report.failures else 'failed'}"
+                    ),
+                    "ok": report.passed,
+                    "latency_ms": report.runtime_ms,
+                }
+            )
             if report.passed or self.repair_count >= self.settings.max_repairs:
                 break
             self.repair_count += 1
+            self._record_trace(
+                {
+                    "step": len(self.trace_events) + 1,
+                    "action": "repair",
+                    "detail": f"触发第 {self.repair_count} 次自动修复",
+                    "ok": True,
+                }
+            )
             repair_data = self._complete_json("repair", "")
             plan = self._normalize_plan(
                 self._validate_plan_payload(repair_data), fallback=plan
@@ -1501,12 +1543,21 @@ class AgentSession:
             {"role": "user", "content": text},
         ]
 
-    def _complete_json(self, task: str, text: str) -> dict[str, Any]:
-        messages = self._messages(task, text)
+    def _record_trace(self, event: dict[str, Any]) -> None:
+        item = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "version": self.version,
+            **event,
+        }
+        self.trace_events.append(item)
+        self._log_event("trace", item)
+
+    def _single_json_call(self, messages: list[dict[str, str]], task: str, text: str) -> tuple[dict[str, Any], dict[str, Any]]:
         last_error: Exception | None = None
-        for attempt in range(2):
+        cur_messages = list(messages)
+        for _ in range(2):
             result = self.llm.complete(
-                messages,
+                cur_messages,
                 task=task,
                 context=self._context(text),
                 temperature=self.settings.temperature,
@@ -1522,10 +1573,13 @@ class AgentSession:
                 },
             )
             try:
-                return parse_json(result.text)
+                return parse_json(result.text), {
+                    "model": result.model,
+                    "latency_ms": result.latency_ms,
+                }
             except Exception as exc:
                 last_error = exc
-                messages = messages + [
+                cur_messages = cur_messages + [
                     {"role": "assistant", "content": result.text[:4000]},
                     {
                         "role": "user",
@@ -1533,6 +1587,30 @@ class AgentSession:
                     },
                 ]
         raise ValueError(f"LLM 未返回合法 JSON: {last_error}")
+
+    def _complete_json(self, task: str, text: str) -> dict[str, Any]:
+        messages = self._messages(task, text)
+        if self._use_sca_native_prompt(task):
+            return run_sca_harness(
+                llm_complete=lambda msgs: self._single_json_call(msgs, task, text),
+                initial_messages=messages,
+                probe_root=self.session_dir / f"probes_v{self.version + 1}",
+                project_root=self.settings.project_root,
+                timeout_s=self.settings.timeout_s,
+                on_trace=self._record_trace,
+            )
+        payload, meta = self._single_json_call(messages, task, text)
+        self._record_trace(
+            {
+                "step": len(self.trace_events) + 1,
+                "action": task,
+                "detail": str(payload.get("part") or meta.get("model") or task),
+                "ok": True,
+                "latency_ms": meta.get("latency_ms", 0),
+                "model": meta.get("model", ""),
+            }
+        )
+        return payload
 
     def _context(self, user_text: str = "") -> dict[str, Any]:
         return {

@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CAD Agent · SimpleCADAPI Studio</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three/three.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">CA</div>
+      <div>
+        <h1>CAD Agent Studio</h1>
+        <div class="brand-sub">SimpleCADAPI 原生建模 · Agent Harness · Three.js 实时工作台</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="versionPill" class="pill">v0 · 就绪</span>
+      <button id="modelBtn" class="pill btn-pill" title="配置大模型">● 加载中…</button>
+      <button id="compareBtn" disabled title="对比上一版本">⚖️ 前后对比</button>
+      <a id="downloadStep" class="btn disabled" download="model.step">⬇️ STEP</a>
+      <a id="downloadStl" class="btn disabled" download="model.stl">⬇️ STL</a>
+      <button id="newSessionBtn" class="primary">✨ 新会话</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left: Chat + Trace + Validation + Code -->
+    <section class="pane">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="chat">💬 对话</button>
+        <button class="tab-btn" data-tab="trace">🧭 轨迹</button>
+        <button class="tab-btn" data-tab="validation">✅ 校验</button>
+        <button class="tab-btn" data-tab="code">🐍 代码</button>
+      </div>
+
+      <div id="tab-chat" class="tab-body active">
+        <div id="chatMessages" class="chat-messages">
+          <div class="msg agent">描述你想创建的零件或机械装配体（如“工作中的四连杆”、“20齿和16齿啮合直齿轮”、“内径10外径26的深沟球轴承”、“带盖马克杯”）。</div>
+        </div>
+        <div id="recoveryBar" class="recovery-bar">
+          <button class="sm" data-recovery="继续自动修复">🔄 继续自动修复</button>
+          <button class="sm" data-recovery="简化特征重试">🧹 简化特征重试</button>
+          <button class="sm" data-recovery="改为多部件组合">🧩 改为多部件组合</button>
+        </div>
+        <div class="chat-input-area">
+          <div class="chat-input-row">
+            <textarea id="chatInput" rows="2" placeholder="输入需求（Enter 发送，Shift+Enter 换行）"></textarea>
+            <button id="sendBtn" class="primary">发送</button>
+          </div>
+          <div class="status-strip">
+            <span id="statusText">就绪</span>
+            <span id="busyIndicator" style="display:none;"><span class="loading-dot"></span> 处理中…</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-trace" class="tab-body">
+        <div id="traceList" class="scroll-pad">
+          <div style="color:var(--muted);">尚无执行轨迹。提交需求后会记录每一步文档检索、几何探针、校验与修复。</div>
+        </div>
+      </div>
+
+      <div id="tab-validation" class="tab-body">
+        <div id="validationBox" class="scroll-pad">
+          <div style="color:var(--muted);">尚无校验报告。</div>
+        </div>
+      </div>
+
+      <div id="tab-code" class="tab-body">
+        <div class="scroll-pad">
+          <pre id="codePre" class="code-pre"># 生成模型后在此显示 SimpleCADAPI 参数化脚本 model.py</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Center: Three.js Studio Viewport -->
+    <section class="pane viewport-pane">
+      <div class="viewport-toolbar">
+        <button class="sm" data-view="iso">等轴测</button>
+        <button class="sm" data-view="front">前视</button>
+        <button class="sm" data-view="top">俯视</button>
+        <button class="sm" data-view="right">右视</button>
+        <button class="sm" data-view="fit">居中</button>
+        <span class="tool-sep"></span>
+        <button id="wireBtn" class="sm">线框叠加</button>
+        <button id="measureBtn" class="sm">📏 测量</button>
+        <span class="tool-sep"></span>
+        <label class="tool-inline">
+          💥 爆炸
+          <input id="explodeRange" type="range" min="0" max="100" value="0" />
+        </label>
+        <span class="tool-sep"></span>
+        <label class="tool-inline">
+          <input id="clipEnable" type="checkbox" /> ✂️ 剖切
+          <select id="clipAxis">
+            <option value="z">Z</option>
+            <option value="y">Y</option>
+            <option value="x">X</option>
+          </select>
+          <input id="clipRange" type="range" min="-100" max="100" value="0" disabled />
+        </label>
+      </div>
+
+      <div class="canvas-stack">
+        <div id="prevBox" class="canvas-box prev-box">
+          <div id="prevLabel" class="canvas-label">上一版本</div>
+        </div>
+        <div id="mainBox" class="canvas-box">
+          <div id="mainLabel" class="canvas-label" style="display:none;">当前版本</div>
+          <div id="emptyOverlay" class="empty-overlay">
+            <div style="font-size:28px; margin-bottom:8px;">🧊</div>
+            <div style="font-weight:600; color:#334155;">Three.js 3D 视口就绪</div>
+            <div style="font-size:12px; margin-top:4px;">支持分色装配、旋转缩放、爆炸拆解、实时剖切、两点测距</div>
+          </div>
+          <div id="hudBox" class="hud-box" style="display:none;"></div>
+          <div id="measureBanner" class="measure-banner">
+            <span id="measureText">点击模型表面两个点进行测距</span>
+            <button id="sendMeasureBtn" class="sm primary" style="display:none;">📎 发送给 Agent</button>
+            <button id="clearMeasureBtn" class="sm">清除</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: Always-visible Model Parts Table + Live Parameter Sliders -->
+    <section class="pane right-pane">
+      <div class="section-header">
+        <span>🧩 模型部件表</span>
+        <button id="citePartBtn" class="sm" style="display:none;">📎 引用部件</button>
+      </div>
+      <div id="partsList" class="parts-list">
+        <div style="padding:12px; color:var(--muted);">生成模型后显示主要部件；点击行可在 3D 中高亮并筛选参数。</div>
+      </div>
+
+      <div class="section-header">
+        <span>🎛️ 实时参数表（零 Token 守卫）</span>
+      </div>
+      <div id="paramHint" class="param-hint">拖动滑条松手或改数值回车，自动实时重建模型。</div>
+      <div id="paramsList" class="params-list">
+        <div style="color:var(--muted);">暂无可调参数。</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Model Settings Modal -->
+  <div id="modelModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <span>⚙️ 模型与服务商配置</span>
+        <button id="closeModalBtn" class="sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label>服务商</label>
+          <select id="providerSelect"></select>
+        </div>
+        <div class="field">
+          <label>模型 ID（可选预设或手动输入）</label>
+          <input id="modelInput" list="modelOptions" />
+          <datalist id="modelOptions"></datalist>
+        </div>
+        <div class="field">
+          <label>API Key（留空则沿用本地环境变量 / 密钥文件）</label>
+          <input id="apiKeyInput" type="password" placeholder="留空表示不修改现有密钥" />
+        </div>
+        <div class="field">
+          <label>Base URL</label>
+          <input id="baseUrlInput" />
+        </div>
+        <div class="field">
+          <label>Temperature：<span id="tempVal">0.2</span></label>
+          <input id="tempInput" type="range" min="0" max="1.5" step="0.1" value="0.2" />
+        </div>
+        <div id="modelTestMsg" class="model-test-msg">选择服务商后点击「测试连接」或「应用模型」。</div>
+      </div>
+      <div class="modal-foot">
+        <button id="testModelBtn">测试连接</button>
+        <div style="display:flex; gap:8px;">
+          <button id="cancelModelBtn">取消</button>
+          <button id="applyModelBtn" class="primary">应用模型</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

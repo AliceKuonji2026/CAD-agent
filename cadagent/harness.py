@@ -16,14 +16,14 @@ from typing import Any, Callable
 from .sandbox import execute
 from .sca_docs import _DOCS_DIRS
 
-MAX_HARNESS_STEPS = 5
+MAX_HARNESS_STEPS = 6
 
 
-def read_full_api_docs(names: list[str], *, max_chars: int = 7000) -> str:
+def read_full_api_docs(names: list[str], *, max_chars: int = 9000) -> str:
     """Read full SimpleCADAPI markdown docs (including Parameters/Returns) for Rule R13."""
     sections: list[str] = []
     total = 0
-    for raw_name in names[:6]:
+    for raw_name in names[:8]:
         name = str(raw_name).strip().removesuffix(".md")
         if not name:
             continue
@@ -35,7 +35,7 @@ def read_full_api_docs(names: list[str], *, max_chars: int = 7000) -> str:
                 break
         if not found_text:
             found_text = f"# {name}\n未找到同名文档，请确认函数全名（如 make_sketch_rsketch / add_point_rsketch）。"
-        snippet = found_text[:2200]
+        snippet = found_text[:2800]
         if total + len(snippet) > max_chars and sections:
             break
         sections.append(snippet)
@@ -150,13 +150,21 @@ def run_sca_harness(
                     }
                 )
             messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            diagnostic_hint = ""
+            if probe_res["returncode"] != 0:
+                err_low = probe_res["stderr"].lower()
+                if "get_faces" in err_low or "get_edges" in err_low or "get_wires" in err_low:
+                    diagnostic_hint = "\n提示（Rule R6）：复数 getter（get_faces/get_edges/get_wires）不支持无参调用，请改用 ql.faces().resolve(shape) / ql.edges().resolve(shape)。"
+                elif "translate_rsolid" in err_low or "rotate_rsolid" in err_low:
+                    diagnostic_hint = "\n提示：请使用 scad.translate_shape / scad.rotate_shape。"
             messages.append(
                 {
                     "role": "user",
                     "content": (
                         "探针执行结果：\n"
                         + json.dumps(probe_res, ensure_ascii=False, indent=2)
-                        + "\n请根据探针结果修正或提交最终模型 JSON（不要再返回 probe，除非必须验证关键修正）。"
+                        + diagnostic_hint
+                        + "\n请根据探针结果修正或提交最终模型 JSON（不要再重复相同探针）。"
                     ),
                 }
             )

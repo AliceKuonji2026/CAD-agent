@@ -612,9 +612,15 @@ class AgentSession:
         if self.plan is None:
             return self._response(AgentStatus.FAILED, "还没有模型，无法修改参数。")
         part = self.plan.part
-        if not self._uses_builder and part not in {"phone_stand", "mouse"} or (
-            not self._uses_builder and self.plan.features and all(f.op in GENERIC_OPS for f in self.plan.features)
-            and part not in {"phone_stand", "mouse"}
+        if not self._uses_builder and (
+            part not in {"phone_stand", "mouse"}
+            or (
+                self.plan.features
+                and (
+                    self.plan.features[0].op == "sca_script"
+                    or all(f.op in GENERIC_OPS for f in self.plan.features)
+                )
+            )
         ):
             clean: dict[str, float] = {}
             for key, value in patch.items():
@@ -1082,7 +1088,7 @@ class AgentSession:
         is_mock = isinstance(self.llm, MockLLM)
 
         if has_sca_script or part not in KNOWN_PARTS or (
-            has_generic_graph and not is_mock and part not in {"phone_stand", "mouse"}
+            has_generic_graph and not is_mock
         ):
             self._uses_builder = False
             self._raw_checks = raw_checks
@@ -1502,10 +1508,6 @@ class AgentSession:
         if task not in {"plan", "repair"}:
             return False
         if isinstance(self.llm, MockLLM) or self.settings.using_mock:
-            return False
-        if self._part_type() in {"phone_stand", "mouse"} and (
-            self.plan is None or self._uses_builder
-        ):
             return False
         return True
 

@@ -255,3 +255,67 @@ def test_desktop_backend_thread_starts_and_stops(tmp_path, monkeypatch):
     finally:
         desktop.stop_backend_thread(uv_server, thread)
     assert not thread.is_alive()
+
+
+def test_real_llm_mouse_routes_through_sca_script(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="test-key",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [
+                {
+                    "updates": {"part_type": {"value": "mouse", "status": "confirmed"}},
+                    "next_questions": [],
+                    "ready_to_plan": True,
+                }
+            ],
+            "plan": [
+                {
+                    "action": "submit_model",
+                    "part": "mouse",
+                    "summary": "SimpleCADAPI 多部件鼠标",
+                    "params": {"length": 115.0, "width": 62.0, "height": 38.0, "wheel_r": 9.0},
+                    "features": [
+                        {
+                            "id": "body",
+                            "op": "sca_script",
+                            "args": {
+                                "code": (
+                                    "shell = scad.make_box_rsolid(P['length'], P['width'], P['height'] * 0.7)\n"
+                                    "wheel = scad.make_cylinder_rsolid(P['wheel_r'], 8.0, bottom_face_center=(-P['length']*0.2, 0.0, P['height']*0.5))\n"
+                                    "p_shell = scad.set_body_appearance_rpart(scad.make_part_rpart('mouse_shell', shell, name='鼠标上壳'), color=(0.2, 0.22, 0.28), name='鼠标上壳')\n"
+                                    "p_wheel = scad.set_body_appearance_rpart(scad.make_part_rpart('scroll_wheel', wheel, name='滚轮'), color=(0.9, 0.4, 0.15), name='滚轮')\n"
+                                    "asm = scad.make_assembly_rassembly('mouse_asm', name='鼠标')\n"
+                                    "asm = scad.add_component_rassembly(asm, p_shell, 'mouse_shell', scad.identity_placement_rplacement(), name='鼠标上壳')\n"
+                                    "asm = scad.add_component_rassembly(asm, p_wheel, 'scroll_wheel', scad.identity_placement_rplacement(), name='滚轮')\n"
+                                    "RESULT = asm\n"
+                                )
+                            },
+                        }
+                    ],
+                    "checks": [
+                        {"id": "solid_valid", "kind": "geometry", "expected": True},
+                        {"id": "volume_positive", "kind": "geometry", "expected": True},
+                    ],
+                    "assumptions": [],
+                }
+            ],
+        }
+    )
+
+    session = AgentSession(settings=settings, llm=llm)
+    resp = session.handle("做一个鼠标")
+    assert resp.status == AgentStatus.MODEL_READY, resp.message
+    assert session.plan is not None
+    assert session.plan.features[0].op == "sca_script"
+    assert not session._uses_builder
+
+    # Adjusting slider must stay in sca_script instead of falling back to legacy mouse builder
+    resp2 = session.apply_params({"length": 120.0})
+    assert resp2.status == AgentStatus.MODEL_READY, resp2.message
+    assert session.plan.features[0].op == "sca_script"
+    assert session.plan.params["length"] == 120.0

@@ -89,7 +89,12 @@ python -m cadagent.cli check-llm
 python -m cadagent.cli demo
 python -m pytest -q
 
-# 启动 FastAPI + Three.js 网页工作室（默认端口 7860，若被 Windows 保留会自动顺延空闲端口）
+# 启动独立桌面窗口（pywebview + FastAPI + Three.js 工作室）
+python desktop.py
+# 或加 --debug 在桌面窗口内开启 F12 DevTools，便于调试 UI
+python desktop.py --debug
+
+# 或启动浏览器网页模式（默认端口 7860，若被 Windows 保留会自动顺延空闲端口）
 python app.py
 # 终端会打印实际监听地址，例如 http://127.0.0.1:7860 或 7861
 ```
@@ -99,9 +104,12 @@ python app.py
 ```bash
 cad-agent demo
 cad-agent chat
-cad-agent-ui          # FastAPI + Three.js 工作室
+cad-agent-desktop     # 独立桌面窗口（pywebview）
+cad-agent-ui          # 浏览器 FastAPI + Three.js 工作室
 cad-agent-gradio      # 旧版 Gradio 前端（可选）
 ```
+
+> 给前端同学：请直接阅读 [UI 交接与分工指南](docs/ui_handoff.md)，包含独立窗口调试、CORS、API 契约和前后端文件边界。
 
 ## 网页前端（FastAPI + Three.js AI-CAD Studio）
 

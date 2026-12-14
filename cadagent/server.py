@@ -12,7 +12,8 @@ from typing import Any
 
 import anyio
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,13 +31,37 @@ from .orchestrator import (
 )
 from .schemas import AgentResponse
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+_DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_ENV_STATIC_DIR = os.environ.get("CADAGENT_STATIC_DIR", "").strip()
+STATIC_DIR = (
+    Path(_ENV_STATIC_DIR).resolve()
+    if _ENV_STATIC_DIR and Path(_ENV_STATIC_DIR).exists()
+    else _DEFAULT_STATIC_DIR
+)
 
 SETTINGS = load_settings()
 ACTIVE_SETTINGS: Settings = SETTINGS
 SESSIONS: dict[str, AgentSession] = {}
 
 app = FastAPI(title="CAD Agent · SimpleCADAPI Studio", version="0.2.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def _no_cache_dev_assets(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or (path.startswith("/static/") and not path.startswith("/static/vendor/")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -264,6 +289,16 @@ def index() -> FileResponse:
     return FileResponse(index_file)
 
 
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "version": app.version,
+        "provider": ACTIVE_SETTINGS.provider,
+        "using_mock": ACTIVE_SETTINGS.using_mock,
+    }
+
+
 @app.get("/api/config")
 def get_config() -> dict[str, Any]:
     return _config_payload()
@@ -396,12 +431,21 @@ def _find_free_port(preferred: int = 7860) -> int:
     return preferred
 
 
-def main() -> None:
-    SETTINGS.runs_dir.mkdir(parents=True, exist_ok=True)
+def resolve_port(preferred: int = 7860) -> int:
     env_port = os.environ.get("CADAGENT_PORT") or os.environ.get("GRADIO_SERVER_PORT")
-    port = int(env_port) if env_port else _find_free_port(7860)
+    return int(env_port) if env_port else _find_free_port(preferred)
+
+
+def create_uvicorn_server(port: int) -> uvicorn.Server:
+    SETTINGS.runs_dir.mkdir(parents=True, exist_ok=True)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    return uvicorn.Server(config)
+
+
+def main() -> None:
+    port = resolve_port(7860)
     print(f"[cadagent] FastAPI + Three.js 工作台已启动：http://127.0.0.1:{port}")
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    create_uvicorn_server(port).run()
 
 
 if __name__ == "__main__":

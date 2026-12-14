@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import urllib.request
 
 from fastapi.testclient import TestClient
 
-from cadagent import server
+from cadagent import desktop, server
 from cadagent.config import PROJECT_ROOT, Settings
 from cadagent.llm import LLMClient, LLMResult
 from cadagent.orchestrator import AgentSession
@@ -178,8 +179,16 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
 
     client = TestClient(server.app)
 
-    # Index and vendored Three.js assets serve offline
-    assert client.get("/").status_code == 200
+    # Index and vendored Three.js assets serve offline (with no-store on UI files & CORS enabled)
+    idx_res = client.get("/", headers={"Origin": "http://localhost:5173"})
+    assert idx_res.status_code == 200
+    assert idx_res.headers.get("cache-control") == "no-store"
+    assert idx_res.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
     for asset in (
         "/static/app.js",
         "/static/style.css",
@@ -191,6 +200,8 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
     ):
         resp = client.get(asset)
         assert resp.status_code == 200, f"missing static asset: {asset}"
+        if not asset.startswith("/static/vendor/"):
+            assert resp.headers.get("cache-control") == "no-store"
 
     cfg = client.get("/api/config")
     assert cfg.status_code == 200
@@ -224,3 +235,23 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
 
     # Legacy Gradio builder should also remain constructible without error
     assert build_demo() is not None
+
+
+def test_desktop_backend_thread_starts_and_stops(tmp_path, monkeypatch):
+    test_settings = Settings(
+        provider="mock",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    port = server._find_free_port(17860)
+    uv_server, thread, url = desktop.start_backend_thread(port)
+    try:
+        with urllib.request.urlopen(f"{url}/api/health", timeout=2.0) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["status"] == "ok"
+    finally:
+        desktop.stop_backend_thread(uv_server, thread)
+    assert not thread.is_alive()

@@ -4,6 +4,7 @@ cd /d "%~dp0"
 
 REM One-step launcher for Windows. Double-click this file, or run:
 REM   run.cmd            -> web UI
+REM   run.cmd desktop    -> standalone pywebview desktop window
 REM   run.cmd demo       -> offline three-turn demo
 REM   run.cmd case cases\case07_flange_plate
 REM   run.cmd test       -> pytest
@@ -37,6 +38,10 @@ if errorlevel 1 (
   ".venv\Scripts\python.exe" -m pip install -e ".[ui,dev]"
 )
 
+if /I "%~1"=="desktop" (
+  call run_desktop.cmd
+  exit /b %ERRORLEVEL%
+)
 if /I "%~1"=="demo" (
   ".venv\Scripts\python.exe" -m cadagent.cli demo
   pause

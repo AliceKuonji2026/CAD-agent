@@ -203,6 +203,9 @@ def _session_snapshot(
         "viewport": f"/api/session/{sid}/artifact/v{ver}/viewport.png"
         if vdir and (vdir / "viewport.png").exists()
         else None,
+        "views_4panel": f"/api/session/{sid}/artifact/v{ver}/views_4panel.png"
+        if vdir and (vdir / "views_4panel.png").exists()
+        else None,
         "prev_viewport": f"/api/session/{sid}/artifact/v{prev_ver}/viewport.png"
         if prev_ver > 0 and (session.session_dir / f"v{prev_ver}" / "viewport.png").exists()
         else None,

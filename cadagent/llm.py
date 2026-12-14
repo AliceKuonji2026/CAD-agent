@@ -6,6 +6,7 @@ LLM 提供程序适配器加上基于离线规则的 MockLLM。代理核心只�
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
@@ -14,6 +15,7 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from . import providers
@@ -550,3 +552,88 @@ def build_llm(settings: Settings) -> LLMClient:
         mock.fallback_reason = f"未配置 {preset.label} 的 base_url，已回退到 MockLLM。"
         return mock
     return OpenAICompatClient(settings)
+
+
+_VISION_MODEL_RE = re.compile(
+    r"(gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-sonnet|claude-opus|gemini|qwen.*vl|glm-4v)",
+    re.I,
+)
+
+
+def is_vision_configured(settings: Settings) -> bool:
+    """True when an explicit VLM or multimodal primary model is configured."""
+    if settings.using_mock and not settings.vision_model:
+        return False
+    if settings.vision_model:
+        return bool(settings.vision_api_key or settings.api_key or settings.vision_base_url)
+    return bool(_VISION_MODEL_RE.search(settings.model or ""))
+
+
+def review_render_with_vlm(
+    settings: Settings,
+    image_path: str | Path,
+    request_text: str,
+    part_summary: str = "",
+) -> dict[str, Any]:
+    """Optional Role 3/4 multimodal VLM visual inspection of rendered 4-view/viewport PNG."""
+    path = Path(image_path)
+    if not path.is_file() or not is_vision_configured(settings):
+        return {"enabled": False, "ok": True, "summary": "视觉审图未启用", "issues": [], "fix_hint": ""}
+
+    v_provider = settings.vision_provider or settings.provider
+    preset = providers.get_provider(v_provider)
+    v_model = settings.vision_model or settings.model
+    v_base = (settings.vision_base_url or preset.base_url or settings.base_url).rstrip("/")
+    v_key = settings.vision_api_key or (
+        settings.api_keys.get(preset.api_key_env, "") if preset.api_key_env else ""
+    ) or settings.api_key
+    if not v_base or (preset.needs_key and not v_key):
+        return {"enabled": False, "ok": True, "summary": "视觉审图缺少 Key/URL", "issues": [], "fix_hint": ""}
+
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    prompt = (
+        "你是 CAD 建模质量评审（Role 3/4 Visual Reviewer）。请仔细看这张 CAD 四视图/透视图：\n"
+        f"用户需求：{request_text}\n"
+        f"模型简介：{part_summary}\n"
+        "检查 3 件事：1) 是否有零件明显悬浮脱节；2) 是否有明显不合理穿模/错位；3) 外观结构是否严重违背需求。\n"
+        '仅输出 JSON：{"ok": true或false, "summary": "一句中文评价", "issues": ["问题..."], "fix_hint": "给建模代码的修改建议（通过则为空字符串）"}'
+    )
+    payload: dict[str, Any] = {
+        "model": v_model,
+        "temperature": 0.1,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            }
+        ],
+    }
+    if preset.json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    headers = {"Content-Type": "application/json"}
+    if v_key:
+        headers["Authorization"] = f"Bearer {v_key}"
+
+    started = time.perf_counter()
+    req = urllib.request.Request(
+        v_base + "/chat/completions",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=max(15, int(settings.timeout_s or 60))) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    raw = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "{}"
+    parsed = parse_json(raw)
+    return {
+        "enabled": True,
+        "ok": bool(parsed.get("ok", True)),
+        "summary": str(parsed.get("summary") or ""),
+        "issues": [str(x) for x in (parsed.get("issues") or [])],
+        "fix_hint": str(parsed.get("fix_hint") or ""),
+        "model": body.get("model", v_model),
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+    }

@@ -382,6 +382,7 @@ def _compile_sca_script(plan: ModelPlan, run_dir: Path) -> CompileResult:
         "import simplecadapi as scad",
         "from simplecadapi import ql",
         "from cadagent.cadlib import ops",
+        "from cadagent.cadlib import sca_helpers as H",
         "",
         "P = " + repr(dict(plan.params)),
         "",

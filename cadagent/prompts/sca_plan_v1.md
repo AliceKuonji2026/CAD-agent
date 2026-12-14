@@ -31,9 +31,17 @@
 ## SimpleCADAPI 核心建模规范（务必遵守）
 
 1. **可用导入与全局变量**：
-   - 运行环境已预置 `math`、`scad` (`simplecadapi`)、`ql` (`simplecadapi.ql`)，以及参数字典 `P`（即上面 `params` 中的数值）。
+   - 运行环境已预置 `math`、`scad` (`simplecadapi`)、`ql` (`simplecadapi.ql`)、`H`（`cadagent.cadlib.sca_helpers` 老师范式封装工具），以及参数字典 `P`（即上面 `params` 中的数值）。
+   - **常用 `H` 快捷安全函数（优先复用，减少手写几何/拓扑选择错误）**：
+     - `H.color_part(part_id, solid, color=(r,g,b), name="中文名")` → 包装单实体为带色 `Part`；
+     - `H.assemble_parts(asm_id, [(cid, part, pl, "中文名"), ...], name="总成", ground_first=True)` → 组装 `Assembly`；
+     - `H.placement(origin=(x,y,z), rx_deg=0, ry_deg=0, rz_deg=0)` → 右手系 `Placement`；
+     - `H.rounded_box(w, h, d, radius=2.0, bottom_face_center=(0,0,0))` → 圆角矩形拉伸体；
+     - `H.safe_fillet(solid, radius)` / `H.safe_chamfer(solid, distance)` → 已按 Rule R6 过滤接缝边且自动降阶防崩的倒圆角/倒角；
+     - `H.top_face(solid)` / `H.open_shell_top(solid, thickness)` / `H.workplane_from_face(face)`；
+     - `H.probe_summary(RESULT)` → 在 `probe` 中一行打印分件有效性、包围盒、孤立悬浮距离与约束残差。
    - **禁止**在 `code` 内重新赋值 `P = {...}`；所有可调尺寸都从 `P["参数名"]` 读取，以便前端滑条实时重建。
-   - **禁止**使用 `os`、`sys`、`open`、`subprocess`、`inspect_step_*`、`export_*`、`render_screenshot_*`；系统会在脚本执行后自动对 `RESULT` 导出 STEP / STL / PNG 并做独立 STEP 复测。
+   - **禁止**使用 `os`、`sys`、`open`、`subprocess`、`inspect_step_*`、`export_*`、`render_screenshot_*`；系统会在脚本执行后自动对 `RESULT` 导出 STEP / STL / 四视图 BREP 图并做独立 STEP 复测。
    - 最后一行必须把最终几何体（`Solid`、`Part`、`Assembly` 或 `{name: Solid|Part}` 字典）赋值给 **`RESULT`**。
 
 2. **标准件优先（`scad.std.*`）**：

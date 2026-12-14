@@ -9,7 +9,8 @@
 ## 修复规则
 
 1. 输出与 `sca_plan_v1.md` 完全相同的 JSON 对象格式（`part`, `summary`, `params`, `code`, `checks`, `assumptions`）。
-2. 按错误类型定位根因并针对性修复：
+2. 按错误类型定位根因并针对性修复（环境已预置 `H` 工具库：`H.safe_fillet`、`H.safe_chamfer`、`H.rounded_box`、`H.color_part`、`H.assemble_parts`、`H.placement`、`H.probe_summary`）：
+   - **悬浮孤立部件（`assembly_connected` / `min_gap` 过大）或视觉审图反馈错位/悬空**：检查各零件在 `H.placement` / `make_placement_rplacement` 下的世界坐标包围盒，确保相连零件接触或有 `>= 0.5 mm` 重叠配合，先用 `probe` 调用 `H.probe_summary(RESULT)` 确认 `floating_parts` 为空再提交。
    - **Rule R6（`get_faces` / `get_edges` / `get_wires` TypeError）**：复数拓扑获取器不接受无参调用，必须改为 `ql.faces().resolve(solid)` / `ql.edges().resolve(solid)`。
    - **keyword / TypeError**：严格按下方或 `read_doc` 查到的 SimpleCADAPI 签名传参；注意平移/旋转是 `translate_shape`/`rotate_shape`（没有 `translate_rsolid`），草图 `add_line_rsketch`/`add_arc_rsketch` 必须先 `add_point_rsketch` 再传点 ID 字符串，多边形截面直接改用 `make_polyline_rwire` + `make_face_from_wire_rface`。
    - **separated solids / union 失败**：`union_rsolid` 要求实体重叠或有限面接触；若原本就是多个物理部件，**不要强行 union**，改为 `make_part_rpart` + `set_body_appearance_rpart` + `make_assembly_rassembly` + `add_component_rassembly`；若是同一零件的凸台/连杆，增大连接处 `1~2 mm` 重叠或加连接筋。

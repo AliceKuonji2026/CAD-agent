@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .schemas import Artifacts
 
-ALLOWED_IMPORT_ROOTS = {"cadagent", "math"}
+ALLOWED_IMPORT_ROOTS = {"cadagent", "math", "simplecadapi"}
 FORBIDDEN_CALLS = {"eval", "exec", "open", "__import__", "compile", "input", "breakpoint"}
 
 
@@ -107,7 +107,7 @@ def execute(
 
     try:
         proc = subprocess.run(
-            [sys.executable, "-s", "model.py"],
+            [sys.executable, "-s", model_py.name],
             cwd=run_dir,
             env=env,
             capture_output=True,

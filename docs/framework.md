@@ -17,13 +17,15 @@ MockLLM 用于离线演示与回归测试；真实大模型启用时，即使对
 
 | 模块 | 作用 | 文件 |
 |---|---|---|
-| 工具封装 | 把 SCA 调用收束成少量可复用 op | `cadagent/cadlib/ops.py` |
-| 流程控制 | Clarify → Plan → Compile → Execute → Validate → Repair | `cadagent/orchestrator.py` |
-| 结果校验 | 进程 / 几何 / 需求三层检查 | `cadagent/validator.py` |
+| 工具封装 | 把 SCA 调用收束成可复用 op 与 Assembly/Compound 导出 | `cadagent/cadlib/ops.py` |
+| Agent Harness | 按需读取完整 SCA API 文档（`read_doc`）与沙箱试算（`probe`） | `cadagent/harness.py` |
+| 流程控制 | Clarify → Plan(Harness) → Compile → Execute → Validate → Repair | `cadagent/orchestrator.py` |
+| 结果校验 | 进程 / 几何 / 需求 / 装配约束四层检查 | `cadagent/validator.py` |
 | 受限执行 | 子进程、超时、AST 允许列表、最小环境 | `cadagent/sandbox.py` |
 | 参数化编译 | ModelPlan → `model.py` + `params.json` | `cadagent/compiler.py` |
+| 工作室前端 | FastAPI + 离线 Three.js 工作台（GLB 分色/高亮、剖切、测量、Trace） | `cadagent/server.py`, `cadagent/static/*` |
 
-SCA 只作为几何内核；LLM 只做澄清、规划和修复。参数修改不经过 LLM。
+SCA 作为几何与装配内核；LLM 负责澄清、Harness 探针、规划和修复；零 token 参数滑条修改直接覆盖用户已调参数并确定性重编译。
 
 ## 2. 数据流
 
@@ -31,12 +33,12 @@ SCA 只作为几何内核；LLM 只做澄清、规划和修复。参数修改不
 用户
  │
  ▼
-CLI / Gradio 前端
- │  AgentSession.handle(text)
+CLI / FastAPI + Three.js AI-CAD Studio（`cadagent/server.py`）
+ │  AgentSession.handle(text) / apply_params(patch)
  ▼
 Clarify ──► RequirementState（槽位 + 来源 + 状态）
  │
-Plan ────► FeatureGraph（params + features + checks；特征可引用 $param、前序 id、=表达式）
+Plan ────► Agent Harness（`read_doc` + 沙箱 `probe`）→ FeatureGraph / `sca_script`
  │
 Compile ─► 拓扑排序 → model.py + params.json
  │

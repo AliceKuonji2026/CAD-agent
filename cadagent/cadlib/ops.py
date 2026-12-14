@@ -148,16 +148,176 @@ def _export_stl_solids(solids: list[Any], stl_path: Path) -> None:
     export_stl_shape(comp.wrapped, str(stl_path))
 
 
+def _part_color(part: Any) -> list[float] | None:
+    try:
+        for body in getattr(part, "bodies", None) or [part.body]:
+            col = getattr(body, "color", None)
+            if col is not None:
+                return [float(col[0]), float(col[1]), float(col[2])]
+        mat = getattr(part, "material", None)
+        if mat is not None and getattr(mat, "color", None) is not None:
+            col = mat.color
+            return [float(col[0]), float(col[1]), float(col[2])]
+    except Exception:
+        pass
+    return None
+
+
+def _compose_placements(parent_pl: Any, child_pl: Any) -> Any:
+    """Compose two SimpleCADAPI Placement frames."""
+    px, py, pz = parent_pl.origin
+    xx, xy, xz = parent_pl.x_axis
+    yx, yy, yz = parent_pl.y_axis
+    zx, zy, zz = parent_pl.z_axis
+
+    def xform_pt(v):
+        return (
+            px + xx * v[0] + yx * v[1] + zx * v[2],
+            py + xy * v[0] + yy * v[1] + zy * v[2],
+            pz + xz * v[0] + yz * v[1] + zz * v[2],
+        )
+
+    def xform_dir(v):
+        return (
+            xx * v[0] + yx * v[1] + zx * v[2],
+            xy * v[0] + yy * v[1] + zy * v[2],
+            xz * v[0] + yz * v[1] + zz * v[2],
+        )
+
+    return sca.make_placement_rplacement(
+        xform_pt(child_pl.origin),
+        x_axis=xform_dir(child_pl.x_axis),
+        y_axis=xform_dir(child_pl.y_axis),
+    )
+
+
+def _extract_assembly_items(asm: Any, prefix: str = "", parent_pl: Any = None) -> list[dict[str, Any]]:
+    """Flatten an Assembly into world-placed component entries."""
+    items: list[dict[str, Any]] = []
+    if parent_pl is None:
+        parent_pl = sca.identity_placement_rplacement()
+    for comp in getattr(asm, "components", []):
+        cid = f"{prefix}{comp.component_id}"
+        pl = _compose_placements(parent_pl, comp.placement)
+        item = comp.item
+        if isinstance(item, sca.Assembly):
+            items.extend(_extract_assembly_items(item, prefix=f"{cid}.", parent_pl=pl))
+        elif isinstance(item, sca.Part):
+            tmp = sca.make_assembly_rassembly("extract_tmp", "extract_tmp")
+            tmp = sca.add_component_rassembly(tmp, item, "c", pl)
+            sub_comp = sca.make_compound_from_assembly_rcompound(tmp)
+            sub_solids = list(ql.solids().resolve(sub_comp))
+            display_name = comp.name or getattr(item, "name", None) or cid
+            try:
+                body_name = getattr(item.body, "name", None)
+                if body_name:
+                    display_name = body_name
+            except Exception:
+                pass
+            color = _part_color(item)
+            for idx, sol in enumerate(sub_solids):
+                items.append(
+                    {
+                        "id": cid if idx == 0 else f"{cid}_{idx + 1}",
+                        "name": display_name if idx == 0 else f"{display_name}_{idx + 1}",
+                        "solid": sol,
+                        "color": color,
+                    }
+                )
+    return items
+
+
+def _normalize_export_target(
+    shape: Any,
+    parts: list[tuple[str, Any]] | None = None,
+) -> tuple[list[Any], list[dict[str, Any]], bool | None, list[dict[str, Any]]]:
+    """Normalize Solid / Part / Assembly / Compound / dict / list into exportable solids & metadata."""
+    constraint_solved: bool | None = None
+    constraint_residuals: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+
+    if isinstance(shape, sca.Assembly):
+        try:
+            rep = sca.inspect_assembly_constraints_rconstraintreport(shape)
+            for res in getattr(rep, "residuals", []):
+                constraint_residuals.append(res.to_dict() if hasattr(res, "to_dict") else {"info": str(res)})
+            if rep.solved:
+                constraint_solved = True
+            elif constraint_residuals:
+                # Stdlib assemblies like make_ball_bearing_rassembly place rolling
+                # elements directly without per-ball constraints; accept when every
+                # declared constraint is within tolerance.
+                constraint_solved = all(r.get("within_tolerance", False) for r in constraint_residuals)
+            else:
+                constraint_solved = False
+        except Exception:
+            pass
+        entries = _extract_assembly_items(shape)
+    elif isinstance(shape, sca.Part):
+        body = shape.body
+        sol = body.solid
+        entries = [
+            {
+                "id": str(shape.part_id or "part"),
+                "name": getattr(body, "name", None) or shape.name or str(shape.part_id or "part"),
+                "solid": sol,
+                "color": _part_color(shape),
+            }
+        ]
+    elif isinstance(shape, sca.Compound):
+        for i, sol in enumerate(ql.solids().resolve(shape)):
+            entries.append({"id": f"part_{i + 1}", "name": f"part_{i + 1}", "solid": sol, "color": None})
+    elif isinstance(shape, dict):
+        for k, val in shape.items():
+            pid = str(k)
+            if isinstance(val, sca.Part):
+                entries.append(
+                    {
+                        "id": pid,
+                        "name": val.name or pid,
+                        "solid": val.body.solid,
+                        "color": _part_color(val),
+                    }
+                )
+            else:
+                for j, sub in enumerate(_flatten_shapes([val])):
+                    label = pid if j == 0 else f"{pid}_{j + 1}"
+                    entries.append({"id": label, "name": label, "solid": sub, "color": None})
+    else:
+        solids = _flatten_shapes([shape]) if isinstance(shape, (list, tuple)) else [shape]
+        if parts:
+            for pid, pshape in parts:
+                if isinstance(pshape, sca.Part):
+                    entries.append(
+                        {
+                            "id": str(pid),
+                            "name": pshape.name or str(pid),
+                            "solid": pshape.body.solid,
+                            "color": _part_color(pshape),
+                        }
+                    )
+                else:
+                    for j, sub in enumerate(_flatten_shapes([pshape])):
+                        label = pid if j == 0 else f"{pid}_{j + 1}"
+                        entries.append({"id": label, "name": label, "solid": sub, "color": None})
+        else:
+            for i, sol in enumerate(solids):
+                entries.append({"id": f"part_{i + 1}", "name": f"part_{i + 1}", "solid": sol, "color": None})
+
+    solids_out = [e["solid"] for e in entries]
+    if not solids_out:
+        raise ValueError("export_model received an empty shape/assembly")
+    return solids_out, entries, constraint_solved, constraint_residuals
+
+
 def export_model(
     shape,
     out_dir: str | Path = ".",
     meta: dict[str, Any] | None = None,
     parts: list[tuple[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Export STEP/STL/PNG (single solid or multi-part compound) and STEP metrics."""
-    solids = _flatten_shapes([shape]) if isinstance(shape, (list, tuple)) else [shape]
-    if not solids:
-        raise ValueError("export_model received an empty shape list")
+    """Export STEP/STL/PNG (Solid, Part, Assembly, Compound, or multi-part list/dict) and STEP metrics."""
+    solids, entries, constraint_solved, constraint_residuals = _normalize_export_target(shape, parts)
 
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -174,26 +334,20 @@ def export_model(
     )
 
     parts_info: list[dict[str, Any]] = []
-    named_parts: list[tuple[str, Any]] = []
-    if parts:
-        for pid, pshape in parts:
-            for j, sub in enumerate(_flatten_shapes([pshape])):
-                label = pid if j == 0 else f"{pid}_{j + 1}"
-                named_parts.append((label, sub))
-    elif len(solids) > 1:
-        named_parts = [(f"part_{i + 1}", s) for i, s in enumerate(solids)]
-
-    if named_parts and (len(named_parts) > 1 or len(solids) > 1):
+    if len(entries) > 1 or any(e.get("color") is not None for e in entries):
         parts_dir = out / "parts"
         parts_dir.mkdir(parents=True, exist_ok=True)
-        for pid, sub in named_parts:
-            sub_stl = parts_dir / f"{pid}.stl"
-            export_stl_shape(sub.wrapped, str(sub_stl))
+        for entry in entries:
+            safe_id = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in entry["id"])
+            sub_stl = parts_dir / f"{safe_id}.stl"
+            export_stl_shape(entry["solid"].wrapped, str(sub_stl))
             parts_info.append(
                 {
-                    "id": pid,
+                    "id": entry["id"],
+                    "name": entry["name"],
                     "stl": str(sub_stl),
-                    "volume": float(sub.get_volume()),
+                    "volume": float(entry["solid"].get_volume()),
+                    "color": entry["color"],
                 }
             )
 
@@ -206,6 +360,8 @@ def export_model(
         "bbox": [float(v) for v in inspection.bounding_box],
         "counts": inspection.counts,
         "parts": parts_info,
+        "constraint_solved": constraint_solved,
+        "constraint_residuals": constraint_residuals,
         "angle": p["angle"] if "angle" in p else p.get("support_angle"),
         "notch_w": p["notch_w"] if "notch_w" in p else p.get("notch_width"),
         "params": p,

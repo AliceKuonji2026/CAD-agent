@@ -1,1 +1,2 @@
 recursive-include cadagent/prompts *.md
+recursive-include cadagent/static *.html *.css *.js

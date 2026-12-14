@@ -15,17 +15,20 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-ui = ["gradio>=6"]
+ui = ["fastapi>=0.115", "uvicorn>=0.30", "gradio>=6"]
+desktop = ["pywebview>=5"]
 
 [project.scripts]
 cad-agent = "cadagent.cli:main"
-cad-agent-ui = "cadagent.web:main"
+cad-agent-ui = "cadagent.server:main"
+cad-agent-desktop = "cadagent.desktop:main"
+cad-agent-gradio = "cadagent.web:main"
 
 [tool.setuptools.packages.find]
 include = ["cadagent*"]
 
 [tool.setuptools.package-data]
-cadagent = ["prompts/*.md"]
+cadagent = ["prompts/*.md", "static/*", "static/vendor/three/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

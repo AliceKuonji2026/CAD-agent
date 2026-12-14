@@ -16,6 +16,7 @@ from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
 from .llm import LLMClient, LLMError, MockLLM, build_llm, parse_json
 from .sandbox import execute
+from .sca_docs import retrieve_api_docs
 from .schemas import (
     AgentResponse,
     AgentStatus,
@@ -89,6 +90,7 @@ MEASURABLE_CHECK_IDS = {
     "solid_count",
     "face_count",
     "edge_count",
+    "constraint_solved",
     "bbox_x",
     "bbox_y",
     "bbox_z",
@@ -291,6 +293,21 @@ def extract_model_parts(
                     found.append(p)
         return found
 
+    def _sca_part_params(code: str, pid: str) -> list[str]:
+        """Extract P['param'] keys belonging to `# ---- part: <pid> ----` block if present."""
+        blocks = re.split(r"(?m)^#\s*----\s*part:\s*([A-Za-z0-9_.-]+)\s*----.*$", code)
+        if len(blocks) >= 3:
+            for idx in range(1, len(blocks), 2):
+                if blocks[idx].strip() == pid:
+                    keys = re.findall(r"""\bP\[['"]([A-Za-z_][A-Za-z0-9_]*)['"]\]""", blocks[idx + 1])
+                    found = [k for k in dict.fromkeys(keys) if k in valid_set]
+                    if found:
+                        return found
+        return []
+
+    is_sca_script = len(plan.features) == 1 and plan.features[0].op == "sca_script"
+    sca_code = str(plan.features[0].args.get("code", "")) if is_sca_script else ""
+
     independent_parts = (metrics or {}).get("parts") or []
     listed_ids: set[str] = set()
     for pinfo in independent_parts:
@@ -298,17 +315,24 @@ def extract_model_parts(
         if not pid:
             continue
         feat = by_id.get(pid)
-        params = subtree_params(pid) or list(numeric_params)
+        base_pid = pid.split(".")[0]
+        params = (
+            (_sca_part_params(sca_code, pid) or _sca_part_params(sca_code, base_pid))
+            if is_sca_script
+            else subtree_params(pid)
+        ) or list(numeric_params)
+        display_name = str(pinfo.get("name") or pid)
         rows.append(
             {
                 "id": pid,
-                "name": pid,
+                "name": display_name,
                 "kind": "独立部件",
-                "op": feat.op if feat else "solid",
-                "note": (feat.note if feat and feat.note else "独立部件")
+                "op": "sca_part" if is_sca_script else (feat.op if feat else "solid"),
+                "note": (feat.note if feat and feat.note else display_name)
                 + (f" (V={pinfo['volume']:.0f})" if isinstance(pinfo.get("volume"), (int, float)) else ""),
                 "params": params,
                 "stl": pinfo.get("stl"),
+                "color": pinfo.get("color"),
             }
         )
         listed_ids.add(pid)
@@ -318,6 +342,29 @@ def extract_model_parts(
     # show only primary physical sub-components (skip boolean/finishing wrappers
     # and pattern prototypes).
     if len(independent_parts) > 1:
+        return rows
+
+    if is_sca_script:
+        blocks = re.split(r"(?m)^#\s*----\s*part:\s*([A-Za-z0-9_.-]+)\s*----.*$", sca_code)
+        for idx in range(1, len(blocks), 2):
+            pid = blocks[idx].strip()
+            if pid in listed_ids:
+                continue
+            keys = [k for k in dict.fromkeys(re.findall(r"""\bP\[['"]([A-Za-z_][A-Za-z0-9_]*)['"]\]""", blocks[idx + 1])) if k in valid_set]
+            if not keys:
+                continue
+            rows.append(
+                {
+                    "id": pid,
+                    "name": pid,
+                    "kind": "子部件",
+                    "op": "sca_part",
+                    "note": pid,
+                    "params": keys,
+                    "stl": None,
+                    "color": None,
+                }
+            )
         return rows
 
     pattern_targets = {
@@ -471,7 +518,7 @@ class AgentSession:
                     # A real model can handle structural edits; keep existing state
                     # as context and re-plan.
                     plan_data = self._complete_json("plan", text)
-                    self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
+                    self.plan = self._normalize_plan(self._validate_plan_payload(plan_data))
                     return self._build(self.plan)
 
             # Deterministic updates first: part inference, typical sizes, and
@@ -482,7 +529,7 @@ class AgentSession:
             if self._compute_ready():
                 self.pending_questions = []
                 plan_data = self._complete_json("plan", text)
-                self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
+                self.plan = self._normalize_plan(self._validate_plan_payload(plan_data))
                 return self._build(self.plan)
 
             data = self._complete_json("clarify", text)
@@ -507,7 +554,7 @@ class AgentSession:
 
             self.pending_questions = []
             plan_data = self._complete_json("plan", text)
-            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data))
+            self.plan = self._normalize_plan(self._validate_plan_payload(plan_data))
             return self._build(self.plan)
         except (CompileError, LLMError, ValueError, json.JSONDecodeError) as exc:
             self.last_failed = True
@@ -1007,12 +1054,13 @@ class AgentSession:
         if self._part_type() and self._part_type() in KNOWN_PARTS and not plan.features:
             part = self._part_type()
 
+        has_sca_script = len(plan.features) == 1 and plan.features[0].op == "sca_script"
         has_generic_graph = bool(plan.features) and all(
             feature.op in GENERIC_OPS for feature in plan.features
         )
         is_mock = isinstance(self.llm, MockLLM)
 
-        if part not in KNOWN_PARTS or (
+        if has_sca_script or part not in KNOWN_PARTS or (
             has_generic_graph and not is_mock and part not in {"phone_stand", "mouse"}
         ):
             self._uses_builder = False
@@ -1286,7 +1334,7 @@ class AgentSession:
                     "plan",
                     f"{self._last_request}\n上次规划/编译失败：{self.last_error_log}\n请修正表达式括号或参数后重新输出合法 ModelPlan。",
                 )
-            self.plan = self._normalize_plan(ModelPlan.model_validate(repair_data), fallback=self.plan)
+            self.plan = self._normalize_plan(self._validate_plan_payload(repair_data), fallback=self.plan)
             return self._build(self.plan)
         if re.search(r"(简化|基础|去掉圆角|去掉倒角)", t):
             if isinstance(self.llm, MockLLM) or self.settings.using_mock:
@@ -1296,7 +1344,7 @@ class AgentSession:
                 "去掉 fillet/chamfer/复杂嵌套公式，改用基础 box/cylinder + union/cut（孔心须完全在板内）重建。"
             )
             plan_data = self._complete_json("plan", prompt)
-            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
+            self.plan = self._normalize_plan(self._validate_plan_payload(plan_data), fallback=self.plan)
             return self._build(self.plan)
         if re.search(r"(多部件|compound|分体)", t):
             if isinstance(self.llm, MockLLM) or self.settings.using_mock:
@@ -1306,7 +1354,7 @@ class AgentSession:
                 "避免 union 分离实体报错与过长嵌套表达式。"
             )
             plan_data = self._complete_json("plan", prompt)
-            self.plan = self._normalize_plan(ModelPlan.model_validate(plan_data), fallback=self.plan)
+            self.plan = self._normalize_plan(self._validate_plan_payload(plan_data), fallback=self.plan)
             return self._build(self.plan)
         return None
 
@@ -1356,7 +1404,7 @@ class AgentSession:
             self.repair_count += 1
             repair_data = self._complete_json("repair", "")
             plan = self._normalize_plan(
-                ModelPlan.model_validate(repair_data), fallback=plan
+                self._validate_plan_payload(repair_data), fallback=plan
             )
             self.plan = plan
 
@@ -1393,7 +1441,37 @@ class AgentSession:
         )
 
     # -- LLM plumbing ------------------------------------------------------
+    def _validate_plan_payload(self, plan_data: dict[str, Any]) -> ModelPlan:
+        """Accept either SimpleCADAPI script payloads (`code`) or FeatureGraph (`features`)."""
+        payload = dict(plan_data)
+        code = payload.pop("code", None)
+        if isinstance(code, str) and code.strip() and not payload.get("features"):
+            payload["features"] = [
+                {
+                    "id": "sca_model",
+                    "op": "sca_script",
+                    "args": {"code": code},
+                    "note": "SimpleCADAPI 参数化脚本",
+                }
+            ]
+        return ModelPlan.model_validate(payload)
+
+    def _use_sca_native_prompt(self, task: str) -> bool:
+        if task not in {"plan", "repair"}:
+            return False
+        if isinstance(self.llm, MockLLM) or self.settings.using_mock:
+            return False
+        if self._part_type() in {"phone_stand", "mouse"} and (
+            self.plan is None or self._uses_builder
+        ):
+            return False
+        return True
+
     def _prompt(self, task: str) -> str:
+        if self._use_sca_native_prompt(task):
+            sca_path = self.settings.project_root / "cadagent" / "prompts" / f"sca_{task}_v1.md"
+            if sca_path.exists():
+                return sca_path.read_text(encoding="utf-8")
         path = self.settings.project_root / "cadagent" / "prompts" / f"{task}_v1.md"
         if path.exists():
             return path.read_text(encoding="utf-8")
@@ -1401,10 +1479,22 @@ class AgentSession:
 
     def _messages(self, task: str, text: str) -> list[dict[str, str]]:
         context = self._context(text)
+        system_content = self._prompt(task)
+        if self._use_sca_native_prompt(task):
+            current_code = ""
+            if self.plan and self.plan.features and self.plan.features[0].op == "sca_script":
+                current_code = str(self.plan.features[0].args.get("code", ""))
+            docs = retrieve_api_docs(
+                f"{self._last_request}\n{text}",
+                error_log=self.last_error_log,
+                code=current_code,
+            )
+            if docs:
+                system_content += "\n\n## 已验证的 SimpleCADAPI 参考签名（Rule R13）\n\n" + docs
         return [
             {
                 "role": "system",
-                "content": self._prompt(task)
+                "content": system_content
                 + "\n\n当前状态（JSON）：\n"
                 + json.dumps(context, ensure_ascii=False, indent=2),
             },

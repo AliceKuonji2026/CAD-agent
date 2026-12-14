@@ -387,19 +387,46 @@ def _read_stl_triangles(path: Path) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _build_highlighted_glb(
-    part_stls: list[tuple[str, Path]],
+    part_stls: list[tuple[str, Path, list[float] | None]],
     selected_id: str,
     out_glb: Path,
 ) -> Path | None:
-    """Combine per-part STLs into one GLB with selected part highlighted."""
+    """Combine per-part STLs into one GLB with real part colors and selection highlight."""
     bin_chunks: list[bytes] = []
     buffer_views: list[dict[str, Any]] = []
     accessors: list[dict[str, Any]] = []
     meshes: list[dict[str, Any]] = []
     nodes: list[dict[str, Any]] = []
+    materials: list[dict[str, Any]] = [
+        {
+            "name": "default",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.72, 0.77, 0.85, 1.0],
+                "metallicFactor": 0.25,
+                "roughnessFactor": 0.45,
+            },
+        },
+        {
+            "name": "dimmed",
+            "alphaMode": "BLEND",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.75, 0.78, 0.84, 0.30],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.7,
+            },
+        },
+        {
+            "name": "highlight",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.15, 0.48, 0.98, 1.0],
+                "metallicFactor": 0.3,
+                "roughnessFactor": 0.3,
+            },
+        },
+    ]
     byte_offset = 0
 
-    for pid, stl_path in part_stls:
+    for pid, stl_path, color in part_stls:
         if not stl_path.exists():
             continue
         pos, nrm = _read_stl_triangles(stl_path)
@@ -439,7 +466,20 @@ def _build_highlighted_glb(
         )
 
         if selected_id == "__all__":
-            mat_idx = 0
+            if color and len(color) == 3:
+                mat_idx = len(materials)
+                materials.append(
+                    {
+                        "name": f"part_{pid}",
+                        "pbrMetallicRoughness": {
+                            "baseColorFactor": [float(color[0]), float(color[1]), float(color[2]), 1.0],
+                            "metallicFactor": 0.25,
+                            "roughnessFactor": 0.4,
+                        },
+                    }
+                )
+            else:
+                mat_idx = 0
         elif pid == selected_id:
             mat_idx = 2
         else:
@@ -468,33 +508,7 @@ def _build_highlighted_glb(
         "scenes": [{"nodes": list(range(len(nodes)))}],
         "nodes": nodes,
         "meshes": meshes,
-        "materials": [
-            {
-                "name": "default",
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [0.72, 0.77, 0.85, 1.0],
-                    "metallicFactor": 0.25,
-                    "roughnessFactor": 0.45,
-                },
-            },
-            {
-                "name": "dimmed",
-                "alphaMode": "BLEND",
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [0.75, 0.78, 0.84, 0.35],
-                    "metallicFactor": 0.1,
-                    "roughnessFactor": 0.7,
-                },
-            },
-            {
-                "name": "highlight",
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [0.15, 0.48, 0.98, 1.0],
-                    "metallicFactor": 0.3,
-                    "roughnessFactor": 0.3,
-                },
-            },
-        ],
+        "materials": materials,
         "buffers": [{"byteLength": len(bin_blob)}],
         "bufferViews": buffer_views,
         "accessors": accessors,
@@ -518,15 +532,16 @@ def _preview_model_path(
     full_stl: str | None,
     log_dir: str | None,
 ) -> str | None:
-    part_stls = []
+    part_stls: list[tuple[str, Path, list[float] | None]] = []
     for p in parts:
         if not p.get("stl"):
             continue
         sp = Path(p["stl"])
         if not sp.is_absolute() and log_dir:
             sp = Path(log_dir) / sp
-        part_stls.append((p["id"], sp))
-    if len(part_stls) > 1 and log_dir:
+        part_stls.append((p["id"], sp, p.get("color")))
+    has_colors = any(c is not None for _, _, c in part_stls)
+    if (len(part_stls) > 1 or has_colors) and part_stls and log_dir:
         safe = re.sub(r"[^A-Za-z0-9_-]", "_", selected_id or "all")
         glb = _build_highlighted_glb(part_stls, selected_id, Path(log_dir) / f"preview_{safe}.glb")
         if glb is not None:

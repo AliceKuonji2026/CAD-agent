@@ -367,3 +367,66 @@ def test_failed_response_provides_recovery_options_and_continues(tmp_path):
 
     r2 = session.handle("继续自动修复")
     assert r2.status.value == "model_ready", r2.message
+
+
+def test_sca_script_assembly_with_colors_and_live_param_edit(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    script_payload = {
+        "part": "gear_pair",
+        "summary": "渐开线直齿轮副（SimpleCADAPI Assembly）",
+        "params": {"m": 2.0, "z1": 16.0, "z2": 20.0, "T": 10.0, "bore_r": 4.0},
+        "code": """
+m, z1, z2, T, bore_r = P["m"], int(round(P["z1"])), int(round(P["z2"])), P["T"], P["bore_r"]
+# ---- part: gear1 ----
+g1_solid = scad.cut_rsolid(
+    scad.std.gear.make_spur_gear_rsolid(n_teeth=z1, module=m, gear_height=T),
+    scad.make_cylinder_rsolid(bore_r, T + 2.0, bottom_face_center=(0, 0, -1.0)),
+)
+g1 = scad.set_body_appearance_rpart(scad.make_part_rpart("gear1", g1_solid, name="主动轮"), color=(0.2, 0.5, 0.9), name="主动轮")
+# ---- part: gear2 ----
+g2_solid = scad.cut_rsolid(
+    scad.std.gear.make_spur_gear_rsolid(n_teeth=z2, module=m, gear_height=T),
+    scad.make_cylinder_rsolid(bore_r, T + 2.0, bottom_face_center=(0, 0, -1.0)),
+)
+g2 = scad.set_body_appearance_rpart(scad.make_part_rpart("gear2", g2_solid, name="从动轮"), color=(0.9, 0.45, 0.15), name="从动轮")
+phase = math.radians((1 - z2 % 2) * 180.0 / z2)
+cd = m * (z1 + z2) / 2.0
+asm = scad.make_assembly_rassembly("gear_pair", name="啮合齿轮副")
+asm = scad.add_component_rassembly(asm, g1, "gear1", scad.identity_placement_rplacement(), name="主动轮")
+asm = scad.add_component_rassembly(asm, g2, "gear2", scad.make_placement_rplacement((cd, 0, 0), x_axis=(math.cos(phase), math.sin(phase), 0), y_axis=(-math.sin(phase), math.cos(phase), 0)), name="从动轮")
+RESULT = asm
+""",
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "volume_positive", "kind": "geometry", "expected": True},
+            {"id": "solid_count", "kind": "geometry", "expected": 2},
+        ],
+    }
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [{"updates": {"part_type": {"value": "gear_pair", "source": "user", "status": "confirmed"}}, "questions": [], "message": "ok", "ready_to_plan": True}],
+            "plan": [script_payload],
+            "repair": [script_payload],
+        }
+    )
+    session = AgentSession(settings=settings, llm=llm)
+    r1 = session.handle("做一对啮合齿轮")
+    assert r1.status.value == "model_ready", r1.message
+    assert r1.validation is not None and r1.validation.passed
+
+    metrics = json.loads((tmp_path / "runs" / session.session_id / f"v{r1.version}" / "metrics.json").read_text(encoding="utf-8"))
+    assert len(metrics["parts"]) == 2
+    assert metrics["parts"][0]["color"] == [0.2, 0.5, 0.9]
+    parts = extract_model_parts(r1.plan, metrics)
+    by_id = {p["id"]: p for p in parts}
+    assert "z1" in by_id["gear1"]["params"]
+    assert "z2" in by_id["gear2"]["params"]
+
+    # Parameter edit updates model without calling LLM
+    r2 = session.apply_params({"T": 14.0})
+    assert r2.status.value == "model_ready", r2.message

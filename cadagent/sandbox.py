@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .schemas import Artifacts
 
-ALLOWED_IMPORT_ROOTS = {"cadagent", "math"}
+ALLOWED_IMPORT_ROOTS = {"cadagent", "math", "simplecadapi"}
 FORBIDDEN_CALLS = {"eval", "exec", "open", "__import__", "compile", "input", "breakpoint"}
 
 

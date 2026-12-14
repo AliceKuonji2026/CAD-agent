@@ -47,6 +47,8 @@ def _actual_value(check_id: str, inspection: Any, metrics: dict[str, Any]) -> An
         return metrics.get("angle")
     if check_id == "notch_width":
         return metrics.get("notch_w")
+    if check_id == "constraint_solved":
+        return metrics.get("constraint_solved")
     counts = metrics.get("counts")
     if isinstance(counts, dict):
         count_map = {"solid_count": "solid", "face_count": "unique_faces", "edge_count": "unique_edges"}
@@ -172,6 +174,17 @@ def validate(
             specs[spec.id] = spec
         for spec in specs.values():
             checks.append(_evaluate(spec, inspection, metrics))
+        if metrics.get("constraint_solved") is False and "constraint_solved" not in specs:
+            checks.append(
+                CheckResult(
+                    id="constraint_solved",
+                    kind="geometry",
+                    ok=False,
+                    expected=True,
+                    actual=False,
+                    message="装配约束求解未全部收敛",
+                )
+            )
 
     failures = [check for check in checks if not check.ok]
     suggested = None

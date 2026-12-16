@@ -1,13 +1,23 @@
+import { setupVersionComparison } from './version-comparison.js';
+import { prepareExplosion, positionExplosion } from './exploded-view.js';
+import {titleForModel, addGroupIcon, setFill} from './workspace.js';
 import * as THREE from 'three';
 import { OrbitControls } from '/static/vendor/three/OrbitControls.js';
 import { GLTFLoader } from '/static/vendor/three/GLTFLoader.js';
 import { STLLoader } from '/static/vendor/three/STLLoader.js';
+import { setupPaneLayout } from './pane-layout.js';
+import { setupChatHistory } from '/static/chat-history.js';
+import { describeModel, collectPartGroups, parametersForGroups, spokeParameter } from './model-inspector.js';
 
 const state = {
   sessionId: null,
   snapshot: null,
   selectedPartId: '__all__',
-  compareMode: false,
+  selectedPartGroups: new Set(),
+  expandedPartGroups: new Set(),
+  partGroups: new Map(),
+  parameterDrafts: new Map(),
+  versionDrafts: new Map(),
   wireframe: false,
   measureMode: false,
   measurePoints: [],
@@ -16,14 +26,36 @@ const state = {
 };
 
 const el = (id) => document.getElementById(id);
+const saveChatMessage = setupChatHistory({ resume: resumeHistorySession });
+
+function selectedPartIds() {
+  if (!state.selectedPartGroups.size) {
+    return new Set(state.selectedPartId === '__all__' ? [] : [state.selectedPartId]);
+  }
+  return new Set([...state.selectedPartGroups].flatMap(
+    (key) => state.partGroups.get(key).parts.map((part) => part.id),
+  ));
+}
 
 // ---------------------------------------------------------------------------
 // Three.js Viewport Controller
 // ---------------------------------------------------------------------------
+function disposeObject(root) {
+  const geometries = new Set();
+  const materials = new Set();
+  root.traverse((node) => {
+    if (node.geometry) geometries.add(node.geometry);
+    for (const material of [node.material].flat()) {
+      if (material) materials.add(material);
+    }
+  });
+  for (const geometry of geometries) geometry.dispose();
+  for (const material of materials) material.dispose();
+}
+
 class CadViewport {
-  constructor(container, { interactive = true } = {}) {
+  constructor(container) {
     this.container = container;
-    this.interactive = interactive;
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(42, 1, 0.1, 10000);
     this.camera.position.set(160, 140, 160);
@@ -38,10 +70,12 @@ class CadViewport {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
+    this.keepFramed = true;
+    this.controls.addEventListener('start', () => { this.keepFramed = false; });
 
     // 3-point CAD studio lighting
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x94a3b8, 1.1));
-    const key = new THREE.DirectionalLight(0xffffff, 1.35);
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xb3c5d0, 1.48));
+    const key = new THREE.DirectionalLight(0xfffcf7, 1.94);
     key.position.set(180, -140, 260);
     this.scene.add(key);
     const fill = new THREE.DirectionalLight(0xdbeafe, 0.65);
@@ -52,23 +86,53 @@ class CadViewport {
     this.scene.add(rim);
 
     // XY ground grid (Z-up)
-    const grid = new THREE.GridHelper(300, 30, 0xcbd5e1, 0xe2e8f0);
+    const grid = new THREE.GridHelper(340, 34, 0x779fb4, 0x9fb9c9);
+    grid.material.transparent = true;
+    grid.material.opacity = 0.35;
     grid.rotation.x = Math.PI / 2;
-    this.scene.add(grid);
-    this.scene.add(new THREE.AxesHelper(35));
+    this.grid = new THREE.Group();
+    this.grid.add(grid, new THREE.AxesHelper(28));
+    this.scene.add(this.grid);
+    this.grid.visible = el('showGrid').checked;
 
     this.modelRoot = new THREE.Group();
     this.scene.add(this.modelRoot);
+    this.overlayRoot = new THREE.Group();
+    this.scene.add(this.overlayRoot);
+    this.overlayBox = new THREE.Box3();
+    this.overlayParts = [];
+    this.overlayOpacity = 0.3;
+    this.overlayLoadTicket = 0;
+    this.overlayUrl = null;
 
     this.measureGroup = new THREE.Group();
     this.scene.add(this.measureGroup);
 
     this.clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 1000);
-    this.clipActive = false;
+    this.clip = { enabled: false, axis: 'z', ratio: 0, flipped: false };
+    this.clipGuide = new THREE.Group();
+    const surface = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({
+        color: 0x0ea5e9, transparent: true, opacity: 0.17, depthWrite: false, side: THREE.DoubleSide,
+      })
+    );
+    surface.add(new THREE.LineSegments(
+      new THREE.EdgesGeometry(surface.geometry),
+      new THREE.LineBasicMaterial({ color: 0x0369a1, transparent: true, opacity: 0.8, depthWrite: false })
+    ));
+    this.clipSurface = surface;
+    this.clipArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), 1, 0x0369a1);
+    this.clipGuide.add(surface, this.clipArrow);
+    this.clipGuide.visible = false;
+    this.scene.add(this.clipGuide);
 
     this.partMeshes = [];
     this.modelBox = new THREE.Box3();
     this.explodeFactor = 0;
+    this.explodeMode = 'vertical';
+    this.loadedUrl = null;
+    this.loadTicket = 0;
 
     this.gltfLoader = new GLTFLoader();
     this.stlLoader = new STLLoader();
@@ -81,79 +145,139 @@ class CadViewport {
   }
 
   resize() {
-    const w = Math.max(10, this.container.clientWidth);
-    const h = Math.max(10, this.container.clientHeight);
-    this.camera.aspect = w / h;
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    if (!w || !h) return;
+    const aspect = w / h;
+    if (!this.keepFramed && !this.modelBox.isEmpty()) {
+      const offset = this.camera.position.clone().sub(this.controls.target);
+      const scale = this.fitAngleSine(this.camera.aspect) / this.fitAngleSine(aspect);
+      const distance = Math.min(offset.length() * scale, this.controls.maxDistance);
+      this.camera.position.copy(this.controls.target).add(offset.setLength(distance));
+    }
+    this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.keepFramed && !this.modelBox.isEmpty()) this.setView("fit");
   }
 
   _animate() {
     requestAnimationFrame(() => this._animate());
+    if (!this.container.clientWidth) return;
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }
 
   clearModel() {
-    while (this.modelRoot.children.length) {
-      const child = this.modelRoot.children[0];
-      this.modelRoot.remove(child);
-    }
+    disposeObject(this.modelRoot);
+    this.modelRoot.clear();
     this.partMeshes = [];
     this.modelBox.makeEmpty();
+    this.grid.position.z = 0;
+    this.clipGuide.visible = false;
     this.clearMeasure();
   }
 
-  async loadUrl(url, fitCamera = true) {
-    this.clearModel();
-    if (!url) return;
+  async fetchModel(url) {
     const cacheUrl = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
-    if (url.toLowerCase().endsWith('.glb')) {
+    if (new URL(url, location.href).pathname.toLowerCase().endsWith('.glb')) {
       const gltf = await new Promise((resolve, reject) =>
         this.gltfLoader.load(cacheUrl, resolve, undefined, reject)
       );
-      this.modelRoot.add(gltf.scene);
-      gltf.scene.traverse((obj) => {
-        if (obj.isMesh) {
-          this._prepareMesh(obj, obj.name || obj.parent?.name || 'part');
-        }
-      });
-    } else {
-      const geom = await new Promise((resolve, reject) =>
-        this.stlLoader.load(cacheUrl, resolve, undefined, reject)
-      );
-      geom.computeVertexNormals();
-      const mat = new THREE.MeshStandardMaterial({
-        color: 0xb0bed0,
-        metalness: 0.25,
-        roughness: 0.42,
-        side: THREE.DoubleSide,
-      });
-      const mesh = new THREE.Mesh(geom, mat);
-      mesh.name = '__all__';
-      this.modelRoot.add(mesh);
-      this._prepareMesh(mesh, '__all__');
+      return gltf.scene;
     }
+    const geom = await new Promise((resolve, reject) =>
+      this.stlLoader.load(cacheUrl, resolve, undefined, reject)
+    );
+    geom.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xb0bed0,
+      metalness: 0.25,
+      roughness: 0.42,
+      side: THREE.DoubleSide,
+    });
+    const model = new THREE.Mesh(geom, mat);
+    model.name = '__all__';
+    return model;
+  }
 
+  async loadUrl(url, fitCamera = true) {
+    const ticket = ++this.loadTicket;
+    if (!url) {
+      this.clearModel();
+      this.loadedUrl = null;
+      return;
+    }
+    if (url === this.loadedUrl) {
+      if (fitCamera) this.setView('fit');
+      return;
+    }
+    const model = await this.fetchModel(url);
+    if (ticket !== this.loadTicket) {
+      disposeObject(model);
+      return;
+    }
+    const firstModel = !this.loadedUrl;
+    this.clearModel();
+    this.modelRoot.add(model);
+    model.traverse((obj) => {
+      if (obj.isMesh) this._prepareMesh(obj, obj.name || obj.parent?.name || 'part');
+    });
+    this.loadedUrl = url;
     this.modelBox.setFromObject(this.modelRoot);
-    const center = new THREE.Vector3();
-    this.modelBox.getCenter(center);
+    prepareExplosion(this.partMeshes, this.modelBox);
 
-    for (const item of this.partMeshes) {
-      const b = new THREE.Box3().setFromObject(item.mesh);
-      const c = new THREE.Vector3();
-      b.getCenter(c);
-      const dir = c.clone().sub(center);
-      if (dir.lengthSq() < 1e-4) dir.set(0, 0, 1);
-      else dir.normalize();
-      item.explodeDir = dir;
-      item.basePos = item.mesh.position.clone();
-    }
-
-    this.applyHighlight(state.selectedPartId);
+    if (this === mainView) this.applyHighlight(selectedPartIds());
     this.applyWireframe(state.wireframe);
     this.applyExplode(this.explodeFactor);
-    if (fitCamera) this.setView('iso');
+    this.setClip(this.clip);
+    if (fitCamera || firstModel) this.setView('iso');
+    else if (this.keepFramed) this.setView('fit');
+  }
+
+  async loadOverlay(url) {
+    const ticket = ++this.overlayLoadTicket;
+    if (url && url === this.overlayUrl) return;
+    disposeObject(this.overlayRoot);
+    this.overlayRoot.clear();
+    this.overlayBox.makeEmpty();
+    this.overlayParts = [];
+    this.overlayUrl = null;
+    this.setClip(this.clip);
+    if (!url) {
+      if (this.explodeFactor) this.grid.position.z = Math.min(0, this.displayBounds().min.z);
+      return;
+    }
+    const model = await this.fetchModel(url);
+    if (ticket !== this.overlayLoadTicket) {
+      disposeObject(model);
+      return;
+    }
+    const material = new THREE.MeshBasicMaterial({
+      color: 0x50647d, transparent: true, opacity: this.overlayOpacity, depthWrite: false, depthTest: false,
+    });
+    const sourceMaterials = new Set();
+    model.traverse((mesh) => {
+      if (!mesh.isMesh) return;
+      for (const source of [mesh.material].flat()) sourceMaterials.add(source);
+      mesh.material = material;
+      mesh.renderOrder = 2;
+      this.overlayParts.push({ mesh });
+    });
+    for (const source of sourceMaterials) source.dispose();
+    this.overlayRoot.add(model);
+    this.overlayBox.setFromObject(this.overlayRoot);
+    prepareExplosion(this.overlayParts, this.overlayBox);
+    this.overlayUrl = url;
+    this.applyExplode(this.explodeFactor);
+    this.setClip(this.clip);
+    this.setView('fit');
+  }
+
+  setOverlayOpacity(opacity) {
+    this.overlayOpacity = opacity;
+    const material = this.overlayParts[0]?.mesh.material;
+    if (material) material.opacity = opacity;
   }
 
   _prepareMesh(mesh, partId) {
@@ -161,7 +285,7 @@ class CadViewport {
     mat.side = THREE.DoubleSide;
     mat.transparent = false;
     mat.opacity = 1.0;
-    if (this.clipActive) mat.clippingPlanes = [this.clipPlane];
+    if (this.clip.enabled) mat.clippingPlanes = [this.clipPlane];
     mesh.material = mat;
 
     const baseColor = mat.color ? mat.color.clone() : new THREE.Color(0xb0bed0);
@@ -177,21 +301,20 @@ class CadViewport {
       mesh,
       edges,
       baseColor,
-      explodeDir: new THREE.Vector3(0, 0, 1),
-      basePos: mesh.position.clone(),
     });
   }
 
-  applyHighlight(selectedId) {
+  applyHighlight(selectedIds) {
+    const hasSelection = this.partMeshes.some((item) => selectedIds.has(item.partId));
     for (const item of this.partMeshes) {
       const mat = item.mesh.material;
-      if (!selectedId || selectedId === '__all__' || this.partMeshes.length <= 1) {
+      if (!hasSelection || this.partMeshes.length <= 1) {
         mat.color.copy(item.baseColor);
         mat.emissive.setHex(0x000000);
         mat.transparent = false;
         mat.opacity = 1.0;
-      } else if (item.partId === selectedId) {
-        mat.color.setHex(0x2563eb);
+      } else if (selectedIds.has(item.partId)) {
+        mat.color.setHex(0x007caf);
         mat.emissive.setHex(0x0f295c);
         mat.transparent = false;
         mat.opacity = 1.0;
@@ -213,56 +336,98 @@ class CadViewport {
 
   applyExplode(percent) {
     this.explodeFactor = percent;
-    if (this.modelBox.isEmpty()) return;
-    const size = new THREE.Vector3();
-    this.modelBox.getSize(size);
-    const span = Math.max(size.length(), 20);
-    const dist = (percent / 100) * span * 0.65;
-    for (const item of this.partMeshes) {
-      item.mesh.position.copy(item.basePos).addScaledVector(item.explodeDir, dist);
-    }
+    positionExplosion(this.partMeshes, this.explodeMode, percent);
+    positionExplosion(this.overlayParts, this.explodeMode, percent);
+    // Keep the ground plane beneath the lowest visible layer.
+    this.grid.position.z = percent ? Math.min(0, this.displayBounds().min.z) : 0;
   }
 
-  setClip(enabled, axis, ratio) {
-    this.clipActive = enabled;
-    const normal = new THREE.Vector3(
-      axis === 'x' ? -1 : 0,
-      axis === 'y' ? -1 : 0,
-      axis === 'z' ? -1 : 0
-    );
-    let constant = 1000;
-    if (!this.modelBox.isEmpty()) {
-      const min = this.modelBox.min[axis];
-      const max = this.modelBox.max[axis];
-      const t = (ratio + 100) / 200; // 0..1
-      const pos = min + (max - min) * t;
-      constant = pos;
-    }
-    this.clipPlane.set(normal, constant);
-    for (const item of this.partMeshes) {
-      item.mesh.material.clippingPlanes = enabled ? [this.clipPlane] : [];
-      item.mesh.material.needsUpdate = true;
-    }
+  displayBounds() {
+    if (!this.explodeFactor) return this.modelBox.clone().union(this.overlayBox);
+    const bounds = new THREE.Box3().setFromObject(this.modelRoot);
+    if (this.overlayParts.length) bounds.expandByObject(this.overlayRoot);
+    return bounds;
   }
 
-  setView(kind) {
+  setClip({ enabled, axis, ratio, flipped }) {
+    this.clip = { enabled, axis, ratio, flipped };
+    const normal = new THREE.Vector3();
+    const sign = flipped ? 1 : -1;
+    normal[axis] = sign;
+    const bounds = this.displayBounds();
+    const pos = bounds.isEmpty() ? 0 : THREE.MathUtils.lerp(bounds.min[axis], bounds.max[axis], (ratio + 100) / 200);
+    this.clipPlane.set(normal, -sign * pos);
+    const materials = this.partMeshes.flatMap(({ mesh, edges }) => [mesh.material, edges.material]);
+    if (this.overlayParts.length) materials.push(this.overlayParts[0].mesh.material);
+    for (const material of materials) {
+      material.clippingPlanes = enabled ? [this.clipPlane] : [];
+      material.needsUpdate = true;
+    }
+    this.clipGuide.visible = enabled && !bounds.isEmpty();
+    if (!this.clipGuide.visible) return;
+
+    bounds.getCenter(this.clipGuide.position);
+    this.clipGuide.position[axis] = pos;
+    const size = bounds.getSize(new THREE.Vector3());
+    const span = Math.max(size.x, size.y, size.z);
+    const [horizontal, vertical] = axis === 'x' ? ['z', 'y'] : axis === 'y' ? ['x', 'z'] : ['x', 'y'];
+    const width = Math.max(size[horizontal] * 1.12, span * 0.2);
+    const height = Math.max(size[vertical] * 1.12, span * 0.2);
+    this.clipSurface.scale.set(width, height, 1);
+    this.clipSurface.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+    this.clipArrow.position.set(width * 0.44, height * 0.44, 0).applyQuaternion(this.clipSurface.quaternion);
+    this.clipArrow.setDirection(normal);
+    this.clipArrow.setLength(span * 0.13, span * 0.04, span * 0.027);
+  }
+
+  fitAngleSine(aspect) {
+    const vertical = THREE.MathUtils.degToRad(this.camera.fov) / 2;
+    const horizontal = Math.atan(Math.tan(vertical) * aspect);
+    return Math.sin(Math.min(vertical, horizontal));
+  }
+
+  setView(kind, direction = null) {
     if (this.modelBox.isEmpty()) return;
-    const center = new THREE.Vector3();
-    const size = new THREE.Vector3();
-    this.modelBox.getCenter(center);
-    this.modelBox.getSize(size);
-    const dist = Math.max(size.length() * 1.35, 60);
+    this.keepFramed = true;
+    const bounds = this.displayBounds();
+    // A shared frame keeps both versions at the same scale, even if their sizes differ.
+    if (this.peer) bounds.union(this.peer.displayBounds());
+    const { center, radius } = bounds.getBoundingSphere(new THREE.Sphere());
 
     const offsets = {
-      iso: new THREE.Vector3(0.75, -0.85, 0.72),
+      iso: new THREE.Vector3(0.46, -1, 0.87),
       front: new THREE.Vector3(0, -1, 0.05),
       top: new THREE.Vector3(0, -0.01, 1),
       right: new THREE.Vector3(1, 0, 0.05),
-      fit: new THREE.Vector3(0.75, -0.85, 0.72),
     };
-    const dir = (offsets[kind] || offsets.iso).clone().normalize();
+    const dir = direction || (kind === 'fit'
+      ? this.camera.position.clone().sub(this.controls.target).normalize()
+      : (offsets[kind] || offsets.iso).normalize());
+    const horizontal = new THREE.Vector3().crossVectors(this.camera.up, dir).normalize();
+    const vertical = new THREE.Vector3().crossVectors(dir, horizontal);
+    const tanVertical = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
+    const tanHorizontal = tanVertical * this.camera.aspect;
+    let dist = 0;
+    for (const x of [bounds.min.x, bounds.max.x]) {
+      for (const y of [bounds.min.y, bounds.max.y]) {
+        for (const z of [bounds.min.z, bounds.max.z]) {
+          const corner = new THREE.Vector3(x, y, z).sub(center);
+          const projectedDistance = Math.max(
+            Math.abs(corner.dot(horizontal)) / tanHorizontal,
+            Math.abs(corner.dot(vertical)) / tanVertical
+          );
+          dist = Math.max(dist, corner.dot(dir) + projectedDistance * 1.16);
+        }
+      }
+    }
+    dist = Math.max(dist, radius * 1.1, 0.01);
+    this.camera.near = Math.max(radius / 100, 0.001);
+    this.camera.far = dist + radius * 30 + 1;
+    this.controls.minDistance = Math.max(radius * 0.5, 0.001);
+    this.controls.maxDistance = this.camera.far / 2;
     this.camera.position.copy(center).addScaledVector(dir, dist);
     this.controls.target.copy(center);
+    this.camera.updateProjectionMatrix();
     this.controls.update();
   }
 
@@ -275,13 +440,16 @@ class CadViewport {
     this.raycaster.setFromCamera(ndc, this.camera);
     const meshes = this.partMeshes.map((p) => p.mesh);
     const hits = this.raycaster.intersectObjects(meshes, false);
-    return hits.length ? hits[0].point.clone() : null;
+    const visible = hits.find(({ point }) => !this.clip.enabled || this.clipPlane.distanceToPoint(point) >= -1e-6);
+    return visible?.point.clone() ?? null;
   }
 
   clearMeasure() {
-    while (this.measureGroup.children.length) {
-      this.measureGroup.remove(this.measureGroup.children[0]);
-    }
+    this.measureGroup.traverse((node) => {
+      node.geometry?.dispose();
+      node.material?.dispose();
+    });
+    this.measureGroup.clear();
   }
 
   drawMeasure(pts) {
@@ -303,34 +471,147 @@ class CadViewport {
 }
 
 const mainView = new CadViewport(el('mainBox'));
-const prevView = new CadViewport(el('prevBox'));
+const comparison = setupVersionComparison(mainView, container => {
+  const view = new CadViewport(container);
+  // Drive both cameras from the viewport being dragged, without a feedback loop.
+  view.controls.enableDamping = false;
+  let interacting = false;
+  view.controls.addEventListener('start', () => { interacting = true; });
+  view.controls.addEventListener('end', () => { interacting = false; });
+  view.controls.addEventListener('change', () => {
+    const peer = view.peer;
+    if (!interacting || !peer) return;
+    peer.keepFramed = false;
+    peer.camera.position.copy(view.camera.position);
+    peer.controls.target.copy(view.controls.target);
+    peer.controls.update();
+  });
+  return view;
+}, showExplosionControls, editVersion);
 
 // ---------------------------------------------------------------------------
 // UI Rendering & API Wiring
 // ---------------------------------------------------------------------------
-function setBusy(flag) {
-  state.busy = flag;
-  el('busyIndicator').style.display = flag ? 'inline-flex' : 'none';
-  el('sendBtn').disabled = flag;
+function setBusy(message = '', { showPreview = false } = {}) {
+  state.busy = Boolean(message);
+  el('busyText').textContent = message;
+  el('busyIndicator').hidden = !state.busy;
+  el('statusText').hidden = state.busy;
+  const keepPreview = state.busy && showPreview && mainView.loadedUrl;
+  const hint = el('busyHint');
+  hint.hidden = !keepPreview;
+  hint.textContent = keepPreview ? '正在显示更新前的模型' : '';
+  for (const control of document.querySelectorAll('#sendBtn, #newSessionBtn, #applyModelBtn, #recoveryBar button, #paramsList input')) {
+    control.disabled = state.busy;
+  }
+  updateDownloads();
+  comparison.setBusy(state.busy);
+  updateParameterActions();
 }
 
-function appendChat(role, text, isErr = false) {
+const progressLabels = {
+  received: '正在读取建模需求…',
+  clarify: '正在分析建模条件…',
+  plan: '正在制定建模方案…',
+  read_doc: '正在查阅 SimpleCADAPI 文档…',
+  probe: '正在执行探针试算…',
+  modify_params: '正在应用参数…',
+  build: '正在生成几何模型…',
+  validate: '正在校验模型…',
+  visual_review: '正在检查模型外观…',
+  repair: '正在自动修复模型…',
+  preview: '正在准备 3D 预览…',
+};
+
+async function requestModel(action, body) {
+  const url = `/api/session/${state.sessionId}`;
+  const operationId = crypto.randomUUID();
+  const controller = new AbortController();
+  let timer;
+  const poll = async () => {
+    try {
+      const res = await fetch(`${url}/progress`, { signal: controller.signal, cache: 'no-store' });
+      if (res.ok) {
+        const progress = await res.json();
+        if (!controller.signal.aborted && progress.operation_id === operationId) {
+          const label = progressLabels[progress.stage];
+          if (label && el('busyText').textContent !== label) el('busyText').textContent = label;
+          renderTrace(progress.trace);
+        }
+      }
+    } catch {
+      // A transient progress request failure leaves the modeling request running.
+    }
+    if (!controller.signal.aborted) timer = setTimeout(poll, 500);
+  };
+  timer = setTimeout(poll, 250);
+  try {
+    const res = await fetch(`${url}/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, operation_id: operationId, expected_version: state.snapshot?.version }),
+    });
+    const snap = await res.json();
+    if (!res.ok) throw new Error(snap.detail || '建模请求失败');
+    return snap;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+function renderTrace(trace = []) {
+  const traceList = el('traceList');
+  const html = trace.map((step) => `
+    <div class="trace-item ${step.ok ? '' : 'fail'}">
+      <div class="trace-head">
+        <span>#${escapeHtml(step.step ?? '')} ${escapeHtml(step.action || '')}</span>
+        <span>${step.latency_ms ? escapeHtml(step.latency_ms) + ' ms' : ''}</span>
+      </div>
+      <div class="trace-detail">${escapeHtml(step.detail || '')}</div>
+    </div>`).join('');
+  if (traceList.dataset.renderedTrace === html) return;
+  const nearBottom = traceList.scrollHeight - traceList.scrollTop - traceList.clientHeight < 48;
+  traceList.dataset.renderedTrace = html;
+  if (html) traceList.innerHTML = html;
+  else traceList.textContent = '尚无执行轨迹。';
+  if (state.busy && nearBottom) traceList.scrollTop = traceList.scrollHeight;
+}
+
+function appendChat(role, text, isErr = false, { record = true } = {}) {
   const box = el('chatMessages');
   const div = document.createElement('div');
   div.className = `msg ${role}${isErr ? ' err' : ''}`;
   div.textContent = text;
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
+  if (record) saveChatMessage(state.snapshot?.run_id || state.sessionId, role, text, isErr);
 }
 
-function renderSnapshot(snap, { fitCamera = true } = {}) {
+function replyText(snap) {
+  const message = snap.message || '';
+  if (snap.status !== 'model_ready' || !snap.artifacts?.step) return message;
+  return message.replace(/\s*STEP:\s+[^\r\n]*model\.step；截图:\s+[^\r\n]*viewport\.png\s*$/u, '');
+}
+
+function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) {
+  const changedSession = state.sessionId !== snap.session_id;
+  const changedVersion = changedSession || state.snapshot?.version !== snap.version;
+  if (changedSession) state.versionDrafts.clear();
+  if (changedVersion && !preserveDraft) {
+    state.parameterDrafts.clear();
+    el('paramFeedback').textContent = '';
+  }
+  snap = describeModel(snap);
+  titleForModel(snap);
   state.snapshot = snap;
   state.sessionId = snap.session_id;
 
   // Topbar status
   const ver = snap.version || 0;
-  el('versionPill').textContent = `v${ver} · 修复 ${snap.repair_count || 0} 次`;
-  el('statusText').textContent = `${snap.plan?.part || '未命名'} · ${snap.status}`;
+  el('versionPill').textContent = `v${ver}${snap.repair_count ? ` · 修复 ${snap.repair_count} 次` : ''}`;
+  const statusLabels = { idle: '就绪', model_ready: '模型已就绪', need_clarification: '待补充需求', failed: '生成失败' };
+  el('statusText').textContent = statusLabels[snap.status] || '就绪';
 
   const llmPill = el('modelBtn');
   if (snap.llm?.using_mock) {
@@ -342,43 +623,14 @@ function renderSnapshot(snap, { fitCamera = true } = {}) {
   }
 
   // Downloads & compare
-  const dlStep = el('downloadStep');
-  const dlStl = el('downloadStl');
-  if (snap.artifacts?.step) {
-    dlStep.href = snap.artifacts.step;
-    dlStep.classList.remove('disabled');
-  } else {
-    dlStep.removeAttribute('href');
-    dlStep.classList.add('disabled');
-  }
-  if (snap.artifacts?.stl) {
-    dlStl.href = snap.artifacts.stl;
-    dlStl.classList.remove('disabled');
-  } else {
-    dlStl.removeAttribute('href');
-    dlStl.classList.add('disabled');
-  }
-  el('compareBtn').disabled = !snap.prev_model_url;
+  updateDownloads();
+  comparison.setSnapshot(snap, state.busy);
 
   // Recovery bar
   el('recoveryBar').classList.toggle('visible', snap.status === 'failed');
 
   // Trace
-  const traceList = el('traceList');
-  if (snap.trace && snap.trace.length) {
-    traceList.innerHTML = snap.trace
-      .map(
-        (t) => `
-      <div class="trace-item ${t.ok ? '' : 'fail'}">
-        <div class="trace-head">
-          <span>#${t.step ?? ''} ${t.action || ''}</span>
-          <span>${t.latency_ms ? t.latency_ms + ' ms' : ''}</span>
-        </div>
-        <div class="trace-detail">${escapeHtml(t.detail || '')}</div>
-      </div>`
-      )
-      .join('');
-  }
+  renderTrace(snap.trace);
 
   // Validation
   const valBox = el('validationBox');
@@ -389,9 +641,9 @@ function renderSnapshot(snap, { fitCamera = true } = {}) {
         (c) => `
       <tr>
         <td><code>${escapeHtml(c.id)}</code></td>
-        <td>${c.expected ?? ''}</td>
-        <td>${typeof c.actual === 'number' ? c.actual.toFixed(3) : (c.actual ?? '')}</td>
-        <td>${c.tol != null ? '±' + c.tol : '—'}</td>
+        <td>${escapeHtml(c.expected)}</td>
+        <td>${escapeHtml(typeof c.actual === 'number' ? c.actual.toFixed(3) : c.actual)}</td>
+        <td>${c.tol != null ? '±' + escapeHtml(c.tol) : '—'}</td>
         <td>${c.ok ? '✅' : '❌'}</td>
       </tr>`
       )
@@ -401,16 +653,18 @@ function renderSnapshot(snap, { fitCamera = true } = {}) {
       .join('');
     valBox.innerHTML = `
       <div style="font-weight:700; margin-bottom:8px;">
-        ${v.passed ? '✅ 校验全部通过' : '❌ 校验未通过'}（${v.runtime_ms} ms）
+        ${v.passed ? '校验全部通过' : '❌ 校验未通过'}（${v.runtime_ms} ms）
       </div>
       <table class="val-table">
         <thead><tr><th>检查项</th><th>期望</th><th>实测</th><th>容差</th><th>结果</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       ${assumptions ? `<div style="margin-top:10px; font-weight:600;">假设</div><ul style="padding-left:18px; margin:4px 0;">${assumptions}</ul>` : ''}
-      ${snap.artifacts?.views_4panel ? `<div style="margin-top:10px; font-weight:600;">四视图 BREP 检查图</div><img src="${snap.artifacts.views_4panel}" alt="4视图" style="width:100%; border-radius:8px; border:1px solid var(--border); margin-top:6px;" />` : ''}
+      ${snap.artifacts?.views_4panel ? `<div style="margin-top:10px; font-weight:600;">四视图 BREP 检查图</div><img src="${escapeHtml(snap.artifacts.views_4panel)}" alt="4视图" style="width:100%; border-radius:8px; border:1px solid var(--border); margin-top:6px;" />` : ''}
       ${snap.error_log ? `<div style="margin-top:10px; font-weight:600; color:var(--err);">stderr</div><pre class="code-pre" style="margin-top:4px;">${escapeHtml(snap.error_log)}</pre>` : ''}
     `;
+  } else {
+    valBox.textContent = '尚无校验报告。';
   }
 
   // Code
@@ -421,18 +675,28 @@ function renderSnapshot(snap, { fitCamera = true } = {}) {
   renderParamSliders();
 
   // HUD + 3D Viewport
+  if (snap.status === 'failed' && mainView.loadedUrl && !changedSession) return;
+  if (changedSession && mainView.explodeFactor) updateExplosion(0);
   if (snap.model_url) {
-    el('emptyOverlay').classList.add('hidden');
-    el('mainLabel').style.display = 'block';
-    el('mainLabel').textContent = `当前 v${snap.version}`;
-    mainView.loadUrl(snap.model_url, fitCamera);
-    if (state.compareMode && snap.prev_model_url) {
-      el('prevBox').classList.add('visible');
-      el('prevLabel').textContent = `上一版 v${snap.prev_version}`;
-      prevView.loadUrl(snap.prev_model_url, fitCamera);
-    } else {
-      el('prevBox').classList.remove('visible');
-    }
+    if (!mainView.loadedUrl) el('viewportStatus').textContent = '正在载入 3D 模型…';
+    if (mainView.loadedUrl !== snap.model_url) el('clearMeasureBtn').click();
+    const mainPreview = mainView.loadUrl(snap.model_url, fitCamera).then(() => {
+      if (state.snapshot !== snap) return;
+      if (mainView.partMeshes.length < 2 && mainView.explodeFactor) updateExplosion(0);
+      showExplosionControls();
+      el('emptyOverlay').classList.add('hidden');
+      el('mainLabel').style.display = 'block';
+      const current = snap.versions?.find(item => item.version === snap.version);
+      const previous = snap.versions?.filter(item => item.version < snap.version).at(-1);
+      const origin = current?.parent_version;
+      el('mainLabel').textContent = `当前 v${snap.version}` +
+        (origin && origin !== previous?.version ? ` · 基于 v${origin}` : '');
+    }).catch(() => {
+      if (state.snapshot !== snap) return;
+      el('emptyOverlay').classList.toggle('hidden', Boolean(mainView.loadedUrl));
+      el('viewportStatus').textContent = '3D 预览载入失败';
+      el('statusText').textContent = mainView.loadedUrl ? '新版预览载入失败 · 显示更新前的模型' : '3D 预览载入失败';
+    });
     const ms = snap.metrics_summary;
     if (ms && ms.bbox) {
       const b = ms.bbox;
@@ -440,11 +704,21 @@ function renderSnapshot(snap, { fitCamera = true } = {}) {
       const dy = (b[4] - b[1]).toFixed(1);
       const dz = (b[5] - b[2]).toFixed(1);
       const vol = ms.volume ? Number(ms.volume).toFixed(0) : '-';
-      const solids = ms.counts?.solid ?? '-';
       el('hudBox').style.display = 'block';
-      el('hudBox').textContent = `包围盒 ${dx} × ${dy} × ${dz} mm ｜ 体积 ${vol} mm³ ｜ 实体数 ${solids}`;
+      const dimensions = document.createElement('span');
+      dimensions.textContent = `包围盒  ${dx} × ${dy} × ${dz} mm`;
+      const volume = document.createElement('span');
+      volume.textContent = `体积  ${vol} mm³`;
+      el('hudBox').replaceChildren(dimensions, volume);
+    } else {
+      el('hudBox').style.display = 'none';
     }
+    return mainPreview;
   } else {
+    mainView.loadUrl(null);
+    showExplosionControls();
+    el('clearMeasureBtn').click();
+    el('viewportStatus').textContent = '暂无模型';
     el('emptyOverlay').classList.remove('hidden');
     el('mainLabel').style.display = 'none';
     el('hudBox').style.display = 'none';
@@ -453,152 +727,397 @@ function renderSnapshot(snap, { fitCamera = true } = {}) {
 
 function renderPartsTable(parts) {
   const box = el('partsList');
+  const specs = state.snapshot?.param_specs || [];
+  state.partGroups = collectPartGroups(parts, specs.some((spec) => spokeParameter.test(spec.key)));
+  for (const key of state.selectedPartGroups) {
+    if (!state.partGroups.has(key)) state.selectedPartGroups.delete(key);
+  }
   if (!parts.length) {
     box.innerHTML = '<div style="padding:12px; color:var(--muted);">生成模型后显示主要部件；点击行可在 3D 中高亮并筛选参数。</div>';
-    el('citePartBtn').style.display = 'none';
+    syncPartSelection();
     return;
   }
   if (!parts.some((p) => p.id === state.selectedPartId)) {
     state.selectedPartId = '__all__';
   }
-  box.innerHTML = '';
-  for (const p of parts) {
-    const row = document.createElement('div');
-    row.className = `part-row${p.id === state.selectedPartId ? ' selected' : ''}`;
-    const rgb = p.color && p.color.length === 3
-      ? `rgb(${Math.round(p.color[0] * 255)}, ${Math.round(p.color[1] * 255)}, ${Math.round(p.color[2] * 255)})`
-      : '#94a3b8';
-    row.innerHTML = `
-      <div class="part-main">
-        <span class="color-dot" style="background:${rgb};"></span>
-        <div>
-          <div class="part-name">${escapeHtml(p.name)}</div>
-          <div class="part-meta">${escapeHtml(p.note || p.op || '')}</div>
-        </div>
-      </div>
-      <span class="badge ${p.kind === '独立部件' ? 'ind' : ''}">${escapeHtml(p.kind)}</span>
-    `;
-    row.onclick = () => {
-      state.selectedPartId = p.id;
-      renderPartsTable(parts);
-      renderParamSliders();
-      mainView.applyHighlight(p.id);
-      if (state.compareMode) prevView.applyHighlight(p.id);
-      el('citePartBtn').style.display = p.id === '__all__' ? 'none' : 'inline-flex';
-    };
-    box.appendChild(row);
+  const scrollTop = box.scrollTop;
+  box.replaceChildren();
+  const overall = parts.find((part) => part.id === '__all__');
+  if (overall) box.appendChild(partRow(overall));
+  const spokeGroups = [...state.partGroups.values()].filter((g) => g.side);
+  if (spokeGroups.length > 1) {
+    const allSpokes = document.createElement('div');
+    allSpokes.className = 'part-group-actions';
+    allSpokes.appendChild(groupSelectButton(spokeGroups.map((g) => g.key), '辐条'));
+    box.appendChild(allSpokes);
   }
-  el('citePartBtn').style.display = state.selectedPartId === '__all__' ? 'none' : 'inline-flex';
+
+  const groupedIds = new Set();
+  for (const group of state.partGroups.values()) {
+    const section = document.createElement('div');
+    section.className = 'part-selection-group';
+    const head = document.createElement('div');
+    head.className = 'part-group-head';
+    const body = document.createElement('div');
+    body.className = 'part-group-members';
+    const expand = document.createElement('button');
+    expand.type = 'button';
+    expand.className = 'part-group-expand';
+    addGroupIcon(expand, group.label, group.fused ? '轮组一体' : `${group.parts.length} 件`);
+    const expanded = state.expandedPartGroups.has(group.key);
+    expand.setAttribute('aria-expanded', String(expanded));
+    body.hidden = !expanded;
+    expand.onclick = () => {
+      body.hidden = !body.hidden;
+      expand.setAttribute('aria-expanded', String(!body.hidden));
+      if (body.hidden) state.expandedPartGroups.delete(group.key);
+      else state.expandedPartGroups.add(group.key);
+    };
+    head.append(expand, groupSelectButton([group.key], group.label));
+    for (const part of group.parts) {
+      groupedIds.add(part.id);
+      body.appendChild(partRow(part));
+    }
+    section.append(head, body);
+    box.appendChild(section);
+  }
+  for (const part of parts) {
+    if (part.id !== '__all__' && !groupedIds.has(part.id)) box.appendChild(partRow(part));
+  }
+  box.scrollTop = scrollTop;
+  syncPartSelection();
+}
+
+function groupSelectButton(keys, label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'sm part-group-select';
+  button.dataset.partGroups = JSON.stringify(keys);
+  button.dataset.selectionLabel = label;
+  button.onclick = () => {
+    const allSelected = keys.every((key) => state.selectedPartGroups.has(key));
+    state.selectedPartId = '__all__';
+    // Switch between keyboard families. Front/rear spokes can still be combined.
+    if (keys.some((key) => state.partGroups.get(key).family)) state.selectedPartGroups.clear();
+    for (const key of keys) {
+      if (allSelected) state.selectedPartGroups.delete(key);
+      else state.selectedPartGroups.add(key);
+    }
+    syncPartSelection();
+    el('paramScroll').scrollTop = 0;
+    renderParamSliders();
+  };
+  return button;
+}
+
+function partRow(p) {
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.className = 'part-row';
+  row.dataset.partId = p.id;
+  if (p.note) row.title = p.note;
+  const volume = p.note?.match(/\(V=([^)]*)\)$/);
+  const redundant = volume && p.note.startsWith(p.name);
+  if (redundant) row.classList.add('compact-part');
+  const rgb = p.color && p.color.length === 3
+    ? `rgb(${Math.round(p.color[0] * 255)}, ${Math.round(p.color[1] * 255)}, ${Math.round(p.color[2] * 255)})`
+    : '#94a3b8';
+  row.innerHTML = `
+    <span class="part-main">
+      <span class="color-dot" style="background:${rgb};"></span>
+      <span class="part-copy">
+        <span class="part-name">${escapeHtml(p.name)}</span>
+        <span class="part-meta">${escapeHtml(redundant ? volume[1] + ' mm³' : p.note || p.op || '')}</span>
+      </span>
+    </span>
+    <span class="badge ${p.kind === '独立部件' ? 'ind' : ''}">${escapeHtml(p.kind)}</span>
+  `;
+  row.onclick = () => {
+    state.selectedPartId = p.id;
+    state.selectedPartGroups.clear();
+    syncPartSelection();
+    el('paramScroll').scrollTop = 0;
+    renderParamSliders();
+  };
+  return row;
+}
+
+function syncPartSelection() {
+  const ids = selectedPartIds();
+  for (const row of el('partsList').querySelectorAll('[data-part-id]')) {
+    const selected = ids.has(row.dataset.partId) || (!ids.size && row.dataset.partId === '__all__');
+    row.classList.toggle('selected', selected);
+    row.setAttribute('aria-pressed', String(selected));
+  }
+  for (const button of el('partsList').querySelectorAll('[data-part-groups]')) {
+    const selected = JSON.parse(button.dataset.partGroups).every((key) => state.selectedPartGroups.has(key));
+    const action = selected ? '取消选择' : '全选';
+    const label = `${action}${button.dataset.selectionLabel}`;
+    button.setAttribute('aria-pressed', String(selected));
+    button.setAttribute('aria-label', label);
+    button.textContent = button.parentElement.classList.contains('part-group-head') ? action : label;
+  }
+  const cite = el('citePartBtn');
+  cite.style.display = ids.size ? 'inline-flex' : 'none';
+  cite.textContent = state.selectedPartGroups.size ? '引用所选部件' : '引用部件';
+  const clear = el('clearSelection');
+  clear.hidden = !ids.size;
+  const description = state.selectedPartGroups.size
+    ? Array.from(state.selectedPartGroups, key => state.partGroups.get(key).label).join('、')
+    : state.snapshot?.parts?.find(part => part.id === state.selectedPartId)?.name;
+  clear.querySelector('span').textContent = ids.size ? '已选 ' + (description || '部件') + (ids.size > 1 ? ' × ' + ids.size : '') : '';
+  mainView.applyHighlight(ids);
+}
+
+function validParameterValue(spec, raw) {
+  const value = Number(raw);
+  return raw !== '' && Number.isFinite(value) && value >= spec.min && value <= spec.max
+    && (spec.unit !== '个' || Number.isInteger(value));
+}
+
+function updateParameterActions() {
+  const drafts = state.parameterDrafts;
+  const invalid = (state.snapshot?.param_specs || []).some(
+    (spec) => drafts.has(spec.key) && !validParameterValue(spec, drafts.get(spec.key)),
+  );
+  el('applyParamsBtn').disabled = state.busy || !drafts.size || invalid;
+  el('resetParamsBtn').disabled = state.busy || !drafts.size;
 }
 
 function renderParamSliders() {
   const box = el('paramsList');
+  el('paramCount').textContent = '';
   const snap = state.snapshot;
   if (!snap || !snap.param_specs || !snap.param_specs.length) {
     box.innerHTML = '<div style="color:var(--muted);">暂无可调参数。</div>';
+    el('paramHint').textContent = '生成模型后可在这里调整尺寸。';
+    updateParameterActions();
     return;
   }
   const selected = (snap.parts || []).find((p) => p.id === state.selectedPartId);
   const allowedKeys = selected && selected.params ? new Set(selected.params) : null;
-  const specs = allowedKeys
-    ? snap.param_specs.filter((s) => allowedKeys.has(s.key))
-    : snap.param_specs;
+  const selectedGroups = [...state.selectedPartGroups].map((key) => state.partGroups.get(key));
+  const specs = selectedGroups.length
+    ? parametersForGroups(snap.param_specs, selectedGroups)
+    : snap.param_specs.filter((spec) => !allowedKeys || allowedKeys.has(spec.key));
+  const hint = el('paramHint');
+  el('paramCount').textContent = `${specs.length} 项`;
+  if (selectedGroups.length) {
+    const names = selectedGroups.map((group) => group.label).join('、');
+    const fused = selectedGroups.some((group) => group.fused);
+    const sharedSpokes = selectedGroups.every((group) => group.side)
+      && specs.some((spec) => !spec.key.match(spokeParameter)[1]);
+    const scope = selectedGroups[0].family ? `已全选 ${selectedGroups[0].parts.length} 个${names}` : `已选${names}`;
+    hint.textContent = `${scope} · ${specs.length} 项共用参数`
+      + (fused ? '。一体式轮组会整体高亮' : '') + (sharedSpokes ? '。前后轮共用的参数会一起更新' : '');
+  } else if (selected && selected.id !== '__all__') {
+    const family = selected.family && state.partGroups.get('name:' + selected.family);
+    const shared = family && parametersForGroups(snap.param_specs, [family]).length;
+    hint.textContent = `「${selected.name}」· ${specs.length} 项参数`
+      + (shared ? `。共用参数会同时修改全部 ${family.parts.length} 个${family.label}。` : '');
+  } else {
+    hint.textContent = '可修改多项，点击「应用参数」后一起重建。';
+  }
 
-  el('paramHint').textContent = selected
-    ? `当前选中「${selected.name}」· ${specs.length} 项参数（拖动松手实时重建）`
-    : '拖动滑条松手或改数值回车，自动实时重建模型。';
-
-  box.innerHTML = '';
+  const groups = new Map();
+  box.replaceChildren();
+  if (!specs.length && selectedGroups.length) {
+    box.textContent = '这些部件暂无可统一调节的参数，可以引用所选部件后用对话修改。';
+  }
   for (const spec of specs) {
+    if (!groups.has(spec.group)) {
+      const group = document.createElement('fieldset');
+      group.className = 'param-group';
+      const heading = document.createElement('legend');
+      heading.textContent = spec.group;
+      group.appendChild(heading);
+      groups.set(spec.group, group);
+      box.appendChild(group);
+    }
+
+    const pending = state.parameterDrafts.get(spec.key);
+    const name = spec.unit ? `${spec.label}（${spec.unit}）` : spec.label;
     const item = document.createElement('div');
     item.className = 'param-item';
+    item.classList.toggle('is-draft', pending !== undefined);
     item.innerHTML = `
       <div class="param-top">
-        <span class="param-key">${escapeHtml(spec.key)}</span>
-        <input class="param-num" type="number" step="${spec.step}" value="${spec.value}" />
+        <span class="param-key" title="${escapeHtml(spec.key)}">${escapeHtml(spec.label)}</span>
+        <div class="param-value">
+          <input class="param-num" type="number" aria-label="${escapeHtml(name)}" min="${spec.min}" max="${spec.max}" step="${spec.unit === '个' ? 1 : 'any'}" />
+          ${spec.unit ? `<span class="param-unit" aria-hidden="true">${escapeHtml(spec.unit)}</span>` : ''}
+        </div>
       </div>
-      <input class="param-range" type="range" min="${spec.min}" max="${spec.max}" step="${spec.step}" value="${spec.value}" />
+      <input class="param-range" type="range" aria-label="${escapeHtml(name)} 滑条" min="${spec.unit === '个' ? Math.ceil(spec.min) : spec.min}" max="${spec.unit === '个' ? Math.floor(spec.max) : spec.max}" step="${spec.unit === '个' ? 1 : spec.step}" />
     `;
+    if (spec.key === 'key_gap' && spec.group === '键帽' && snap.plan?.params?.pitch != null) {
+      const tip = document.createElement('span');
+      tip.className = 'param-tip';
+      tip.textContent = '间隙越小，键帽越宽。长键保留原有宽度差。';
+      item.appendChild(tip);
+    }
     const numInput = item.querySelector('.param-num');
     const rangeInput = item.querySelector('.param-range');
+    numInput.disabled = rangeInput.disabled = state.busy;
+    numInput.value = pending ?? String(spec.value);
+    const valid = validParameterValue(spec, numInput.value);
+    rangeInput.value = valid ? numInput.value : spec.value;
+    numInput.setAttribute('aria-invalid', String(!valid));
+
+    setFill(rangeInput);
+    const stageValue = () => {
+      setFill(rangeInput);
+      const raw = numInput.value;
+      const inRange = validParameterValue(spec, raw);
+      numInput.setAttribute('aria-invalid', String(!inRange));
+      if (inRange && Number(raw) === spec.value) {
+        state.parameterDrafts.delete(spec.key);
+      } else {
+        state.parameterDrafts.set(spec.key, raw);
+      }
+      item.classList.toggle('is-draft', state.parameterDrafts.has(spec.key));
+      const count = state.parameterDrafts.size;
+      el('paramFeedback').textContent = inRange
+        ? (count ? `${count} 项修改待应用。` : '')
+        : `「${spec.label}」请输入 ${spec.min} 到 ${spec.max} 之间的${spec.unit === '个' ? '整数' : '数值'}。`;
+      updateParameterActions();
+    };
 
     rangeInput.addEventListener('input', () => {
       numInput.value = rangeInput.value;
+      stageValue();
     });
-    rangeInput.addEventListener('change', () => {
-      applySingleParam(spec.key, parseFloat(rangeInput.value));
+    numInput.addEventListener('input', () => {
+      if (validParameterValue(spec, numInput.value)) rangeInput.value = numInput.value;
+      stageValue();
     });
-    numInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') applySingleParam(spec.key, parseFloat(numInput.value));
-    });
-    numInput.addEventListener('change', () => {
-      const v = parseFloat(numInput.value);
-      if (!Number.isNaN(v)) applySingleParam(spec.key, v);
-    });
-    box.appendChild(item);
+    groups.get(spec.group).appendChild(item);
   }
+  updateParameterActions();
 }
 
-async function applySingleParam(key, val) {
-  if (Number.isNaN(val) || state.busy || !state.sessionId) return;
-  const canZero = /(angle|notch|slot|fillet|chamfer|gap|offset|phase)/i.test(key);
-  if (!canZero && val <= 0) {
-    appendChat('agent', `零 Token 参数守卫：${key}=${val} 必须大于 0`, true);
-    renderParamSliders();
-    return;
-  }
-  setBusy(true);
+async function applyParameterDrafts() {
+  if (el('applyParamsBtn').disabled || !state.sessionId) return;
+  const changes = (state.snapshot.param_specs || [])
+    .filter((spec) => state.parameterDrafts.has(spec.key));
+  if (!changes.length) return;
+  const patch = Object.fromEntries(changes.map((spec) => [spec.key, Number(state.parameterDrafts.get(spec.key))]));
+  const descriptions = changes.map((spec) => `${spec.label} ${patch[spec.key]}${spec.unit ? ` ${spec.unit}` : ''}`);
+  setBusy('正在重建模型…', { showPreview: true });
+  el('paramFeedback').textContent = `正在应用 ${changes.length} 项参数…`;
   try {
-    const res = await fetch(`/api/session/${state.sessionId}/params`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ patch: { [key]: val } }),
-    });
-    const snap = await res.json();
-    if (!res.ok) throw new Error(snap.detail || '参数应用失败');
-    appendChat('agent', `实时调参 ${key}=${val} → ${snap.message}`, snap.status === 'failed');
-    renderSnapshot(snap, { fitCamera: false });
+    const snap = await requestModel('params', { patch });
+    const failed = snap.status === 'failed';
+    appendChat('agent', `调整${descriptions.join('、')}\n${replyText(snap)}`, failed);
+    if (!failed) {
+      state.parameterDrafts.clear();
+      if (snap.model_url !== mainView.loadedUrl) setBusy('正在加载新预览…', { showPreview: true });
+    }
+    await renderSnapshot(snap, { fitCamera: false, preserveDraft: failed });
+    el('paramFeedback').textContent = failed ? '重建失败，已保留修改。请查看校验。' : `已应用 ${changes.length} 项参数。`;
   } catch (err) {
     appendChat('agent', `参数修改失败：${err.message}`, true);
+    el('paramFeedback').textContent = '参数请求失败，已保留修改。可再次点击「应用参数」。';
   } finally {
-    setBusy(false);
+    setBusy();
   }
 }
 
 async function sendChat(text) {
   const msg = (text || '').trim();
   if (!msg || state.busy) return;
-  if (!state.sessionId) await initSession();
-  appendChat('user', msg);
-  el('chatInput').value = '';
-  setBusy(true);
+  setBusy('正在建模…', { showPreview: true });
   try {
-    const res = await fetch(`/api/session/${state.sessionId}/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: msg }),
-    });
-    const snap = await res.json();
-    if (!res.ok) throw new Error(snap.detail || '请求失败');
-    let reply = snap.message || '';
+    if (!state.sessionId) await initSession();
+    appendChat('user', msg);
+    el('chatInput').value = '';
+    const snap = await requestModel('chat', { message: msg });
+    let reply = replyText(snap);
     if (snap.questions && snap.questions.length) {
-      reply += '\n' + snap.questions.map((q) => `• ${q.text}`).join('\n');
+      const questions = snap.questions.map((q) => q.text || q.prompt).filter(Boolean);
+      if (questions.length) reply += '\n' + questions.map((question) => `• ${question}`).join('\n');
     }
     appendChat('agent', reply, snap.status === 'failed');
     state.selectedPartId = '__all__';
-    renderSnapshot(snap, { fitCamera: true });
+    state.selectedPartGroups.clear();
+    if (snap.status === 'model_ready' && snap.model_url !== mainView.loadedUrl) {
+      setBusy('正在加载新预览…', { showPreview: true });
+    }
+    await renderSnapshot(snap, { fitCamera: true });
   } catch (err) {
     appendChat('agent', `请求异常：${err.message}`, true);
   } finally {
-    setBusy(false);
+    setBusy();
   }
 }
 
 async function initSession() {
   const res = await fetch('/api/session', { method: 'POST' });
+  if (!res.ok) throw new Error('无法创建建模会话');
   const snap = await res.json();
+  switchSession(snap);
+}
+
+async function editVersion(version) {
+  if (state.busy || !state.sessionId || version === state.snapshot.version) return;
+  const before = state.snapshot.version;
+  setBusy(`正在打开 v${version}…`);
+  try {
+    const res = await fetch(`/api/session/${state.sessionId}/versions/${version}/edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected_version: before }),
+    });
+    const snap = await res.json();
+    if (!res.ok) throw new Error(typeof snap.detail === 'string' ? snap.detail : '无法打开这个版本。');
+    // Keep each version's unsubmitted edits separate until the session changes.
+    if (state.parameterDrafts.size) state.versionDrafts.set(before, state.parameterDrafts);
+    state.parameterDrafts = state.versionDrafts.get(version) || new Map();
+    state.versionDrafts.delete(version);
+    if (mainView.explodeFactor) updateExplosion(0);
+    await switchSession(snap, { preserveDraft: true });
+    const count = state.parameterDrafts.size;
+    if (count) el('paramFeedback').textContent = `已恢复 ${count} 项待应用的修改。`;
+    appendChat('agent', `已切换到 v${version}，可以继续修改。原有版本已保留。`);
+  } catch (error) {
+    el('statusText').textContent = error.message;
+    el('paramFeedback').textContent = error.message;
+  } finally {
+    setBusy();
+  }
+}
+
+function switchSession(snap, options) {
   state.selectedPartId = '__all__';
-  renderSnapshot(snap);
+  state.selectedPartGroups.clear();
+  state.expandedPartGroups.clear();
+  el('partsList').scrollTop = el('paramScroll').scrollTop = 0;
+  el('paramFeedback').textContent = '';
+  return renderSnapshot(snap, options);
+}
+
+async function resumeHistorySession(history) {
+  if (state.busy) throw new Error('当前模型正在处理，请稍后再打开旧会话。');
+  setBusy('正在恢复会话…', { showPreview: true });
+  try {
+    const res = await fetch('/api/session/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: history.id }),
+    });
+    const snap = await res.json();
+    if (!res.ok) throw new Error(typeof snap.detail === 'string' ? snap.detail : '无法恢复这个会话。');
+    el('chatMessages').replaceChildren();
+    el('chatInput').value = '';
+    for (const message of history.messages) {
+      appendChat(message.role, message.text, message.error, { record: false });
+    }
+    document.querySelector('.tab-btn[data-tab="chat"]').click();
+    if (snap.model_url) setBusy('正在加载历史模型…', { showPreview: true });
+    await switchSession(snap);
+  } finally {
+    setBusy();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -608,34 +1127,48 @@ async function loadConfig() {
   const res = await fetch('/api/config');
   state.config = await res.json();
   const sel = el('providerSelect');
-  sel.innerHTML = state.config.providers
-    .map((p) => `<option value="${p.key}">${escapeHtml(p.label)}</option>`)
-    .join('');
+  sel.replaceChildren(...state.config.providers.map((p) => new Option(p.label, p.key)));
   sel.value = state.config.provider;
   syncProviderFields(state.config.provider, true);
+  renderModelPill(state.config);
+}
 
+function renderModelPill(config) {
   const pill = el('modelBtn');
-  if (state.config.using_mock) {
+  if (config.using_mock) {
     pill.className = 'pill btn-pill mock';
     pill.textContent = '● Mock（离线）';
   } else {
     pill.className = 'pill btn-pill live';
-    pill.textContent = `● ${state.config.label} · ${state.config.model}`;
+    pill.textContent = `● ${config.label} · ${config.model}`;
   }
 }
 
 function syncProviderFields(providerKey, keepInitial = false) {
   const p = (state.config?.providers || []).find((x) => x.key === providerKey);
   if (!p) return;
-  el('modelOptions').innerHTML = p.models.map((m) => `<option value="${m}">`).join('');
-  el('modelInput').value = keepInitial ? state.config.model : p.default_model;
+  const model = keepInitial ? state.config.model : p.default_model;
+  const modelSelect = el('modelSelect');
+  const usesPreset = p.models.includes(model);
+  modelSelect.replaceChildren(
+    ...p.models.map((id) => new Option(id, id)),
+    new Option('手动输入模型 ID…', ''),
+  );
+  modelSelect.value = usesPreset ? model : '';
+  el('modelPresetField').hidden = !p.models.length;
+  el('customModelField').hidden = usesPreset;
+  el('modelInput').value = usesPreset ? '' : model;
   el('baseUrlInput').value = keepInitial ? state.config.base_url : p.base_url;
   el('apiKeyInput').value = '';
+  const keySettings = [p.api_key_env, p.api_key_fallback_env].filter(Boolean).join(' / ');
   el('apiKeyInput').placeholder = p.has_env_key
-    ? '已从环境变量/密钥文件读取，留空即可'
-    : (p.needs_key ? `填写 API Key（或 ${p.api_key_env}）` : '无需密钥');
+    ? '已有密钥配置，留空沿用'
+    : (keySettings ? `填写密钥，或设置 ${keySettings}` : '可留空');
   el('tempInput').value = state.config.temperature;
   el('tempVal').textContent = String(state.config.temperature);
+  el('apiKeyInput').closest('.field').hidden = Boolean(p.codex_cli && !p.needs_key);
+  el('baseUrlInput').closest('.field').hidden = Boolean(p.codex_cli);
+  el('tempInput').closest('.field').hidden = Boolean(p.codex_cli);
   el('modelTestMsg').textContent = p.note || '可点击测试连接或应用模型。';
 }
 
@@ -650,18 +1183,53 @@ function escapeHtml(str) {
 // ---------------------------------------------------------------------------
 // DOM Events
 // ---------------------------------------------------------------------------
+setupPaneLayout();
+
+function updateDownloads() {
+  el('downloadStep').disabled = state.busy || !state.snapshot?.artifacts?.step;
+  el('downloadStl').disabled = state.busy || !state.snapshot?.artifacts?.stl;
+}
+
+const downloadDialog = el('downloadDialog');
+function requestDownload(format) {
+  const snapshot = state.snapshot;
+  const url = snapshot?.artifacts?.[format];
+  if (state.busy || !url || downloadDialog.open) return;
+  const filename = 'model.' + format;
+  const description = format === 'step' ? 'STEP · 用于 CAD 编辑' : 'STL · 用于 3D 打印';
+  el('downloadName').textContent = filename;
+  el('downloadDescription').textContent = '模型 v' + snapshot.version + ' · ' + description;
+  el('confirmDownloadBtn').onclick = () => {
+    if (!downloadDialog.open) return;
+    downloadDialog.close();
+    if (state.busy || state.snapshot?.artifacts?.[format] !== url) return;
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+  };
+  downloadDialog.showModal();
+}
+el('downloadStep').onclick = () => requestDownload('step');
+el('downloadStl').onclick = () => requestDownload('stl');
+el('closeDownloadBtn').onclick = el('cancelDownloadBtn').onclick = () => downloadDialog.close();
+
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.onclick = () => {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
     document.querySelectorAll('.tab-body').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     el('tab-' + btn.dataset.tab).classList.add('active');
+    if (state.busy && btn.dataset.tab === 'trace') {
+      const trace = el('traceList');
+      trace.scrollTop = trace.scrollHeight;
+    }
   };
 });
 
 el('sendBtn').onclick = () => sendChat(el('chatInput').value);
 el('chatInput').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     sendChat(el('chatInput').value);
   }
@@ -672,62 +1240,129 @@ document.querySelectorAll('[data-recovery]').forEach((btn) => {
 });
 
 el('newSessionBtn').onclick = async () => {
-  el('chatMessages').innerHTML =
-    '<div class="msg agent">已开启新会话。请描述你想创建的零件或装配体需求。</div>';
-  await initSession();
+  if (state.busy) return;
+  setBusy('正在创建会话…');
+  try {
+    await initSession();
+    el('chatMessages').replaceChildren();
+    el('chatInput').value = '';
+    appendChat('agent', '已开启新会话。请描述你想创建的零件或装配体需求。', false, { record: false });
+    el('chatInput').focus();
+  } catch (err) {
+    appendChat('agent', err.message, true, { record: false });
+  } finally {
+    setBusy();
+  }
 };
 
-el('compareBtn').onclick = () => {
-  state.compareMode = !state.compareMode;
-  el('compareBtn').classList.toggle('active', state.compareMode);
-  if (state.snapshot) renderSnapshot(state.snapshot, { fitCamera: true });
-  setTimeout(() => {
-    mainView.resize();
-    prevView.resize();
-  }, 60);
+el('resetParamsBtn').onclick = () => {
+  state.parameterDrafts.clear();
+  el('paramFeedback').textContent = '已撤销未应用的修改。';
+  renderParamSliders();
 };
+
+el('applyParamsBtn').onclick = applyParameterDrafts;
 
 document.querySelectorAll('[data-view]').forEach((btn) => {
   btn.onclick = () => {
-    mainView.setView(btn.dataset.view);
-    if (state.compareMode) prevView.setView(btn.dataset.view);
+    for (const view of comparison.views()) view.setView(btn.dataset.view);
   };
 });
 
 el('wireBtn').onclick = () => {
   state.wireframe = !state.wireframe;
+  el('wireBtn').setAttribute('aria-pressed', String(state.wireframe));
   el('wireBtn').classList.toggle('active', state.wireframe);
-  mainView.applyWireframe(state.wireframe);
-  prevView.applyWireframe(state.wireframe);
+  for (const view of comparison.allViews()) view.applyWireframe(state.wireframe);
 };
 
-el('explodeRange').addEventListener('input', (e) => {
-  const val = Number(e.target.value);
-  mainView.applyExplode(val);
-  prevView.applyExplode(val);
-});
+const directionButtons = [...document.querySelectorAll('[data-explode]')];
+const intensity = el('explodeRange');
+let lastIntensity = 75;
+
+function showExplosionControls() {
+  const views = comparison.views();
+  const available = views.some(view => view.partMeshes.length > 1 || view.overlayParts.length > 1);
+  const percent = available ? views[0].explodeFactor : 0;
+  for (const button of directionButtons) {
+    button.disabled = !available;
+    button.setAttribute('aria-pressed', String(percent > 0 && button.dataset.explode === views[0].explodeMode));
+  }
+  el('collapseAssembly').disabled = !percent;
+  intensity.disabled = !available;
+  intensity.value = percent;
+  intensity.style.setProperty('--fill', percent + '%');
+  el('explodeValue').textContent = percent + '%';
+}
+
+function updateExplosion(percent, mode = comparison.views()[0].explodeMode) {
+  if (percent) {
+    lastIntensity = percent;
+    if (state.measureMode) {
+      el('measureBtn').click();
+    }
+  }
+  const views = comparison.views();
+  for (const view of views) {
+    view.explodeMode = mode;
+    view.applyExplode(percent);
+    if (view.clip.enabled) view.setClip(view.clip);
+  }
+  for (const view of views) {
+    // Looking straight down the expansion axis hides the separation.
+    const direction = view.camera.getWorldDirection(new THREE.Vector3());
+    const endOn = mode === 'vertical' && Math.abs(direction.z) > 0.98 ||
+                  mode === 'horizontal' && Math.abs(direction.x) > 0.98;
+    view.setView(percent && endOn ? 'iso' : 'fit');
+  }
+  showExplosionControls();
+}
+
+for (const button of directionButtons) {
+  button.onclick = () => updateExplosion(Number(intensity.value) || lastIntensity, button.dataset.explode);
+}
+intensity.oninput = () => updateExplosion(Number(intensity.value));
+el('collapseAssembly').onclick = () => updateExplosion(0);
+
+el('showGrid').onchange = () => {
+  for (const view of comparison.allViews()) view.grid.visible = el('showGrid').checked;
+};
 
 const updateClip = () => {
   const on = el('clipEnable').checked;
+  const flipped = el('clipFlipBtn').getAttribute('aria-pressed') === 'true';
+  el('clipAxis').disabled = !on;
   el('clipRange').disabled = !on;
-  mainView.setClip(on, el('clipAxis').value, Number(el('clipRange').value));
+  el('clipFlipBtn').disabled = !on;
+  for (const view of comparison.allViews()) {
+    view.setClip({ enabled: on, axis: el('clipAxis').value, ratio: Number(el('clipRange').value), flipped });
+  }
 };
 el('clipEnable').onchange = updateClip;
 el('clipAxis').onchange = updateClip;
 el('clipRange').oninput = updateClip;
+el('clipFlipBtn').onclick = () => {
+  const button = el('clipFlipBtn');
+  const flipped = button.getAttribute('aria-pressed') !== 'true';
+  button.setAttribute('aria-pressed', String(flipped));
+  button.classList.toggle('active', flipped);
+  updateClip();
+};
 
 // 3D Measurement (click 2 surface points -> distance + insert into chat)
 el('measureBtn').onclick = () => {
+  if (!state.measureMode && mainView.explodeFactor) {
+    updateExplosion(0);
+    el('measureText').textContent = '已合拢，点击模型表面两个点进行测距';
+  }
   state.measureMode = !state.measureMode;
+  el('measureBtn').setAttribute('aria-pressed', String(state.measureMode));
   el('measureBtn').classList.toggle('active', state.measureMode);
   el('measureBanner').classList.toggle('visible', state.measureMode);
-  if (!state.measureMode) {
-    state.measurePoints = [];
-    mainView.clearMeasure();
-  }
+  if (!state.measureMode) el('clearMeasureBtn').click();
 };
 
-el('mainBox').addEventListener('click', (e) => {
+mainView.renderer.domElement.addEventListener('click', (e) => {
   if (!state.measureMode) return;
   const pt = mainView.pickPoint(e.clientX, e.clientY);
   if (!pt) return;
@@ -761,24 +1396,53 @@ el('sendMeasureBtn').onclick = () => {
   el('chatInput').focus();
 };
 
+el('clearSelection').onclick = () => {
+  state.selectedPartGroups.clear();
+  state.selectedPartId = '__all__';
+  el('partsList').scrollTop = el('paramScroll').scrollTop = 0;
+  syncPartSelection();
+  renderParamSliders();
+};
+
 el('citePartBtn').onclick = () => {
-  if (!state.selectedPartId || state.selectedPartId === '__all__') return;
-  const part = (state.snapshot?.parts || []).find((p) => p.id === state.selectedPartId);
-  const label = part ? `${part.name} (${part.id})` : state.selectedPartId;
+  const ids = selectedPartIds();
+  if (!ids.size) return;
+  const label = state.selectedPartGroups.size
+    ? [...state.selectedPartGroups].map((key) => {
+      const group = state.partGroups.get(key);
+      return `${group.label}（${group.parts.map((p) => p.id).join(', ')}）`;
+    }).join('、')
+    : (state.snapshot?.parts || []).filter((p) => ids.has(p.id)).map((p) => `${p.name} (${p.id})`).join('、');
   el('chatInput').value = `[选中部件: ${label}] ` + el('chatInput').value;
   el('chatInput').focus();
 };
 
 // Modal handlers
-el('modelBtn').onclick = () => el('modelModal').classList.add('open');
-el('closeModalBtn').onclick = () => el('modelModal').classList.remove('open');
-el('cancelModelBtn').onclick = () => el('modelModal').classList.remove('open');
+function closeModelModal() {
+  el('apiKeyInput').value = '';
+  el('modelModal').classList.remove('open');
+  el('modelBtn').focus();
+}
+
+el('modelBtn').onclick = () => {
+  if (!state.config) return;
+  el('providerSelect').value = state.config.provider;
+  syncProviderFields(state.config.provider, true);
+  el('modelModal').classList.add('open');
+  el('providerSelect').focus();
+};
+el('closeModalBtn').onclick = closeModelModal;
+el('cancelModelBtn').onclick = closeModelModal;
 el('providerSelect').onchange = (e) => syncProviderFields(e.target.value, false);
+el('modelSelect').onchange = () => {
+  el('customModelField').hidden = Boolean(el('modelSelect').value);
+  if (!el('modelSelect').value) el('modelInput').focus();
+};
 el('tempInput').oninput = (e) => { el('tempVal').textContent = e.target.value; };
 
 const gatherModelReq = () => ({
   provider: el('providerSelect').value,
-  model: el('modelInput').value,
+  model: el('modelSelect').value || el('modelInput').value.trim(),
   api_key: el('apiKeyInput').value || null,
   base_url: el('baseUrlInput').value,
   temperature: parseFloat(el('tempInput').value),
@@ -786,33 +1450,55 @@ const gatherModelReq = () => ({
 });
 
 el('testModelBtn').onclick = async () => {
+  el('testModelBtn').disabled = true;
   el('modelTestMsg').textContent = '正在测试连接…';
-  const res = await fetch('/api/model/test', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(gatherModelReq()),
-  });
-  const data = await res.json();
-  el('modelTestMsg').textContent = (data.ok ? '✅ ' : '❌ ') + data.message;
+  const request = gatherModelReq();
+  try {
+    const res = await fetch('/api/model/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    const data = await res.json();
+    if (JSON.stringify(gatherModelReq()) === JSON.stringify(request)) {
+      el('modelTestMsg').textContent = (data.ok ? '✅ ' : '❌ ') + (data.message || '连接测试失败');
+    }
+  } catch {
+    el('modelTestMsg').textContent = '连接测试失败，本地工作台未返回结果。';
+  } finally {
+    el('testModelBtn').disabled = false;
+  }
 };
 
 el('applyModelBtn').onclick = async () => {
-  const res = await fetch('/api/model/apply', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(gatherModelReq()),
-  });
-  state.config = await res.json();
-  const pill = el('modelBtn');
-  if (state.config.using_mock) {
-    pill.className = 'pill btn-pill mock';
-    pill.textContent = '● Mock（离线）';
-  } else {
-    pill.className = 'pill btn-pill live';
-    pill.textContent = `● ${state.config.label} · ${state.config.model}`;
+  el('applyModelBtn').disabled = true;
+  try {
+    const res = await fetch('/api/model/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(gatherModelReq()),
+    });
+    const config = await res.json();
+    if (!res.ok) {
+      el('modelTestMsg').textContent = typeof config.detail === 'string' ? config.detail : '模型配置无效。';
+      return;
+    }
+    state.config = config;
+    renderModelPill(config);
+    closeModelModal();
+  } catch {
+    el('modelTestMsg').textContent = '无法应用模型，本地工作台未返回结果。';
+  } finally {
+    el('applyModelBtn').disabled = state.busy;
   }
-  el('modelModal').classList.remove('open');
 };
 
-await loadConfig();
-await initSession();
+setBusy('正在连接本地服务…');
+try {
+  await loadConfig();
+  await initSession();
+} catch (err) {
+  appendChat('agent', `无法启动建模会话：${err.message}`, true, { record: false });
+} finally {
+  setBusy();
+}

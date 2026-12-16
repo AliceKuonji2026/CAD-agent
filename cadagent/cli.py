@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("demo", help="离线三轮回放：澄清 -> 建模 -> 参数修改")
     sub.add_parser("chat", help="交互式对话建模")
     check_parser = sub.add_parser("check-llm", help="检查 LLM 配置是否可用（可临时切换服务商）")
-    check_parser.add_argument("--provider", help="deepseek / openai / zhipu / dashscope / moonshot / ollama / custom")
+    check_parser.add_argument("--provider", help="codex / codex-api / deepseek / openai / zhipu / dashscope / moonshot / ollama / custom")
     check_parser.add_argument("--model", help="模型 ID，默认用该服务商的推荐模型")
     check_parser.add_argument("--base-url", help="覆盖 base_url（OpenAI 兼容）")
     check_parser.add_argument("--api-key", help="临时 API Key（不写入磁盘）")

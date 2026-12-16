@@ -9,7 +9,11 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -535,10 +539,129 @@ class OpenAICompatClient(LLMClient):
         raise LLMError(f"{self.preset.label} 请求失败：{last_error}")
 
 
+class CodexCLIClient(LLMClient):
+    """Run Harness prompts through Codex CLI with the selected credential."""
+
+    def __init__(self, settings: Settings):
+        self.model = settings.model
+        self.timeout_s = max(10, settings.codex_timeout_s)
+        self.executable = settings.codex_bin
+        self.use_api_key = settings.preset.needs_key
+        self.api_key = settings.api_key
+
+    def _binary(self) -> str:
+        candidates = (self.executable,) if self.executable else (
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "codex",
+        )
+        for candidate in candidates:
+            found = shutil.which(str(Path(candidate).expanduser()))
+            if found:
+                return found
+        raise LLMError("找不到 Codex CLI。可通过 CADAGENT_CODEX_BIN 指定可执行文件。")
+
+    def _api_error(self, *output: str | bytes | None) -> LLMError | None:
+        if not self.use_api_key:
+            return None
+        error = " ".join(
+            chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk or ""
+            for chunk in output
+        ).lower()
+        if any(item in error for item in ("401 unauthorized", "http_status_code=401", "invalid_api_key", "incorrect api key")):
+            return LLMError("OpenAI API Key 未通过认证，请检查密钥和所属项目。")
+        if any(item in error for item in ("insufficient_quota", "exceeded your current quota")):
+            return LLMError("OpenAI API 项目额度不足，请检查 API 账单和项目限额。")
+        return None
+
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task: str,
+        context: dict[str, Any] | None = None,
+        temperature: float = 0.2,
+    ) -> LLMResult:
+        if self.use_api_key and not self.api_key:
+            raise LLMError(providers.CODEX_KEY_REQUIRED)
+        cmd = self._binary()
+        # The child process receives only the selected credential.
+        env = {name: value for name, value in os.environ.items() if not name.endswith(("_API_KEY", "_API_KEY_FILE"))}
+        prompt = (
+            "You are the text model for a CAD Agent. Answer the supplied conversation "
+            "according to its system message, or its user message if no system message is present. "
+            "Any CAD tool actions requested by the system prompt are JSON requests for the outer "
+            "harness; do not run tools yourself. Return only the requested JSON object.\n\n"
+            + json.dumps(messages, ensure_ascii=False)
+        )
+        started = time.perf_counter()
+        timeout = min(self.timeout_s, 45) if self.use_api_key and task == "ping" else self.timeout_s
+        try:
+            with tempfile.TemporaryDirectory(prefix="cadagent-codex-") as directory:
+                if self.use_api_key:
+                    # Start without the user's saved ChatGPT session or a custom API endpoint.
+                    env["CODEX_HOME"] = directory
+                    env["CODEX_API_KEY"] = self.api_key
+                    env.pop("OPENAI_BASE_URL", None)
+                else:
+                    login = subprocess.run(
+                        [cmd, "login", "status"], cwd=directory, env=env, capture_output=True,
+                        text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
+                    )
+                    if login.returncode or "Logged in using ChatGPT" not in login.stdout + login.stderr:
+                        raise LLMError("Codex CLI 需要用 ChatGPT 登录，请先在本机完成 codex login。")
+
+                output = Path(directory) / "reply.json"
+                run = subprocess.run(
+                    [
+                        cmd, "-a", "never", "exec", "--sandbox", "read-only",
+                        "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                        "--disable", "shell_tool", "-c", 'web_search="disabled"',
+                        "--model", self.model, "-c", 'model_reasoning_effort="low"',
+                        "--json", "--output-last-message", str(output), "-",
+                    ],
+                    cwd=directory, env=env, input=prompt, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=timeout, check=False,
+                )
+                if run.returncode:
+                    error = (run.stdout + run.stderr).lower()
+                    api_error = self._api_error(error)
+                    if api_error:
+                        raise api_error
+                    if "usage limit" in error or "rate limit" in error:
+                        raise LLMError("Codex 达到用量或请求频率限制。")
+                    if any(item in error for item in ("not supported", "model_not_found", "do not have access to it")):
+                        source = "API 项目" if self.use_api_key else "ChatGPT 账号"
+                        raise LLMError(f"当前 {source} 无法使用模型 {self.model}，请选择其他模型。")
+                    raise LLMError(f"Codex 请求失败（退出码 {run.returncode}）。")
+                text = output.read_text(encoding="utf-8").strip() if output.is_file() else ""
+        except subprocess.TimeoutExpired as exc:
+            api_error = self._api_error(exc.stdout, exc.stderr)
+            if api_error:
+                raise api_error from exc
+            raise LLMError("等待 Codex 响应超时。") from exc
+        except OSError as exc:
+            raise LLMError("无法启动 Codex CLI 或读取它的回复。") from exc
+        if not text:
+            raise LLMError("Codex 没有返回建模内容。")
+        usage = {}
+        for line in run.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "turn.completed":
+                usage = event.get("usage") or {}
+        return LLMResult(
+            text=text, model=self.model, usage=usage,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+
+
 def build_llm(settings: Settings) -> LLMClient:
     preset = providers.get_provider(settings.provider)
     if preset.key == "mock":
         return MockLLM()
+    if preset.codex_cli:
+        return CodexCLIClient(settings)
 
     mock = MockLLM()
     if preset.needs_key and not settings.api_key:
@@ -565,7 +688,9 @@ def is_vision_configured(settings: Settings) -> bool:
     if settings.using_mock and not settings.vision_model:
         return False
     if settings.vision_model:
-        return bool(settings.vision_api_key or settings.api_key or settings.vision_base_url)
+        return bool(settings.vision_api_key or (settings.api_key and not settings.preset.codex_cli) or settings.vision_base_url)
+    if settings.preset.codex_cli:
+        return False
     return bool(_VISION_MODEL_RE.search(settings.model or ""))
 
 
@@ -584,9 +709,11 @@ def review_render_with_vlm(
     preset = providers.get_provider(v_provider)
     v_model = settings.vision_model or settings.model
     v_base = (settings.vision_base_url or preset.base_url or settings.base_url).rstrip("/")
-    v_key = settings.vision_api_key or (
-        settings.api_keys.get(preset.api_key_env, "") if preset.api_key_env else ""
-    ) or settings.api_key
+    v_key = settings.vision_api_key
+    if not v_key and not preset.codex_cli:
+        v_key = preset.configured_key(settings.api_keys)
+    if not v_key and not settings.preset.codex_cli:
+        v_key = settings.api_key
     if not v_base or (preset.needs_key and not v_key):
         return {"enabled": False, "ok": True, "summary": "视觉审图缺少 Key/URL", "issues": [], "fix_hint": ""}
 

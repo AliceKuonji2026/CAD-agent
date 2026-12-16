@@ -83,6 +83,7 @@ def run_sca_harness(
     project_root: Path,
     timeout_s: int,
     on_trace: Callable[[dict[str, Any]], None] | None = None,
+    on_stage: Callable[[str | None], None] | None = None,
     require_probe: bool = False,
 ) -> dict[str, Any]:
     """Execute up to ``MAX_HARNESS_STEPS`` of doc-read / probe before model submission.
@@ -97,11 +98,15 @@ def run_sca_harness(
     probe_nudged = False
 
     for step in range(1, MAX_HARNESS_STEPS + 1):
+        if on_stage:
+            on_stage(None)
         started = time.perf_counter()
         payload, meta = llm_complete(messages)
         action = str(payload.get("action") or "").strip().lower()
 
         if action == "read_doc":
+            if on_stage:
+                on_stage(action)
             names = payload.get("names") or payload.get("docs") or []
             if isinstance(names, str):
                 names = [names]
@@ -130,6 +135,8 @@ def run_sca_harness(
             continue
 
         if action == "probe":
+            if on_stage:
+                on_stage(action)
             probe_idx += 1
             code = str(payload.get("code") or "")
             params = payload.get("params") if isinstance(payload.get("params"), dict) else {}

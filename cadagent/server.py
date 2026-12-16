@@ -8,20 +8,21 @@ import re
 import socket
 import uuid
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import providers
 from .config import Settings, load_settings
 from .glb import build_highlighted_glb
-from .llm import build_llm
+from .llm import LLMError, build_llm
 from .orchestrator import (
     ALLOWED_PATCHES_BY_PART,
     MOUSE_RANGES,
@@ -29,7 +30,8 @@ from .orchestrator import (
     AgentSession,
     extract_model_parts,
 )
-from .schemas import AgentResponse
+from .schemas import AgentResponse, AgentStatus
+from .studio_versions import StudioSession, context_path, latest_version, select_version
 
 _DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
 _ENV_STATIC_DIR = os.environ.get("CADAGENT_STATIC_DIR", "").strip()
@@ -41,7 +43,8 @@ STATIC_DIR = (
 
 SETTINGS = load_settings()
 ACTIVE_SETTINGS: Settings = SETTINGS
-SESSIONS: dict[str, AgentSession] = {}
+SESSIONS: dict[str, StudioSession] = {}
+SESSIONS_LOCK = Lock()
 
 app = FastAPI(title="CAD Agent · SimpleCADAPI Studio", version="0.2.0")
 app.add_middleware(
@@ -66,13 +69,23 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-class ChatRequest(BaseModel):
+class EditRequest(BaseModel):
+    expected_version: int | None = Field(default=None, ge=0)
+
+
+class ChatRequest(EditRequest):
     message: str
+    operation_id: str | None = Field(default=None, max_length=64)
 
 
-class ParamsRequest(BaseModel):
+class ResumeRequest(BaseModel):
+    run_id: str = Field(pattern=r"^s_\d{8}_\d{6}_[0-9a-f]{6}$")
+
+
+class ParamsRequest(EditRequest):
     patch: dict[str, float] = Field(default_factory=dict)
     note: str = "Three.js 实时参数调整"
+    operation_id: str | None = Field(default=None, max_length=64)
 
 
 class ModelConfigRequest(BaseModel):
@@ -84,12 +97,13 @@ class ModelConfigRequest(BaseModel):
     session_id: str | None = None
 
 
-def _get_or_create_session(session_id: str | None = None) -> tuple[AgentSession, str]:
-    if session_id and session_id in SESSIONS:
-        return SESSIONS[session_id], session_id
-    sid = uuid.uuid4().hex
-    SESSIONS[sid] = AgentSession(settings=ACTIVE_SETTINGS, llm=build_llm(ACTIVE_SETTINGS))
-    return SESSIONS[sid], sid
+def _get_or_create_session(session_id: str | None = None) -> tuple[StudioSession, str]:
+    with SESSIONS_LOCK:
+        if session_id and session_id in SESSIONS:
+            return SESSIONS[session_id], session_id
+        sid = uuid.uuid4().hex
+        SESSIONS[sid] = StudioSession(settings=ACTIVE_SETTINGS, llm=build_llm(ACTIVE_SETTINGS))
+        return SESSIONS[sid], sid
 
 
 def _param_bounds(part: str, key: str, value: float) -> dict[str, float]:
@@ -111,16 +125,44 @@ def _param_bounds(part: str, key: str, value: float) -> dict[str, float]:
     return {"min": float(min(lo, value)), "max": float(max(hi, value)), "step": float(step)}
 
 
-def _read_metrics(run_dir: Path | None) -> dict[str, Any]:
-    if run_dir is None:
-        return {}
-    path = run_dir / "metrics.json"
-    if not path.exists():
-        return {}
+def _read_record(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return record if isinstance(record, dict) else {}
+    except (OSError, ValueError):
         return {}
+
+
+def _read_metrics(run_dir: Path | None) -> dict[str, Any]:
+    return _read_record(run_dir / "metrics.json") if run_dir else {}
+
+
+def _comparison_versions(session: AgentSession, sid: str) -> list[dict[str, Any]]:
+    """List saved previews in build order without rebuilding historical geometry."""
+    versions = []
+    for number in range(1, latest_version(session) + 1):
+        folder = session.session_dir / f"v{number}"
+        preview = next((path for path in (folder / "preview.glb", folder / "model.stl")
+                        if path.is_file() and path.stat().st_size), None)
+        if not preview:
+            continue
+        # Repairs may leave a mesh on disk even though validation failed.
+        validation = folder / "validation.json"
+        if validation.exists() and _read_record(validation).get("passed") is not True:
+            continue
+        plan = _read_record(folder / "plan.json")
+        params = plan.get("params")
+        if not isinstance(params, dict):
+            params = _read_record(folder / "params.json")
+        versions.append({
+            "version": number,
+            "editable": bool(plan.get("part") and isinstance(plan.get("params"), dict)),
+            "parent_version": _read_record(context_path(session, number)).get("parent_version"),
+            "model_url": f"/api/session/{sid}/artifact/v{number}/{preview.name}",
+            "summary": str(plan.get("summary") or "")[:120],
+            "params": {k: v for k, v in params.items() if type(v) in (int, float)},
+        })
+    return versions
 
 
 def _version_model_url(session: AgentSession, sid: str, ver: int) -> str | None:
@@ -161,15 +203,12 @@ def _session_snapshot(
     parts = extract_model_parts(session.plan, metrics)
 
     model_url = _version_model_url(session, sid, ver) if ver > 0 else None
-    prev_ver = next(
-        (
-            v
-            for v in range(ver - 1, 0, -1)
-            if (session.session_dir / f"v{v}" / "model.stl").exists()
-        ),
-        0,
-    )
-    prev_model_url = _version_model_url(session, sid, prev_ver) if prev_ver > 0 else None
+    versions = _comparison_versions(session, sid)
+    previous = next((row for row in reversed(versions) if row["version"] < ver), None)
+    prev_ver = previous["version"] if previous else 0
+    if previous and previous["model_url"].endswith(".stl"):
+        previous["model_url"] = _version_model_url(session, sid, prev_ver) or previous["model_url"]
+    prev_model_url = previous["model_url"] if previous else None
 
     for p in parts:
         if p.get("stl"):
@@ -215,9 +254,14 @@ def _session_snapshot(
         "session_id": sid,
         "run_id": session.session_id,
         "version": ver,
+        "latest_version": latest_version(session),
+        "versions": versions,
         "prev_version": prev_ver,
         "repair_count": session.repair_count,
-        "status": response.status.value if response else ("model_ready" if session.plan else "idle"),
+        "status": response.status.value if response else (
+            "failed" if session.last_failed else "model_ready" if session.plan
+            else "need_clarification" if session.pending_questions else "idle"
+        ),
         "message": response.message if response else "",
         "questions": [q.model_dump() for q in response.questions] if response else [],
         "llm": {
@@ -257,7 +301,7 @@ def _config_payload() -> dict[str, Any]:
     for key, p in providers.PROVIDERS.items():
         has_env_key = bool(
             (ACTIVE_SETTINGS.provider == key and ACTIVE_SETTINGS.api_key)
-            or (p.api_key_env and ACTIVE_SETTINGS.api_keys.get(p.api_key_env))
+            or p.configured_key(ACTIVE_SETTINGS.api_keys)
         )
         presets.append(
             {
@@ -267,7 +311,9 @@ def _config_payload() -> dict[str, Any]:
                 "default_model": p.default_model,
                 "models": list(p.models),
                 "needs_key": p.needs_key,
+                "codex_cli": p.codex_cli,
                 "api_key_env": p.api_key_env,
+                "api_key_fallback_env": p.api_key_fallback_env,
                 "has_env_key": has_env_key,
                 "note": p.note,
             }
@@ -307,18 +353,19 @@ def get_config() -> dict[str, Any]:
     return _config_payload()
 
 
-@app.post("/api/model/test")
-async def test_model(req: ModelConfigRequest) -> dict[str, Any]:
-    same_provider = req.provider == ACTIVE_SETTINGS.provider
-    typed_key = (req.api_key or "").strip()
-    key_arg: str | None = typed_key or (None if same_provider else "")
-    settings = ACTIVE_SETTINGS.with_model(
+def _requested_model_settings(req: ModelConfigRequest) -> Settings:
+    return ACTIVE_SETTINGS.with_model(
         provider=req.provider,
         model=req.model,
-        api_key=key_arg,
+        api_key=(req.api_key or "").strip() or None,
         base_url=req.base_url or "",
         temperature=req.temperature,
     )
+
+
+@app.post("/api/model/test")
+async def test_model(req: ModelConfigRequest) -> dict[str, Any]:
+    settings = _requested_model_settings(req)
     llm = build_llm(settings)
     if settings.using_mock:
         return {
@@ -341,6 +388,8 @@ async def test_model(req: ModelConfigRequest) -> dict[str, Any]:
             "latency_ms": res.latency_ms,
             "message": f"连接成功 · {res.model} · {res.latency_ms} ms",
         }
+    except LLMError as exc:
+        return {"ok": False, "using_mock": False, "message": str(exc)}
     except Exception as exc:
         return {"ok": False, "using_mock": False, "message": f"{type(exc).__name__}: {exc}"}
 
@@ -348,20 +397,15 @@ async def test_model(req: ModelConfigRequest) -> dict[str, Any]:
 @app.post("/api/model/apply")
 def apply_model(req: ModelConfigRequest) -> dict[str, Any]:
     global ACTIVE_SETTINGS
-    same_provider = req.provider == ACTIVE_SETTINGS.provider
-    typed_key = (req.api_key or "").strip()
-    key_arg: str | None = typed_key or (None if same_provider else "")
-    settings = ACTIVE_SETTINGS.with_model(
-        provider=req.provider,
-        model=req.model,
-        api_key=key_arg,
-        base_url=req.base_url or "",
-        temperature=req.temperature,
-    )
+    settings = _requested_model_settings(req)
+    if settings.preset.codex_cli and settings.preset.needs_key and not settings.api_key:
+        raise HTTPException(status_code=422, detail=providers.CODEX_KEY_REQUIRED)
     ACTIVE_SETTINGS = settings
     llm = build_llm(settings)
     if req.session_id and req.session_id in SESSIONS:
-        SESSIONS[req.session_id].set_llm(settings, llm=llm)
+        session = SESSIONS[req.session_id]
+        with session.lock:
+            session.set_llm(settings, llm=llm)
     return _config_payload()
 
 
@@ -375,7 +419,61 @@ def create_session() -> dict[str, Any]:
 def get_session(session_id: str) -> dict[str, Any]:
     if session_id not in SESSIONS:
         raise HTTPException(status_code=404, detail="session not found")
-    return _session_snapshot(SESSIONS[session_id], session_id)
+    session = SESSIONS[session_id]
+    with session.lock:
+        return _session_snapshot(session, session_id)
+
+
+@app.post("/api/session/resume")
+def resume_session(req: ResumeRequest) -> dict[str, Any]:
+    with SESSIONS_LOCK:
+        active = next(((sid, session) for sid, session in SESSIONS.items() if session.session_id == req.run_id), None)
+        if active is None:
+            try:
+                session = StudioSession(settings=ACTIVE_SETTINGS, saved_run=req.run_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="本地找不到这次建模的会话文件。") from exc
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise HTTPException(status_code=409, detail="会话文件无法读取。") from exc
+            sid = uuid.uuid4().hex
+            SESSIONS[sid] = session
+        else:
+            sid, session = active
+    with session.lock:
+        return _session_snapshot(session, sid)
+
+
+def _check_edit_version(session: AgentSession, req: EditRequest) -> None:
+    if req.expected_version is not None and session.version != req.expected_version:
+        raise HTTPException(status_code=409, detail="这个会话已在其他窗口切换版本，请重新打开聊天记录。")
+
+
+@app.post("/api/session/{session_id}/versions/{version}/edit")
+def edit_saved_version(session_id: str, version: int, req: EditRequest) -> dict[str, Any]:
+    session = SESSIONS.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="请先从聊天记录打开会话。")
+    with session.lock:
+        _check_edit_version(session, req)
+        item = next((v for v in _comparison_versions(session, session_id) if v["version"] == version), None)
+        if not item:
+            raise HTTPException(status_code=404, detail="该版本没有可用的模型。")
+        if not item["editable"]:
+            raise HTTPException(status_code=409, detail="缺少建模方案，该版本仅可预览。")
+        if session.version != version:
+            try:
+                select_version(session, version)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise HTTPException(status_code=409, detail="无法读取或保存这个版本，请检查会话文件。") from exc
+        return _session_snapshot(session, session_id)
+
+
+@app.get("/api/session/{session_id}/progress")
+async def get_session_progress(session_id: str) -> JSONResponse:
+    session = SESSIONS.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return JSONResponse(session.read_progress(), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/session/{session_id}/chat")
@@ -384,8 +482,17 @@ async def chat(session_id: str, req: ChatRequest) -> dict[str, Any]:
     if not text:
         raise HTTPException(status_code=400, detail="empty message")
     session, sid = _get_or_create_session(session_id)
-    response = await anyio.to_thread.run_sync(session.handle, text)
-    return _session_snapshot(session, sid, response)
+
+    def respond() -> dict[str, Any]:
+        with session.lock, session.track_operation(req.operation_id, "received"):
+            _check_edit_version(session, req)
+            with session.append_build():
+                response = session.handle(text)
+            if response.status == AgentStatus.MODEL_READY:
+                session.set_stage("preview")
+            return _session_snapshot(session, sid, response)
+
+    return await anyio.to_thread.run_sync(respond)
 
 
 @app.post("/api/session/{session_id}/params")
@@ -393,8 +500,17 @@ async def update_params(session_id: str, req: ParamsRequest) -> dict[str, Any]:
     if session_id not in SESSIONS:
         raise HTTPException(status_code=404, detail="session not found")
     session = SESSIONS[session_id]
-    response = await anyio.to_thread.run_sync(session.apply_params, req.patch, req.note)
-    return _session_snapshot(session, session_id, response)
+
+    def respond() -> dict[str, Any]:
+        with session.lock, session.track_operation(req.operation_id, "modify_params"):
+            _check_edit_version(session, req)
+            with session.append_build():
+                response = session.apply_params(req.patch, req.note)
+            if response.status == AgentStatus.MODEL_READY:
+                session.set_stage("preview")
+            return _session_snapshot(session, session_id, response)
+
+    return await anyio.to_thread.run_sync(respond)
 
 
 @app.get("/api/session/{session_id}/artifact/{ver_dir}/{filepath:path}")

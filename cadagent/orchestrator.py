@@ -6,9 +6,11 @@ import json
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from threading import Lock, RLock
+from typing import Any, Iterator
 
 from .cadlib import GENERIC_OPS, OPS
 from .compiler import CompileError, compile_plan, eval_expression
@@ -16,6 +18,7 @@ from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
 from .harness import run_sca_harness
 from .llm import (
+    CodexCLIClient,
     LLMClient,
     LLMError,
     MockLLM,
@@ -429,13 +432,20 @@ class AgentSession:
         settings: Settings | None = None,
         llm: LLMClient | None = None,
         acceptance: list[CheckSpec] | None = None,
+        *,
+        saved_run: str | None = None,
     ):
         self.settings = settings or Settings()
         self.llm = llm or build_llm(self.settings)
         self.acceptance = acceptance or []
-        self.session_id = "s_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+        self.lock = RLock()
+        self._progress_lock = Lock()
+        self._operation_id: str | None = None
+        self._stage: str | None = None
+        if saved_run is not None and not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", saved_run):
+            raise ValueError("无效的会话编号。")
+        self.session_id = saved_run or ("s_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6])
         self.session_dir = self.settings.runs_dir / self.session_id
-        self.session_dir.mkdir(parents=True, exist_ok=True)
         self.conversation_path = self.session_dir / "conversation.jsonl"
         self.started_at = datetime.now().isoformat(timespec="seconds")
 
@@ -456,7 +466,72 @@ class AgentSession:
         # Tail of the last sandbox stderr, fed to the repair prompt so the
         # model can see SCA's own error (e.g. "operands are separated in space").
         self.last_error_log = ""
-        self._persist()
+        if saved_run:
+            self._load_saved_state()
+        else:
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            self._persist()
+
+    def _load_saved_state(self) -> None:
+        if self.session_dir.resolve().parent != self.settings.runs_dir.resolve():
+            raise FileNotFoundError(self.session_id)
+        state_path = self.session_dir / "session.json"
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or saved.get("session_id") != self.session_id:
+            raise ValueError("会话文件与记录编号不匹配。")
+        self.started_at = saved.get("started_at") or self.started_at
+        self.state = RequirementState.model_validate(saved["state"])
+        self.version = int(saved.get("version", 0))
+        if self.version < 0:
+            raise ValueError("会话版本无效。")
+        self.repair_count = int(saved.get("repair_count", 0))
+        if saved.get("plan") is not None:
+            self.plan = ModelPlan.model_validate(saved["plan"])
+        if saved.get("last_validation") is not None:
+            self.last_validation = ValidationReport.model_validate(saved["last_validation"])
+        self._raw_checks = [CheckSpec.model_validate(item) for item in saved.get("raw_checks", [])]
+
+        model_dir = self.session_dir / f"v{self.version}"
+        def artifact(name: str) -> str | None:
+            path = model_dir / name
+            return str(path) if path.is_file() else None
+
+        self.last_artifacts = Artifacts(
+            step=artifact("model.step"), stl=artifact("model.stl"), model_py=artifact("model.py"),
+            params_json=artifact("params.json"), viewport_after=artifact("viewport.png"),
+            log_dir=str(model_dir if model_dir.is_dir() else self.session_dir),
+        )
+        self.last_failed = bool(self.last_validation and not self.last_validation.passed)
+        if self.last_failed and (model_dir / "stderr.log").is_file():
+            self.last_error_log = (model_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")[-4000:]
+        if not self.last_failed:
+            self.last_success_viewport = self.last_artifacts.viewport_after
+
+        provider = ""
+        meta_path = self.session_dir / "meta.json"
+        if meta_path.is_file():
+            provider = json.loads(meta_path.read_text(encoding="utf-8")).get("versions", {}).get("llm_provider", "")
+        legacy_builder = bool(self.plan and self.plan.part in KNOWN_PARTS
+            and not any(feature.op == "sca_script" for feature in self.plan.features)
+            and (provider == "mock" or any(feature.op not in GENERIC_OPS for feature in self.plan.features)))
+        self._uses_builder = saved.get("uses_builder", legacy_builder)
+
+        if self.conversation_path.is_file():
+            with self.conversation_path.open(encoding="utf-8") as history:
+                for line in history:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue  # An interrupted last write does not prevent resuming.
+                    payload = event.get("payload", {})
+                    if event.get("event") == "trace":
+                        self.trace_events.append(payload)
+                    elif event.get("event") == "user":
+                        self._last_request = payload.get("text", "")
+                    elif event.get("event") == "agent" and payload.get("status") == AgentStatus.NEED_CLARIFICATION:
+                        self.pending_questions = [Question.model_validate(q) for q in payload.get("questions", [])]
+                    elif event.get("event") == "agent" and payload.get("status") == AgentStatus.MODEL_READY:
+                        self.pending_questions = []
 
     # -- public ------------------------------------------------------------
     def set_llm(self, settings: Settings, llm: LLMClient | None = None) -> None:
@@ -1409,9 +1484,13 @@ class AgentSession:
         run_dir: Path | None = None
 
         while True:
+            self.set_stage("build")
             self.version += 1
             run_dir = self.session_dir / f"v{self.version}"
-            run_dir.mkdir(parents=True, exist_ok=True)
+            while run_dir.exists():
+                self.version += 1
+                run_dir = self.session_dir / f"v{self.version}"
+            run_dir.mkdir(parents=True)
             (run_dir / "plan.json").write_text(
                 plan.model_dump_json(indent=2), encoding="utf-8"
             )
@@ -1422,6 +1501,7 @@ class AgentSession:
                 self.settings.project_root,
                 self.settings.timeout_s,
             )
+            self.set_stage("validate")
             report = validate(plan, execution, self.acceptance)
             self.last_validation = report
             stdout_text = execution.stdout or ""
@@ -1454,6 +1534,7 @@ class AgentSession:
                 }
             )
             if report.passed and run_dir is not None and not isinstance(self.llm, MockLLM) and is_vision_configured(self.settings):
+                self.set_stage("visual_review")
                 review_img = run_dir / "views_4panel.png"
                 if not review_img.exists():
                     review_img = run_dir / "viewport.png"
@@ -1595,13 +1676,37 @@ class AgentSession:
             {"role": "user", "content": text},
         ]
 
+    @contextmanager
+    def track_operation(self, operation_id: str | None, stage: str) -> Iterator[None]:
+        with self._progress_lock:
+            self._operation_id = operation_id
+            self._stage = stage
+        try:
+            yield
+        finally:
+            self.set_stage(None)
+
+    def set_stage(self, stage: str | None) -> None:
+        with self._progress_lock:
+            self._stage = stage
+
+    def read_progress(self) -> dict[str, Any]:
+        # The request producing this trace owns the model lock until it returns.
+        with self._progress_lock:
+            return {
+                "operation_id": self._operation_id,
+                "stage": self._stage,
+                "trace": self.trace_events[-50:],
+            }
+
     def _record_trace(self, event: dict[str, Any]) -> None:
         item = {
             "ts": datetime.now().isoformat(timespec="milliseconds"),
             "version": self.version,
             **event,
         }
-        self.trace_events.append(item)
+        with self._progress_lock:
+            self.trace_events.append(item)
         self._log_event("trace", item)
 
     def _single_json_call(self, messages: list[dict[str, str]], task: str, text: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1641,11 +1746,12 @@ class AgentSession:
         raise ValueError(f"LLM 未返回合法 JSON: {last_error}")
 
     def _complete_json(self, task: str, text: str) -> dict[str, Any]:
+        self.set_stage(task)
         messages = self._messages(task, text)
         if self._use_sca_native_prompt(task):
             need_probe = (
                 task == "plan"
-                and isinstance(self.llm, OpenAICompatClient)
+                and isinstance(self.llm, (OpenAICompatClient, CodexCLIClient))
                 and bool(_COMPLEX_REQUEST_RE.search(f"{self._last_request}\n{text}\n{self._part_type()}"))
             )
             return run_sca_harness(
@@ -1655,6 +1761,7 @@ class AgentSession:
                 project_root=self.settings.project_root,
                 timeout_s=self.settings.timeout_s,
                 on_trace=self._record_trace,
+                on_stage=lambda stage: self.set_stage(stage or task),
                 require_probe=need_probe,
             )
         payload, meta = self._single_json_call(messages, task, text)
@@ -1727,10 +1834,15 @@ class AgentSession:
             "repair_count": self.repair_count,
             "artifacts": self.last_artifacts.model_dump(mode="json"),
             "last_validation": self.last_validation.model_dump(mode="json") if self.last_validation else None,
+            "uses_builder": self._uses_builder,
+            "raw_checks": [check.model_dump(mode="json") for check in self._raw_checks],
         }
-        (self.session_dir / "session.json").write_text(
+        checkpoint = self.session_dir / "session.json"
+        draft = checkpoint.with_suffix(".tmp")
+        draft.write_text(
             json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        draft.replace(checkpoint)
         meta = {
             "run_id": self._run_id(),
             "started_at": self.started_at,

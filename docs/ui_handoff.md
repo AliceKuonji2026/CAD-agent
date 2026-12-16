@@ -97,6 +97,7 @@ $env:LLM_PROVIDER = "mock"
 | `POST /api/model/apply` | 切换当前服务商并同步给会话 | body 同上 + `session_id` -> 返回新 `/api/config` |
 | `POST /api/session` | 创建新建模会话 | 返回完整 **SessionSnapshot**（见下） |
 | `GET /api/session/{session_id}` | 读取已有会话快照 | 返回完整 **SessionSnapshot** |
+| `POST /api/session/{session_id}/versions/{version}/edit` | 切换当前编辑版本，保留全部历史 | `{"expected_version": 4}` → 更新后的 **SessionSnapshot** |
 | `POST /api/session/{session_id}/chat` | 发送自然语言消息 | body: `{"message": "..."}` -> 返回更新后 **SessionSnapshot** |
 | `POST /api/session/{session_id}/params` | 零 Token 修改参数重生成 | body: `{"patch": {"param_name": 70.0}, "note": "..."}` -> **SessionSnapshot** |
 | `GET /api/session/{session_id}/artifact/{ver_dir}/{filepath}` | 获取 `.glb` / `.stl` / `.step` / `.png` / `parts/*.stl` | 支持 `v1`、`v2` 等目录，已做路径穿越防护 |
@@ -107,6 +108,10 @@ $env:LLM_PROVIDER = "mock"
 {
   "session_id": "32位hex",
   "version": 1,
+  "latest_version": 1,
+  "versions": [
+    {"version": 1, "editable": true, "parent_version": null, "model_url": "/api/session/{id}/artifact/v1/preview.glb", "summary": "手机支架", "params": {"angle": 65.0}}
+  ],
   "prev_version": 0,
   "status": "model_ready | need_clarification | failed | idle",
   "message": "Agent 回复文本",
@@ -116,7 +121,7 @@ $env:LLM_PROVIDER = "mock"
   "param_specs": [{"key": "angle", "value": 65.0, "min": 35.0, "max": 85.0, "step": 1.0}],
   "parts": [{"id": "frame", "name": "机架", "color": [0.35, 0.4, 0.48], "url": "/api/.../parts/frame.stl"}],
   "model_url": "/api/session/{id}/artifact/v1/preview.glb",
-  "prev_model_url": "/api/session/{id}/artifact/v0/preview.glb",
+  "prev_model_url": null,
   "artifacts": {"step": "...", "stl": "...", "viewport": "...", "prev_viewport": "..."},
   "validation": {"passed": true, "summary": "...", "checks": [...]},
   "metrics_summary": {"volume": 60514.3, "surface_area": 25922.4, "bbox": [...], "counts": {...}, "constraint_solved": true},
@@ -127,6 +132,14 @@ $env:LLM_PROVIDER = "mock"
 ```
 
 > **提示**：多部件 / 带颜色的模型 `model_url` 返回 `.glb`（内部 Mesh 名已对应 `parts[].id`，可做部件点击高亮与爆炸视图）；单件无分色时回退返回 `model.stl`。
+
+**版本对比**　`versions` 按同一会话的版本号升序排列。列表跳过没有预览文件、文件为空或校验失败的版本，保留原编号。旧会话可以没有校验记录。恢复会话后使用新会话的预览地址。缺少建模方案的版本只能预览（`editable: false`）。
+
+「版本对比」默认使用最近两个可预览的版本。A、B 可以任选、互换，支持同视角并排和叠影。下拉框显示相对来源版本（`parent_version`）的变化，旧记录缺少来源时与上个可预览版本比较。画布右下角展示 A 到 B 的数值参数差异。下拉选择只影响预览，编辑与下载仍使用当前模型。旧服务没有 `versions` 字段时，界面沿用 `prev_model_url` 和 `model_url`。
+
+**从历史版本继续编辑**　已有 v1 至 v4 时，点击「从 v1 继续编辑」会在原会话里恢复 v1 的模型、参数和导出文件。此时 `version` 为 1，已分配的最大编号 `latest_version` 仍为 4。可以直接点「回到 v4」。切换本身不建模，同一页面会为当前会话的每一版分别暂存未应用的参数输入。
+
+从 v1 应用参数或通过对话成功重建后，新模型记为 v5（基于 v1），v1 至 v4 的目录全部保留。若中间有失败或自动修复，编号可能跳过。服务端把版本来源和建模上下文保存在会话的 `studio/` 子目录。切换版本、发送对话和应用参数时，前端随请求发送当前的 `expected_version`。如果另一个窗口已切换版本，服务端返回 HTTP 409，重新打开会话即可同步。
 
 ---
 

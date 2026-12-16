@@ -69,6 +69,8 @@ class Settings:
     base_url: str = "https://api.deepseek.com"
     temperature: float = 0.2
     timeout_s: int = 60
+    codex_bin: str = ""
+    codex_timeout_s: int = 120
     max_repairs: int = 2
     vision_provider: str = ""
     vision_model: str = ""
@@ -89,6 +91,8 @@ class Settings:
         """True when requests would actually be served by the offline mock."""
         if self.preset.key == "mock":
             return True
+        if self.preset.codex_cli:
+            return False
         if not self.base_url:
             return True
         if not self.preset.needs_key:
@@ -110,9 +114,8 @@ class Settings:
         (handy when switching model on the same provider).
         """
         preset = providers.get_provider(provider if provider is not None else self.provider)
-        key = self.api_key if api_key is None else api_key.strip()
-        if not key and preset.api_key_env:
-            key = self.api_keys.get(preset.api_key_env, "")
+        key = self.api_key if api_key is None and preset.key == self.provider else (api_key or "").strip()
+        key = key or preset.configured_key(self.api_keys)
         chosen_model = (model or "").strip() or preset.default_model or self.model
         # base_url=None means "use the preset default"; an explicit empty
         # string is kept (useful for an incomplete custom configuration).
@@ -120,11 +123,19 @@ class Settings:
             chosen_url = preset.base_url or self.base_url
         else:
             chosen_url = base_url.strip()
+        api_keys = self.api_keys
+        if preset.codex_cli:
+            chosen_url = ""
+            if not preset.needs_key:
+                key = ""
+            elif key:
+                api_keys = {**api_keys, preset.api_key_env: key}
         return replace(
             self,
             provider=preset.key,
             model=chosen_model,
             api_key=key,
+            api_keys=api_keys,
             base_url=chosen_url,
             temperature=self.temperature if temperature is None else float(temperature),
         )
@@ -155,25 +166,29 @@ def load_settings(env_file: Path | None = None) -> Settings:
     # pick up the right one without exposing it in the page.
     api_keys: dict[str, str] = {}
     for preset in providers.PROVIDERS.values():
-        if preset.api_key_env:
-            value = os.environ.get(preset.api_key_env) or dotenv.get(preset.api_key_env, "")
+        for name in filter(None, (preset.api_key_env, preset.api_key_fallback_env)):
+            value = os.environ.get(name) or dotenv.get(name, "")
             if value:
-                api_keys[preset.api_key_env] = value
+                api_keys[name] = value
 
-    api_key = pick("LLM_API_KEY", "")
-    if not api_key and provider.api_key_env:
-        api_key = api_keys.get(provider.api_key_env, "")
-    if not api_key:
-        api_key = _read_secret_file(pick("LLM_API_KEY_FILE", ""))
+    api_key = ""
+    if not provider.codex_cli or provider.needs_key:
+        api_key = pick("LLM_API_KEY", "") or provider.configured_key(api_keys)
+        if not api_key:
+            api_key = _read_secret_file(pick("LLM_API_KEY_FILE", ""))
+        if provider.codex_cli and api_key:
+            api_keys[provider.api_key_env] = api_key
 
     runs_dir = Path(pick("CADAGENT_RUNS_DIR", str(PROJECT_ROOT / "runs")))
     return Settings(
         provider=provider.key,
         model=pick("LLM_MODEL", provider.default_model or "deepseek-chat"),
         api_key=api_key,
-        base_url=pick("LLM_BASE_URL", provider.base_url),
+        base_url="" if provider.codex_cli else pick("LLM_BASE_URL", provider.base_url),
         temperature=float(pick("LLM_TEMPERATURE", "0.2")),
         timeout_s=int(pick("SCA_TIMEOUT_S", "60")),
+        codex_bin=pick("CADAGENT_CODEX_BIN", ""),
+        codex_timeout_s=int(pick("CADAGENT_CODEX_TIMEOUT_S", "120")),
         max_repairs=int(pick("MAX_REPAIRS", "2")),
         vision_provider=pick("CADAGENT_VISION_PROVIDER", ""),
         vision_model=pick("CADAGENT_VISION_MODEL", ""),

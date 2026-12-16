@@ -570,10 +570,10 @@ def show_full_model_fn(parts: list[dict[str, Any]] | None, session_id: str | Non
 def _provider_key_hint(preset: providers.ProviderPreset) -> str:
     if preset.key == "mock":
         return "离线 Mock 不需要密钥"
-    if ACTIVE_SETTINGS.provider == preset.key and ACTIVE_SETTINGS.api_key:
-        return "已从环境变量 / 密钥文件读取，留空即可"
-    if ACTIVE_SETTINGS.api_keys.get(preset.api_key_env, ""):
-        return f"已从环境变量 {preset.api_key_env} 读取，留空即可"
+    if (ACTIVE_SETTINGS.provider == preset.key and ACTIVE_SETTINGS.api_key) or preset.configured_key(ACTIVE_SETTINGS.api_keys):
+        return "已有密钥配置，留空沿用"
+    if preset.codex_cli:
+        return providers.CODEX_KEY_REQUIRED if preset.needs_key else "使用本机 Codex CLI 登录"
     if not preset.needs_key:
         return "本地服务通常无需密钥"
     if preset.api_key_env:
@@ -590,8 +590,11 @@ def provider_change_fn(provider: str):
             value=preset.default_model,
             interactive=True,
         ),
-        gr.update(value=preset.base_url, interactive=preset.key != "mock"),
-        gr.update(value="", placeholder=key_hint, interactive=preset.key != "mock"),
+        gr.update(value=preset.base_url, interactive=preset.key != "mock" and not preset.codex_cli),
+        gr.update(
+            value="", placeholder=key_hint,
+            interactive=preset.key != "mock" and (not preset.codex_cli or preset.needs_key),
+        ),
         preset.note or key_hint,
     )
 
@@ -625,6 +628,8 @@ def apply_model_fn(
 ):
     global ACTIVE_SETTINGS
     settings = _settings_from_form(provider, model, api_key, base_url, temperature)
+    if settings.preset.codex_cli and settings.preset.needs_key and not settings.api_key:
+        return _topbar_html(ACTIVE_SETTINGS), providers.CODEX_KEY_REQUIRED
     ACTIVE_SETTINGS = settings
     llm = build_llm(settings)
     hint = _model_hint(settings, llm)

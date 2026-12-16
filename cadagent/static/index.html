@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CAD Agent · SimpleCADAPI Studio</title>
+  <link rel="icon" href="/static/sail.svg">
+  <title>CAD Agent Studio</title>
   <link rel="stylesheet" href="/static/style.css" />
   <script type="importmap">
     {
@@ -12,34 +13,65 @@
       }
     }
   </script>
+  <link rel="stylesheet" href="/static/workspace.css">
 </head>
 <body>
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<symbol id="ico-fit" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 12h8m-4-4v8"/></symbol>
+<symbol id="ico-iso" viewBox="0 0 24 24"><path d="M12 2 2.5 7v10l9.5 5 9.5-5V7zM2.5 7l9.5 5 9.5-5M12 22V12"/></symbol>
+<symbol id="ico-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+<symbol id="ico-reset" viewBox="0 0 24 24"><path d="M4 10a8.3 8.3 0 1 1 1.7 7M4 4v6h6"/></symbol>
+<symbol id="ico-bubble" viewBox="0 0 24 24"><path d="M3 3.5h18v14H10L4 21v-3.5H3zM7 9h10M7 12.5h6"/></symbol>
+<symbol id="ico-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+<symbol id="ico-close" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+<symbol id="ico-key" viewBox="0 0 32 28"><path d="m3 13 3-8 17-1 5 7 1 9-20 4-6-4zM6 5l5 4 14-1m-14 1-2 15M3 13l6 5 19-4"/></symbol>
+<symbol id="ico-switch" viewBox="0 0 32 28"><path d="M3 12l12-6 14 5v9l-12 6L3 21zm0 0 14 5 12-6m-12 6v9M11 9V4l4-2 5 2v6l-4 2zM11 4l5 2 4-2m-4 2v6"/></symbol>
+<symbol id="ico-magnet" viewBox="0 0 32 28"><ellipse cx="16" cy="7" rx="9.5" ry="4.5"/><path d="M6.5 7v13a9.5 4.5 0 0 0 19 0V7m-19 7a9.5 4.5 0 0 0 19 0"/></symbol>
+<symbol id="ico-plate" viewBox="0 0 32 28"><path d="M2 15 21 5l9 5v3L11 23l-9-5zM2 15l9 5 19-10m-19 10v3M9 14l3-1.5 2 1-3 1.5zm6-3 3-1.5 2 1-3 1.5zm5-2.5 1.5-.75"/></symbol>
+
+<symbol id="ico-edit" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+<symbol id="ico-trace" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.6"/><circle cx="18" cy="18" r="2.6"/><path d="M9 6h8a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h8"/></symbol>
+<symbol id="ico-code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-3-13-4 16"/></symbol>
+<symbol id="ico-validate" viewBox="0 0 24 24"><path d="M12 2 3 6v5c0 6 5 9 9 11 4-2 9-5 9-11V6zM8 12l3 3 5-6"/></symbol>
+<symbol id="ico-compare" viewBox="0 0 24 24"><path d="M12 2v20M8 5H2v14h6M16 5h6v14h-6M5 8v8"/></symbol>
+<symbol id="ico-history" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 .4 6M2.5 4v6H8m4-3v5l4 2"/></symbol>
+<symbol id="ico-plus" viewBox="0 0 24 24"><path d="M3 12h18M12 3v18"/></symbol>
+<symbol id="ico-wire" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12L3 7m9 5 9-5"/><path d="M12 2v10L3 17m9-5 9 5" stroke-dasharray="2 2"/></symbol>
+<symbol id="ico-ruler" viewBox="0 0 24 24"><path d="m2 16 14-14 6 6L8 22zm4-4 2 2m1-5 3 3m0-6 2 2"/></symbol>
+<symbol id="ico-send" viewBox="0 0 24 24"><path d="M2 11 22 3l-8 19-3-8zM11 14 22 3"/></symbol>
+<symbol id="ico-front" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" opacity=".5" d="M3 8h13v13H3z"/></symbol>
+<symbol id="ico-top" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" d="m3 8 5-5h13l-5 5z"/></symbol>
+<symbol id="ico-right" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" d="m16 8 5-5v13l-5 5z"/></symbol>
+</defs></svg>
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-logo">CA</div>
-      <div>
-        <h1>CAD Agent Studio</h1>
-        <div class="brand-sub">SimpleCADAPI 原生建模 · Agent Harness · Three.js 实时工作台</div>
-      </div>
-    </div>
+    <div class="brand"><img src="/static/sail.svg" alt="" width="36" height="36"><h1>CAD Agent <span>Studio</span></h1></div>
     <div class="topbar-actions">
       <span id="versionPill" class="pill">v0 · 就绪</span>
       <button id="modelBtn" class="pill btn-pill" title="配置大模型">● 加载中…</button>
-      <button id="compareBtn" disabled title="对比上一版本">⚖️ 前后对比</button>
-      <a id="downloadStep" class="btn disabled" download="model.step">⬇️ STEP</a>
-      <a id="downloadStl" class="btn disabled" download="model.stl">⬇️ STL</a>
-      <button id="newSessionBtn" class="primary">✨ 新会话</button>
+      <button id="compareBtn" disabled aria-pressed="false" aria-controls="compareTools" title="至少需要两个可预览版本"><svg class="icon" aria-hidden="true"><use href="#ico-compare"/></svg><span id="compareLabel">版本对比</span></button>
+      <button id="downloadStep" type="button" aria-haspopup="dialog" disabled>
+        <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>STEP
+      </button>
+      <button id="downloadStl" type="button" aria-haspopup="dialog" disabled>
+        <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>STL
+      </button>
+      <button id="openHistoryBtn"><svg class="icon" aria-hidden="true"><use href="#ico-history"/></svg>聊天记录</button>
+      <button id="newSessionBtn" class="primary"><svg class="icon" aria-hidden="true"><use href="#ico-plus"/></svg>新会话</button>
     </div>
   </header>
 
+  <nav class="jump" aria-label="快速定位">
+    <a href="#chatPane">对话</a><a href="#viewportPane">模型</a><a href="#partsPane">部件</a><a href="#dimensions">参数</a>
+  </nav>
   <main class="workspace">
     <!-- Left: Chat + Trace + Validation + Code -->
-    <section class="pane">
+    <section id="chatPane" class="pane">
       <div class="tabs">
-        <button class="tab-btn active" data-tab="chat">💬 对话</button>
-        <button class="tab-btn" data-tab="trace">🧭 轨迹</button>
-        <button class="tab-btn" data-tab="validation">✅ 校验</button>
-        <button class="tab-btn" data-tab="code">🐍 代码</button>
+        <button class="tab-btn active" data-tab="chat"><svg class="icon" aria-hidden="true"><use href="#ico-bubble"/></svg>对话</button>
+        <button class="tab-btn" data-tab="trace"><svg class="icon" aria-hidden="true"><use href="#ico-trace"/></svg>轨迹</button>
+        <button class="tab-btn" data-tab="validation"><svg class="icon" aria-hidden="true"><use href="#ico-validate"/></svg>校验</button>
+        <button class="tab-btn" data-tab="code"><svg class="icon" aria-hidden="true"><use href="#ico-code"/></svg>代码</button>
       </div>
 
       <div id="tab-chat" class="tab-body active">
@@ -47,18 +79,14 @@
           <div class="msg agent">描述你想创建的零件或机械装配体（如“工作中的四连杆”、“20齿和16齿啮合直齿轮”、“内径10外径26的深沟球轴承”、“带盖马克杯”）。</div>
         </div>
         <div id="recoveryBar" class="recovery-bar">
-          <button class="sm" data-recovery="继续自动修复">🔄 继续自动修复</button>
-          <button class="sm" data-recovery="简化特征重试">🧹 简化特征重试</button>
-          <button class="sm" data-recovery="改为多部件组合">🧩 改为多部件组合</button>
+          <button class="sm" data-recovery="继续自动修复">继续自动修复</button>
+          <button class="sm" data-recovery="简化特征重试">简化特征重试</button>
+          <button class="sm" data-recovery="改为多部件组合">改为多部件组合</button>
         </div>
         <div class="chat-input-area">
           <div class="chat-input-row">
-            <textarea id="chatInput" rows="2" placeholder="输入需求（Enter 发送，Shift+Enter 换行）"></textarea>
-            <button id="sendBtn" class="primary">发送</button>
-          </div>
-          <div class="status-strip">
-            <span id="statusText">就绪</span>
-            <span id="busyIndicator" style="display:none;"><span class="loading-dot"></span> 处理中…</span>
+            <textarea id="chatInput" aria-label="建模需求或修改意见" rows="2" placeholder="描述想创建的模型，或输入修改意见…"></textarea>
+            <div class="send-row"><span><span>Enter 发送 · </span>Shift + Enter 换行</span><button id="sendBtn" class="primary"><svg class="icon" aria-hidden="true"><use href="#ico-send"/></svg>发送</button></div>
           </div>
         </div>
       </div>
@@ -80,107 +108,240 @@
           <pre id="codePre" class="code-pre"># 生成模型后在此显示 SimpleCADAPI 参数化脚本 model.py</pre>
         </div>
       </div>
+      <div class="status-strip" role="status">
+        <span id="statusText">就绪</span>
+        <span id="busyIndicator" hidden>
+          <span class="loading-dot" aria-hidden="true"></span><span id="busyText"></span>
+        </span>
+        <span id="busyHint" hidden></span>
+        <span id="historySaveWarning" class="history-warning" hidden>聊天记录保存失败</span>
+      </div>
     </section>
 
+    <div id="chatDivider" class="column-divider" role="separator" tabindex="0" aria-orientation="vertical"
+         aria-controls="chatPane" aria-label="调整对话与模型视图的宽度"
+         title="左右拖动或按 ← → 调整宽度，双击或按 Enter 恢复默认比例"></div>
+
     <!-- Center: Three.js Studio Viewport -->
-    <section class="pane viewport-pane">
-      <div class="viewport-toolbar">
-        <button class="sm" data-view="iso">等轴测</button>
-        <button class="sm" data-view="front">前视</button>
-        <button class="sm" data-view="top">俯视</button>
-        <button class="sm" data-view="right">右视</button>
-        <button class="sm" data-view="fit">居中</button>
-        <span class="tool-sep"></span>
-        <button id="wireBtn" class="sm">线框叠加</button>
-        <button id="measureBtn" class="sm">📏 测量</button>
-        <span class="tool-sep"></span>
-        <label class="tool-inline">
-          💥 爆炸
-          <input id="explodeRange" type="range" min="0" max="100" value="0" />
+    <section id="viewportPane" class="pane viewport-pane">
+      <div class="viewport-toolbar" role="group" aria-label="视角与检查工具">
+        <div class="tools views">
+          <button class="sm" data-view="iso"><svg class="icon" aria-hidden="true"><use href="#ico-iso"/></svg>等轴测</button>
+          <button class="sm" data-view="front"><svg class="icon" aria-hidden="true"><use href="#ico-front"/></svg>前视</button>
+          <button class="sm" data-view="top"><svg class="icon" aria-hidden="true"><use href="#ico-top"/></svg>俯视</button>
+          <button class="sm" data-view="right"><svg class="icon" aria-hidden="true"><use href="#ico-right"/></svg>右视</button>
+          <button class="sm" data-view="fit"><svg class="icon" aria-hidden="true"><use href="#ico-fit"/></svg>居中</button>
+        </div>
+        <div class="tools">
+          <button id="wireBtn" aria-pressed="false" class="sm"><svg class="icon" aria-hidden="true"><use href="#ico-wire"/></svg>线框</button>
+          <button id="measureBtn" aria-pressed="false" class="sm"><svg class="icon" aria-hidden="true"><use href="#ico-ruler"/></svg>测量</button>
+        </div>
+      </div>
+      <div id="compareTools" class="compare-tools" hidden role="group" aria-label="版本对比">
+        <div class="version-pair">
+          <label>A<select aria-label="版本 A" id="compareLeft"></select></label>
+          <button class="sm" id="swapVersions" aria-label="交换两个版本" title="交换两个版本">
+            <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h17l-4-4m5 12H4l4 4"/></svg>
+          </button>
+          <label>B<select aria-label="版本 B" id="compareRight"></select></label>
+        </div>
+        <div class="comparison-modes">
+          <button class="sm" data-comparison="split" aria-pressed="true">并排</button>
+          <button class="sm" data-comparison="overlay" aria-pressed="false">叠影</button>
+        </div>
+        <label id="overlayOpacityLabel" class="tool-inline" hidden>
+          A 版不透明度
+          <input id="overlayOpacity" type="range" min="5" max="65" value="30" aria-label="A 版不透明度" />
+          <output id="overlayOpacityValue" for="overlayOpacity">30%</output>
         </label>
-        <span class="tool-sep"></span>
-        <label class="tool-inline">
-          <input id="clipEnable" type="checkbox" /> ✂️ 剖切
-          <select id="clipAxis">
-            <option value="z">Z</option>
-            <option value="y">Y</option>
-            <option value="x">X</option>
-          </select>
-          <input id="clipRange" type="range" min="-100" max="100" value="0" disabled />
-        </label>
+        <span id="comparisonTarget"></span>
+        <button id="closeComparison" class="sm" type="button" title="退出版本对比">退出</button>
+        <div id="editVersionActions" class="edit-versions" hidden>
+          <button id="editLeftVersion" class="sm" type="button"></button>
+          <button id="editRightVersion" class="sm" type="button"></button>
+          <span>修改后另存为新版本，原有版本全部保留</span>
+        </div>
+      </div>
+      <div class="edit-versions" id="editVersionNote" hidden>
+        <span id="editVersionText"></span>
+        <button id="returnToLatest" type="button" class="sm"></button>
       </div>
 
       <div class="canvas-stack">
+        <div id="scenery" aria-hidden="true"></div>
+        <span id="comparisonStatus" role="status"></span>
         <div id="prevBox" class="canvas-box prev-box">
-          <div id="prevLabel" class="canvas-label">上一版本</div>
+          <div id="prevLabel" class="canvas-label"></div>
+        </div>
+        <div id="comparisonBox" class="canvas-box" hidden>
+          <div id="comparisonLabel" class="canvas-label"></div>
+          <details id="comparisonChanges" hidden>
+            <summary></summary>
+            <ul></ul>
+          </details>
         </div>
         <div id="mainBox" class="canvas-box">
           <div id="mainLabel" class="canvas-label" style="display:none;">当前版本</div>
+          <button id="clearSelection" title="清除选择并显示完整模型" hidden><span></span><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+          <div class="model-title" hidden><h2 id="modelName"></h2><span id="viewType"></span></div>
           <div id="emptyOverlay" class="empty-overlay">
-            <div style="font-size:28px; margin-bottom:8px;">🧊</div>
-            <div style="font-weight:600; color:#334155;">Three.js 3D 视口就绪</div>
+            <div style="font-size:28px; margin-bottom:8px;"><img src="/static/sail.svg" width="56" alt=""></div>
+            <div id="viewportStatus" style="font-weight:600; color:#334155;" role="status">暂无模型</div>
             <div style="font-size:12px; margin-top:4px;">支持分色装配、旋转缩放、爆炸拆解、实时剖切、两点测距</div>
           </div>
           <div id="hudBox" class="hud-box" style="display:none;"></div>
           <div id="measureBanner" class="measure-banner">
             <span id="measureText">点击模型表面两个点进行测距</span>
-            <button id="sendMeasureBtn" class="sm primary" style="display:none;">📎 发送给 Agent</button>
+            <button id="sendMeasureBtn" class="sm primary" style="display:none;">引用测量值</button>
             <button id="clearMeasureBtn" class="sm">清除</button>
           </div>
         </div>
       </div>
+      <div class="explosion-bar" role="group" aria-label="爆炸视图">
+        <label for="explodeRange">爆炸视图</label>
+        <div class="explode-modes" role="group" aria-label="展开方向">
+          <button type="button" class="sm" data-explode="vertical" title="沿模型 Z 轴上下分层" aria-pressed="false" disabled>
+            <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m8 6 4-4 4 4M12 2v7M5 12h14M12 15v7m-4-4 4 4 4-4"/></svg>上下</button>
+          <button type="button" class="sm" data-explode="horizontal" title="沿模型 X 轴向左右分开" aria-pressed="false" disabled>
+            <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 8-4 4 4 4M2 12h7M12 5v14m3-7h7m-4-4 4 4-4 4"/></svg>左右</button>
+          <button type="button" class="sm" data-explode="radial" title="从模型中心向四周展开" aria-pressed="false" disabled>
+            <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9V4h5M4 4l5 5m6-5h5v5m0-5-5 5M4 15v5h5m-5 0 5-5m6 5h5v-5m0 5-5-5"/></svg>四周</button>
+        </div>
+        <input aria-label="爆炸程度" id="explodeRange" type="range" min="0" max="100" value="0" disabled>
+        <output for="explodeRange" id="explodeValue">0%</output>
+        <button type="button" class="sm" id="collapseAssembly" title="恢复装配位置" disabled>合拢</button>
+      </div>
+      <div class="inspection-tools" role="group" aria-label="剖切与画布">
+        <div class="tool-inline clipping">
+          <label><input id="clipEnable" type="checkbox">剖切</label>
+          <select aria-label="剖切轴" id="clipAxis" disabled><option value="z">Z</option><option value="y">Y</option><option value="x">X</option></select>
+          <input id="clipRange" type="range" min="-100" max="100" value="0" aria-label="剖切位置" disabled>
+          <button id="clipFlipBtn" class="sm" aria-pressed="false" disabled>反向</button>
+        </div>
+        <div class="tool-inline canvas-options">
+          <label><input id="showGrid" type="checkbox">网格</label>
+        </div>
+      </div>
     </section>
 
-    <!-- Right: Always-visible Model Parts Table + Live Parameter Sliders -->
-    <section class="pane right-pane">
-      <div class="section-header">
-        <span>🧩 模型部件表</span>
-        <button id="citePartBtn" class="sm" style="display:none;">📎 引用部件</button>
-      </div>
-      <div id="partsList" class="parts-list">
-        <div style="padding:12px; color:var(--muted);">生成模型后显示主要部件；点击行可在 3D 中高亮并筛选参数。</div>
-      </div>
+    <div id="sidebarDivider" class="column-divider" role="separator" tabindex="0" aria-orientation="vertical"
+         aria-controls="inspector" aria-label="调整模型视图与右栏的宽度"
+         title="左右拖动或按 ← → 调整宽度，双击或按 Enter 恢复默认比例"></div>
 
-      <div class="section-header">
-        <span>🎛️ 实时参数表（零 Token 守卫）</span>
+    <!-- Right: Model Parts Table + Parameter Editor -->
+    <section id="inspector" class="pane right-pane">
+      <div id="partsPane" class="inspector-panel">
+        <div class="section-header">
+          <span class="section-name"><i><svg class="icon" aria-hidden="true"><use href="#ico-layers"/></svg></i>模型部件表</span>
+          <button id="citePartBtn" class="sm" style="display:none;">引用部件</button>
+        </div>
+        <div id="partsList" class="parts-list">
+          <div style="padding:12px; color:var(--muted);">生成模型后显示主要部件，点击部件可高亮并筛选参数。</div>
+        </div>
       </div>
-      <div id="paramHint" class="param-hint">拖动滑条松手或改数值回车，自动实时重建模型。</div>
-      <div id="paramsList" class="params-list">
-        <div style="color:var(--muted);">暂无可调参数。</div>
+      <div id="inspectorDivider" role="separator" tabindex="0" aria-orientation="horizontal"
+           aria-controls="partsPane" aria-label="调整部件表与参数面板的高度"
+           title="上下拖动或按 ↑ ↓ 调整高度，双击或按 Enter 恢复默认比例"></div>
+      <div id="dimensions" class="inspector-panel">
+        <div class="section-header">
+          <span class="section-name"><i><svg class="icon" aria-hidden="true"><use href="#ico-edit"/></svg></i>模型参数</span><span id="paramCount"></span>
+        </div>
+        <div id="paramFeedback" class="param-feedback" role="status"></div>
+        <div id="paramScroll">
+          <div id="paramHint" class="param-hint">生成模型后可以调整尺寸。</div>
+          <div id="paramsList" class="params-list">
+            <div style="color:var(--muted);">暂无可调参数。</div>
+          </div>
+        </div>
+        <div class="param-actions">
+          <button id="resetParamsBtn" disabled><svg class="icon" aria-hidden="true"><use href="#ico-reset"/></svg>撤销输入</button>
+          <button id="applyParamsBtn" class="primary" disabled><svg class="icon" aria-hidden="true"><use href="#ico-check"/></svg>应用参数</button>
+        </div>
       </div>
     </section>
   </main>
 
+  <dialog id="historyDialog" class="history-dialog" aria-labelledby="historyTitle">
+    <div class="modal-head">
+      <h2 id="historyTitle">聊天记录</h2>
+      <button id="closeHistoryBtn" class="sm" aria-label="关闭聊天记录">✕</button>
+    </div>
+    <div class="history-toolbar">
+      <input id="historySearch" type="search" aria-label="搜索聊天记录" placeholder="搜索提问或回复里的关键词" />
+      <button id="importHistoryBtn" class="sm">导入旧记录</button>
+      <input id="historyFiles" type="file" multiple hidden />
+    </div>
+    <div class="history-content">
+      <div id="historyList" class="history-list" aria-label="会话列表"></div>
+      <section id="historyDetail" class="history-detail" aria-label="会话内容"></section>
+    </div>
+    <div class="modal-foot history-footer">
+      <div>
+        <span>记录保存在此浏览器</span>
+        <div id="historyStatus" role="status"></div>
+      </div>
+      <button id="resumeHistoryBtn" class="primary" type="button" title="在工作台继续对话和调整模型参数" hidden>
+        <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24">
+          <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/>
+        </svg>
+        打开模型并继续
+      </button>
+    </div>
+  </dialog>
+
+  <dialog id="downloadDialog" class="download-dialog" aria-labelledby="downloadTitle" aria-describedby="downloadInfo">
+    <div class="modal-head">
+      <h2 id="downloadTitle">确认下载</h2>
+      <button id="closeDownloadBtn" class="sm" aria-label="关闭下载确认">✕</button>
+    </div>
+    <div id="downloadInfo" class="download-info">
+      <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24">
+        <path d="M14 2H5v20h14V7l-5-5zm0 0v5h5m-7 3v8m-3-3 3 3 3-3"/>
+      </svg>
+      <div>
+        <strong id="downloadName"></strong>
+        <div id="downloadDescription"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="cancelDownloadBtn" autofocus>取消</button>
+      <button id="confirmDownloadBtn" class="primary">确认下载</button>
+    </div>
+  </dialog>
+
   <!-- Model Settings Modal -->
   <div id="modelModal" class="modal-backdrop">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modelModalTitle">
       <div class="modal-head">
-        <span>⚙️ 模型与服务商配置</span>
-        <button id="closeModalBtn" class="sm">✕</button>
+        <span id="modelModalTitle">模型与服务商配置</span>
+        <button id="closeModalBtn" class="sm" aria-label="关闭模型配置">✕</button>
       </div>
       <div class="modal-body">
         <div class="field">
-          <label>服务商</label>
+          <label for="providerSelect">服务商</label>
           <select id="providerSelect"></select>
         </div>
-        <div class="field">
-          <label>模型 ID（可选预设或手动输入）</label>
-          <input id="modelInput" list="modelOptions" />
-          <datalist id="modelOptions"></datalist>
+        <div id="modelPresetField" class="field">
+          <label for="modelSelect">模型预设</label>
+          <select id="modelSelect"></select>
+        </div>
+        <div id="customModelField" class="field" hidden>
+          <label for="modelInput">模型 ID</label>
+          <input id="modelInput" autocomplete="off" spellcheck="false" placeholder="输入服务商提供的模型 ID" />
         </div>
         <div class="field">
-          <label>API Key（留空则沿用本地环境变量 / 密钥文件）</label>
-          <input id="apiKeyInput" type="password" placeholder="留空表示不修改现有密钥" />
+          <label for="apiKeyInput">API Key</label>
+          <input id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
-          <label>Base URL</label>
+          <label for="baseUrlInput">Base URL</label>
           <input id="baseUrlInput" />
         </div>
         <div class="field">
-          <label>Temperature：<span id="tempVal">0.2</span></label>
+          <label for="tempInput">Temperature <span id="tempVal">0.2</span></label>
           <input id="tempInput" type="range" min="0" max="1.5" step="0.1" value="0.2" />
         </div>
-        <div id="modelTestMsg" class="model-test-msg">选择服务商后点击「测试连接」或「应用模型」。</div>
+        <div id="modelTestMsg" class="model-test-msg" role="status"></div>
       </div>
       <div class="modal-foot">
         <button id="testModelBtn">测试连接</button>

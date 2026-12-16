@@ -16,7 +16,10 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 ui = ["fastapi>=0.115", "uvicorn>=0.30", "gradio>=6"]
-desktop = ["pywebview>=5"]
+desktop = [
+  "pywebview>=6; sys_platform != 'linux'",
+  "pywebview[qt]>=6; sys_platform == 'linux'",
+]
 
 [project.scripts]
 cad-agent = "cadagent.cli:main"

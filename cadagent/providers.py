@@ -21,9 +21,24 @@ class ProviderPreset:
     default_model: str
     models: tuple[str, ...] = ()
     api_key_env: str = ""
+    api_key_fallback_env: str = ""
     needs_key: bool = True
+    codex_cli: bool = False
     json_mode: bool = False
     note: str = ""
+
+    def configured_key(self, keys: dict[str, str]) -> str:
+        return keys.get(self.api_key_env, "") or keys.get(self.api_key_fallback_env, "")
+
+
+CODEX_MODELS = (
+    "gpt-6.2-sol",
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+)
+CODEX_KEY_REQUIRED = "请填写 OpenAI API Key，或在本机设置 CODEX_API_KEY / OPENAI_API_KEY。"
 
 
 PROVIDERS: dict[str, ProviderPreset] = {
@@ -35,6 +50,27 @@ PROVIDERS: dict[str, ProviderPreset] = {
         models=("mock",),
         needs_key=False,
         note="不调用网络，用内置规则跑通完整流程，适合演示和测试。",
+    ),
+    "codex": ProviderPreset(
+        key="codex",
+        label="Codex（ChatGPT 登录）",
+        base_url="",
+        default_model="gpt-6.2-sol",
+        models=CODEX_MODELS,
+        needs_key=False,
+        codex_cli=True,
+        note="使用本机 Codex CLI 已登录的 ChatGPT 账号。可用模型取决于账号权限，点击「测试连接」确认。",
+    ),
+    "codex-api": ProviderPreset(
+        key="codex-api",
+        label="Codex（OpenAI API Key）",
+        base_url="",
+        default_model="gpt-6.2-sol",
+        models=CODEX_MODELS,
+        api_key_env="CODEX_API_KEY",
+        api_key_fallback_env="OPENAI_API_KEY",
+        codex_cli=True,
+        note="使用 OpenAI API 项目额度。填写 Key 后可测试所选模型，网页填写的 Key 仅保存到当前服务进程。",
     ),
     "deepseek": ProviderPreset(
         key="deepseek",

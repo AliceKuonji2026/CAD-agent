@@ -69,35 +69,30 @@ SCA 画图 → STEP / PNG
 | FastAPI + Uvicorn | AI-CAD Studio Web 后端与静态资源服务 |
 | Three.js（本地 vendored） | 离线 WebGL 预览、分部件选中高亮、剖切面、3D 测量 |
 | Gradio | 6.x（可选，旧版网页前端 `cad-agent-gradio`） |
-| 平台 | WSL2 / Linux 已验证；PyPI 提供 `cp312-win_amd64` wheel，Windows 原生也可运行 |
+| 平台 | Windows x64、Linux x64 / ARM64、macOS 14+（Apple Silicon）有对应的 SimpleCADAPI 安装包 |
 
-Windows 和 WSL 都能跑；代码使用 `pathlib`，不依赖特定系统。
+## 启动工作室
 
-## 从 GitHub 克隆后
+各平台建议使用 Python 3.12。克隆仓库后，在仓库根目录执行。
+
+| 系统 | 独立桌面窗口 |
+|---|---|
+| Windows x64 | 安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，双击 `run_desktop.cmd`。脚本会创建虚拟环境并安装所需依赖。 |
+| Linux | 在有图形桌面的环境中安装桌面依赖，再运行 `python desktop.py`。桌面安装项会同时安装 Qt WebEngine。 |
+| macOS 14+（Apple Silicon） | 安装桌面依赖后运行 `python desktop.py`。窗口使用系统的 WKWebView。 |
+
+Linux 和 macOS 安装命令：
 
 ```bash
-git clone <你的仓库地址>
-cd cad-agent
-
-# Windows（Git Bash / PowerShell）
-py -3.12 -m venv .venv
-source .venv/Scripts/activate        # PowerShell: .venv\Scripts\Activate.ps1
-python -m pip install -e ".[ui,dev]"
-
-# 验证
-python -m cadagent.cli check-llm
-python -m cadagent.cli demo
-python -m pytest -q
-
-# 启动独立桌面窗口（pywebview + FastAPI + Three.js 工作室）
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[ui,desktop]"
 python desktop.py
-# 或加 --debug 在桌面窗口内开启 F12 DevTools，便于调试 UI
-python desktop.py --debug
-
-# 或启动浏览器网页模式（默认端口 7860，若被 Windows 保留会自动顺延空闲端口）
-python app.py
-# 终端会打印实际监听地址，例如 http://127.0.0.1:7860 或 7861
 ```
+
+三个系统都可以用现代浏览器打开同一个工作室。安装 `python -m pip install -e ".[ui]"`，运行 `python app.py`，再打开终端打印的本地地址。Windows 已通过 `run_desktop.cmd` 建好环境时，可直接运行 `.venv\Scripts\python.exe app.py`。
+
+桌面窗口可加 `--debug` 开启调试工具。运行测试时安装 `.[ui,dev]`，再执行 `python -m pytest -q`。
 
 安装后也可以用 console script：
 
@@ -122,13 +117,22 @@ cad-agent-ui
 按终端输出打开 `http://127.0.0.1:<port>`。当前工作台支持：
 
 - **对话与连续迭代**：左侧聊天直连 `AgentSession.handle()`；在用户已手动拖动参数修改之后继续对话，LLM 会基于最新 `params` 增量迭代而非覆盖回初始默认值；
-- **模型切换**：顶部 **⚙ 模型配置** 弹窗可切换服务商 / 模型、填写 Key 或 Key 文件、**测试连接** / **应用模型**，切换对当前会话立即生效；
-- **离线 Three.js 3D 视口**：直接加载分部件 `.glb`（保留装配/零件颜色）或回退加载 `model.stl`，支持点击部件高亮（主列表只显示顶层部件）、爆炸视图滑条、X/Y/Z 实时剖切面、两点 3D 测量（测距可一键插入对话）；
-- **实时参数面板**：3D 视口、部件列表、参数滑条/输入与零 token 正值校验同屏可见，修改后自动确定性重跑；
-- **Harness 轨迹与对比**：右侧标签支持 **参数 / 版本对比（v-1 vs current） / 执行轨迹（Harness trace） / 校验报告 / model.py 代码**；
-- **导出下载**：一键下载 STEP、STL、GLB 和运行目录信息。
+- **模型切换**：点击顶部模型名称，选择服务商和模型预设，也可以手动输入模型 ID。点击「测试连接」检查当前账号或 API 项目能否使用该模型，点击「应用模型」切换当前会话。
+- **三维视图** 工作台使用雾港背景和本地 Three.js，支持部件高亮、上下／左右／四周爆炸拆解、X／Y／Z 轴剖切与反向剖切、两点测距。可将测量结果插入对话。
+- **部件与参数** 在右侧点「全选」高亮同类部件。以磁轴键盘为例，选中键帽组后，可一次调整整组的高度、间隙等共用参数。独立磁轴也可以整组选择，统一调整磁轴边长、高度等参数。单独点某个键帽可以查看它的位置，共用参数仍会影响整组。悬停在参数名上可查看原始变量名。点「应用参数」一次重建所有待应用的修改。
+- **调整布局** 拖动 3D 视图左右的竖条，分别调整对话区和右栏的宽度。上下拖动右栏横条可调整部件表和参数面板的高度。浏览器会记住比例。用 Tab 聚焦分隔条后可以按方向键微调，双击或按 Enter 恢复该处的默认比例。
+- **执行轨迹与校验** 在左侧查看建模进度、校验报告和生成的 Python 代码。
+- **版本对比** 从顶部打开「版本对比」，选择同一会话的任意两个可预览版本，支持并排、叠影及参数差异。选择 A、B 只改变预览。
+- **从历史版本继续** 点击「从 v1 继续编辑」可恢复第一版并接着对话或调参。已有四版时，再次成功建模会生成 v5（基于 v1），原有四版全部保留。缺少建模方案的旧版本只能预览。
+- **打开历史模型** 在「聊天记录」里选中会话，点底部「打开模型并继续」恢复本机仍保存的模型。
+- **导出下载** 点 STEP 或 STL 后核对文件名、格式和模型版本，点「确认下载」才会下载。点「取消」或按 Esc 可退出。
 
 前端只通过 FastAPI HTTP 接口调用 `AgentSession`，不直接 import SCA；离线 vendored Three.js 位于 `cadagent/static/vendor/three/`，无外网也能正常渲染。
+
+Codex 的两种选项都使用本机 Codex CLI。找不到 CLI 时，可以通过 `CADAGENT_CODEX_BIN` 指定路径。
+
+- **Codex（ChatGPT 登录）** 使用本机已有的 Codex 登录。先在本机运行 `codex login`，然后在网页里选择模型。
+- **Codex（OpenAI API Key）** 使用 OpenAI API 项目额度。可以在网页填 Key，也可以在本机配置 `CODEX_API_KEY` 或 `OPENAI_API_KEY`。网页填写的 Key 保存在当前服务进程，重启后需要重新输入。
 
 如果 pip 试图从源码编译 SCA，强制用 wheel：
 

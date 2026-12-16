@@ -23,7 +23,7 @@ if not exist ".venv\Scripts\python.exe" (
   )
 )
 
-".venv\Scripts\python.exe" -c "import simplecadapi, pydantic, fastapi, uvicorn, webview" >nul 2>&1
+".venv\Scripts\python.exe" -c "import simplecadapi, pydantic, fastapi, uvicorn, webview; from importlib.metadata import version; assert int(version('pywebview').split('.')[0]) >= 6" >nul 2>&1
 if errorlevel 1 (
   echo [setup] installing UI + desktop dependencies ...
   ".venv\Scripts\python.exe" -m pip install -e ".[ui,desktop,dev]"

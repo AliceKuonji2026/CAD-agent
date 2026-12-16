@@ -1,6 +1,11 @@
+from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
+
+import pytest
+
 from cadagent import providers
-from cadagent.config import Settings
-from cadagent.llm import MockLLM, OpenAICompatClient, build_llm
+from cadagent.config import Settings, load_settings
+from cadagent.llm import CodexCLIClient, LLMError, MockLLM, OpenAICompatClient, build_llm, parse_json
 
 
 def test_unknown_provider_falls_back_to_custom():
@@ -32,6 +37,85 @@ def test_ollama_needs_no_key():
     llm = build_llm(settings)
     assert isinstance(llm, OpenAICompatClient)
     assert llm.base_url == "http://localhost:11434/v1"
+
+
+def test_codex_uses_chatgpt_login_without_api_keys(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-api-key")
+    monkeypatch.setenv("CODEX_API_KEY", "test-codex-key")
+    monkeypatch.setattr(CodexCLIClient, "_binary", lambda self: "test-codex")
+    login_stdout = "Logged in using ChatGPT"
+
+    def run(args, **kwargs):
+        assert "OPENAI_API_KEY" not in kwargs["env"]
+        assert "CODEX_API_KEY" not in kwargs["env"]
+        if args[1:3] == ["login", "status"]:
+            return CompletedProcess(args, 0, stdout=login_stdout, stderr="")
+        assert args[args.index("--sandbox") + 1] == "read-only"
+        assert args[args.index("--disable") + 1] == "shell_tool"
+        assert "测试" in kwargs["input"]
+        Path(args[args.index("--output-last-message") + 1]).write_text('{"ok": true}')
+        return CompletedProcess(args, 0, stdout='{"type":"turn.completed","usage":{"output_tokens":5}}')
+
+    monkeypatch.setattr("cadagent.llm.subprocess.run", run)
+    settings = Settings(api_key="old-key").with_model(provider="codex")
+    assert not settings.using_mock
+    assert settings.api_key == settings.base_url == ""
+    client = build_llm(settings)
+    messages = [{"role": "user", "content": "测试"}]
+    result = client.complete(messages, task="ping")
+    assert parse_json(result.text) == {"ok": True}
+    assert result.usage == {"output_tokens": 5}
+
+    login_stdout = "Logged in using an API key"
+    with pytest.raises(LLMError, match="需要用 ChatGPT 登录"):
+        client.complete(messages, task="ping")
+
+
+def test_codex_uses_api_key_for_only_this_cli_invocation(monkeypatch, tmp_path):
+    saved_home = tmp_path / "local-codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(saved_home))
+    monkeypatch.setenv("OPENAI_API_KEY", "other-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://unrelated.example/v1")
+    monkeypatch.setattr(CodexCLIClient, "_binary", lambda self: "test-codex")
+
+    def run(args, **kwargs):
+        assert "exec" in args and "login" not in args
+        assert kwargs["env"]["CODEX_API_KEY"] == "selected-key"
+        assert "OPENAI_API_KEY" not in kwargs["env"]
+        assert "OPENAI_BASE_URL" not in kwargs["env"]
+        assert kwargs["env"]["CODEX_HOME"] == kwargs["cwd"] != str(saved_home)
+        assert not (Path(kwargs["cwd"]) / "auth.json").exists()
+        assert args[args.index("--model") + 1] == "gpt-6-luna"
+        Path(args[args.index("--output-last-message") + 1]).write_text('{"ok": true}')
+        return CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("cadagent.llm.subprocess.run", run)
+    settings = Settings().with_model(provider="codex-api", model="gpt-6-luna", api_key="selected-key")
+    result = build_llm(settings).complete([{"role": "user", "content": "测试"}], task="ping")
+    assert parse_json(result.text) == {"ok": True}
+    assert result.model == "gpt-6-luna"
+    assert not saved_home.exists()
+    with pytest.raises(LLMError, match="请填写 OpenAI API Key"):
+        build_llm(Settings().with_model(provider="codex-api")).complete([], task="ping")
+
+    def retrying_unauthorized(args, **kwargs):
+        assert kwargs["timeout"] == 45
+        raise TimeoutExpired(args, kwargs["timeout"], stderr=b"retrying stream http_status_code=401")
+
+    monkeypatch.setattr("cadagent.llm.subprocess.run", retrying_unauthorized)
+    with pytest.raises(LLMError, match="未通过认证"):
+        build_llm(settings).complete([], task="ping")
+
+
+def test_codex_api_uses_local_openai_key_fallback(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLM_PROVIDER", "codex-api")
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "configured-openai-key")
+    settings = load_settings(tmp_path / ".env")
+    assert settings.api_key == "configured-openai-key"
+    assert settings.with_model(provider="codex").api_key == ""
+    assert settings.with_model(provider="codex").with_model(provider="codex-api").api_key == settings.api_key
 
 
 def test_custom_without_base_url_falls_back_to_mock():

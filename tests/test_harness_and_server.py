@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from fastapi.testclient import TestClient
 
@@ -168,6 +170,30 @@ def test_zero_token_positive_guard_in_apply_params(tmp_path):
     assert ok_zero.status == AgentStatus.MODEL_READY
 
 
+def test_comparison_versions_skip_failed_and_missing_models(tmp_path):
+    session = AgentSession(settings=Settings(provider="mock", runs_dir=tmp_path))
+    session.version = 10
+    for number in (1, 2, 3, 4, 10, 11):
+        directory = session.session_dir / f"v{number}"
+        directory.mkdir(parents=True)
+        if number != 3:
+            (directory / "model.stl").write_bytes(b"mesh")
+        if number != 1:  # Legacy preview without a report
+            (directory / "validation.json").write_text(json.dumps({"passed": number != 2}))
+    (session.session_dir / "v1" / "plan.json").write_text("broken")
+    (session.session_dir / "v1" / "params.json").write_text('{"angle": 60}')
+    (session.session_dir / "v4" / "preview.glb").write_bytes(b"preview")
+    (session.session_dir / "v4" / "plan.json").write_text(
+        '{"summary": "angle", "params": {"angle": 72, "enabled": true}}'
+    )
+    rows = server._comparison_versions(session, "resumed")
+    assert [row["version"] for row in rows] == [1, 4, 10]
+    assert rows[0]["params"] == {"angle": 60}
+    assert rows[0]["model_url"] == "/api/session/resumed/artifact/v1/model.stl"
+    assert rows[1]["params"] == {"angle": 72}
+    assert rows[1]["model_url"] == "/api/session/resumed/artifact/v4/preview.glb"
+
+
 def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
     test_settings = Settings(
         provider="mock",
@@ -183,6 +209,16 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
     # Index and vendored Three.js assets serve offline (with no-store on UI files & CORS enabled)
     idx_res = client.get("/", headers={"Origin": "http://localhost:5173"})
     assert idx_res.status_code == 200
+    for direction in ("vertical", "horizontal", "radial"):
+        assert f'data-explode="{direction}"' in idx_res.text
+    assert 'id="collapseAssembly"' in idx_res.text
+    for control in ("compareLeft", "compareRight", "swapVersions", "comparisonChanges",
+                    "editLeftVersion", "editRightVersion", "returnToLatest", "showGrid"):
+        assert f'id="{control}"' in idx_res.text
+    assert idx_res.text.count('id="scenery"') == 1
+    assert 'id="backgroundTrigger"' not in idx_res.text
+    for divider in ("chatDivider", "sidebarDivider", "inspectorDivider"):
+        assert f'id="{divider}"' in idx_res.text
     assert idx_res.headers.get("cache-control") == "no-store"
     assert idx_res.headers.get("access-control-allow-origin") == "http://localhost:5173"
 
@@ -192,6 +228,15 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
 
     for asset in (
         "/static/app.js",
+        "/static/chat-history.js",
+        "/static/mist.js",
+        "/static/workspace.js",
+        "/static/workspace.css",
+        "/static/sail.svg",
+        "/static/pane-layout.js",
+        "/static/exploded-view.js",
+        "/static/version-comparison.js",
+        "/static/model-inspector.js",
         "/static/style.css",
         "/static/vendor/three/three.module.min.js",
         "/static/vendor/three/OrbitControls.js",
@@ -224,6 +269,24 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
     assert client.get(snap1["artifacts"]["views_4panel"]).status_code == 200
     assert snap1["param_specs"]
 
+    # Simulate a server restart before reopening the conversation from history.
+    run_id = snap1["run_id"]
+    archive = test_settings.runs_dir / run_id
+    checkpoint = (archive / "session.json").read_bytes()
+    server.SESSIONS.clear()
+    assert client.get(f"/api/session/{sid}").status_code == 404
+    reopened = client.post("/api/session/resume", json={"run_id": run_id})
+    assert reopened.status_code == 200, reopened.text
+    restored = reopened.json()
+    sid = restored["session_id"]
+    assert restored["run_id"] == run_id
+    assert restored["version"] == 1
+    assert restored["versions"][0]["model_url"] == restored["model_url"]
+    assert restored["param_specs"] == snap1["param_specs"]
+    assert client.get(restored["model_url"]).status_code == 200
+    assert (archive / "session.json").read_bytes() == checkpoint
+    assert client.post("/api/session/resume", json={"run_id": run_id}).json()["session_id"] == sid
+
     param_res = client.post(
         f"/api/session/{sid}/params",
         json={"patch": {"angle": 72.0}, "note": "pytest slider"},
@@ -234,7 +297,13 @@ def test_fastapi_studio_routes_and_static_assets(tmp_path, monkeypatch):
     assert snap2["version"] == 2
     assert snap2["prev_version"] == 1
     assert snap2["prev_model_url"]
+    assert [item["model_url"] for item in snap2["versions"]] == [
+        snap2["prev_model_url"], snap2["model_url"]
+    ]
+    assert snap2["versions"][-1]["params"]["angle"] == 72.0
+    assert client.get(snap2["versions"][0]["model_url"]).status_code == 200
     assert snap2["model_py"]
+    assert snap2["run_id"] == run_id
 
     # Legacy Gradio builder should also remain constructible without error
     assert build_demo() is not None
@@ -258,6 +327,67 @@ def test_desktop_backend_thread_starts_and_stops(tmp_path, monkeypatch):
     finally:
         desktop.stop_backend_thread(uv_server, thread)
     assert not thread.is_alive()
+
+
+def test_model_settings_switch_between_codex_auth_modes(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", Settings(runs_dir=tmp_path))
+    monkeypatch.setattr(server, "SESSIONS", {})
+    with TestClient(server.app) as client:
+        sid = client.post("/api/session").json()["session_id"]
+        config = client.get("/api/config").json()
+        presets = {preset["key"]: preset for preset in config["providers"]}
+        assert len(presets["codex"]["models"]) > 1
+        assert not presets["codex"]["needs_key"]
+        assert presets["codex-api"]["needs_key"]
+        req = {"provider": "codex-api", "model": "gpt-6-luna", "session_id": sid}
+        test = client.post("/api/model/test", json=req)
+        assert test.json()["ok"] is False
+        assert "API Key" in test.json()["message"]
+        assert client.post("/api/model/apply", json=req).status_code == 422
+
+        key = "local-test-api-key"
+        applied = client.post("/api/model/apply", json={**req, "api_key": key})
+        assert applied.is_success and key not in applied.text
+        assert server.SESSIONS[sid].settings.api_key == key
+        switched = client.post("/api/model/apply", json={**req, "provider": "codex"})
+        assert switched.is_success and key not in switched.text
+        assert server.SESSIONS[sid].settings.api_key == ""
+        assert client.post("/api/model/apply", json=req).is_success
+        assert server.SESSIONS[sid].settings.api_key == key
+        for path in tmp_path.rglob("*.json*"):
+            assert key not in path.read_text(encoding="utf-8")
+
+
+def test_studio_reports_progress_while_model_request_owns_session_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", Settings(provider="mock", runs_dir=tmp_path))
+    building = Event()
+    release = Event()
+    original_handle = AgentSession.handle
+
+    def pause_after_probe(session, text):
+        session._record_trace({"step": 1, "action": "read_doc", "ok": True})
+        session.set_stage("probe")
+        building.set()
+        assert release.wait(5)
+        return original_handle(session, text)
+
+    monkeypatch.setattr(AgentSession, "handle", pause_after_probe)
+    with TestClient(server.app) as client, ThreadPoolExecutor(max_workers=2) as threads:
+        sid = client.post("/api/session").json()["session_id"]
+        url = f"/api/session/{sid}"
+        chat = threads.submit(client.post, f"{url}/chat", json={"message": "未知零件", "operation_id": "turn-1"})
+        try:
+            assert building.wait(3)
+            progress = threads.submit(client.get, f"{url}/progress").result(timeout=2)
+            assert not chat.done()
+            assert progress.headers["Cache-Control"] == "no-store"
+            assert progress.json()["operation_id"] == "turn-1"
+            assert progress.json()["stage"] == "probe"
+            assert progress.json()["trace"][-1]["action"] == "read_doc"
+        finally:
+            release.set()
+        assert chat.result(timeout=5).is_success
+        assert client.get(f"{url}/progress").json()["stage"] is None
 
 
 def test_real_llm_mouse_routes_through_sca_script(tmp_path):

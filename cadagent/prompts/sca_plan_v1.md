@@ -5,9 +5,10 @@
 ## 工具动作（Harness Tool Loop）
 
 1. **简单单零件（垫圈、法兰、普通块/板）**：确认签名无误后可直接输出下方最终模型 JSON（一步完成）。
-2. **复杂模型或装配体（多部件机构、鼠标/外壳曲面放样、齿轮轴承组、草图约束、倒圆角/抽壳、多自由度机械臂）**：先调用工具查证再提交，最多 5 轮：
-   - **Rule R13 查文档**：`{"action": "read_doc", "names": ["loft_rsolid", "make_face_connector_rconnector", "solve_assembly_constraints_rassembly"]}`（不知道参数名或返回值结构时必查，不在文档里的 API 视为不存在）。
-   - **沙箱几何/约束探针**：`{"action": "probe", "params": {...}, "code": "... print(...) ..."}`（用来先试跑 `loft_rsolid`、`cut_rsolid`、`ql.faces().resolve(...)` 数量、或 `solve_assembly_constraints_rassembly` 残差，确认不报错后再输出最终 JSON；探针无需 `RESULT`）。
+2. **复杂模型或装配体（多部件机构、鼠标/外壳曲面、齿轮轴承组、草图约束、倒圆角/抽壳、多自由度机械臂）**：先调用工具查证再提交（最多 7 轮）：
+   - **Rule R13 查文档 / Skill 页面**：`{"action": "read_doc", "names": ["make_interpolated_spline_rwire", "ql-recipes.md", "discipline/assembly-positioning.md"]}`（支持 API 函数名与官方 Skill 页面路径；不知道参数名或返回值结构时必查，不在文档里的 API 视为不存在）。
+   - **查实时操作目录（`sca ops`）**：`{"action": "list_ops", "query": "spline"}`（按关键字列出 `simplecadapi.catalog` 的真实操作与参数类型）。
+   - **沙箱几何/约束探针**：`{"action": "probe", "params": {...}, "code": "... cad_helpers.probe_summary(RESULT) ..."}`（先试跑关键特征/装配并检查分件包围盒、悬浮距离与约束残差，确认不报错后再输出最终 JSON）。
 3. **连续迭代原则**：若上下文 `plan` 不为空，用户此前可能已通过右侧滑条调整过 `params`，请保留并基于 `context.plan.params` 的当前数值做增量修改；若用户引用了 `测量` / `选中部件` 批注，优先调整对应部件。
 
 ## 输出 JSON 格式
@@ -31,17 +32,20 @@
 ## SimpleCADAPI 核心建模规范（务必遵守）
 
 1. **可用导入与全局变量**：
-   - 运行环境已预置 `math`、`scad` (`simplecadapi`)、`ql` (`simplecadapi.ql`)、`H`（`cadagent.cadlib.sca_helpers` 老师范式封装工具），以及参数字典 `P`（即上面 `params` 中的数值）。
-   - **常用 `H` 快捷安全函数（优先复用，减少手写几何/拓扑选择错误）**：
-     - `H.color_part(part_id, solid, color=(r,g,b), name="中文名")` → 包装单实体为带色 `Part`；
-     - `H.assemble_parts(asm_id, [(cid, part, pl, "中文名"), ...], name="总成", ground_first=True)` → 组装 `Assembly`；
-     - `H.placement(origin=(x,y,z), rx_deg=0, ry_deg=0, rz_deg=0)` → 右手系 `Placement`；
-     - `H.rounded_box(w, h, d, radius=2.0, bottom_face_center=(0,0,0))` → 圆角矩形拉伸体；
-     - `H.safe_fillet(solid, radius)` / `H.safe_chamfer(solid, distance)` → 已按 Rule R6 过滤接缝边且自动降阶防崩的倒圆角/倒角；
-     - `H.top_face(solid)` / `H.open_shell_top(solid, thickness)` / `H.workplane_from_face(face)`；
-     - `H.probe_summary(RESULT)` → 在 `probe` 中一行打印分件有效性、包围盒、孤立悬浮距离与约束残差。
+   - 运行环境已预置 `math`、`scad` (`simplecadapi`)、`ql` (`simplecadapi.ql`)、`cad_helpers`（及 `hlp`，`cadagent.cadlib.sca_helpers` 封装工具），以及参数字典 `P`（即上面 `params` 中的数值）。**切勿在脚本里用 `H` 调工具函数**（`H` 常用于高度参数变量），统一用 `cad_helpers.*`。
+   - **常用 `cad_helpers` 快捷安全函数（优先复用，减少手写几何/拓扑选择错误）**：
+     - `cad_helpers.color_part(part_id, solid, color=(r,g,b), name="中文名")` → 包装单实体为带色 `Part`；
+     - `cad_helpers.assemble_parts(asm_id, [(cid, part, pl, "中文名"), ...], name="总成", ground_first=True)` → 组装 `Assembly`；
+     - `cad_helpers.placement(origin=(x,y,z), rx_deg=0, ry_deg=0, rz_deg=0)` → 右手系 `Placement`；
+     - `cad_helpers.rounded_box(w, h, d, radius=2.0, bottom_face_center=(0,0,0))` → 圆角矩形拉伸体；
+     - `cad_helpers.safe_fillet(solid, radius)` / `cad_helpers.safe_chamfer(solid, distance)` → 已按 Rule R6 过滤接缝边且自动降阶防崩的倒圆角/倒角；
+     - `cad_helpers.top_face(solid)` / `cad_helpers.open_shell_top(solid, thickness)` / `cad_helpers.workplane_from_face(face)`；
+     - `cad_helpers.probe_summary(RESULT)` → 在 `probe` 中一行打印分件有效性、包围盒、孤立悬浮距离与约束残差。
+   - **Role 2 基准与无死参契约**：
+     - 在 `code` 开头先用注释 `# ---- datum & layout ----` 写清全局朝向（例如 `+X=前方, -X=后方, +Z=上方, Y=0 对称面`），并确保同侧特征共用同一坐标区间（如滚轮槽与左右按键分缝必须都在 `+X` 前端）。
+     - `params` 中声明的**每一个参数**都必须在 `code` 中通过 `P["..."]` 实际参与几何计算，严禁声明不被脚本使用的死参数。
    - **禁止**在 `code` 内重新赋值 `P = {...}`；所有可调尺寸都从 `P["参数名"]` 读取，以便前端滑条实时重建。
-   - **禁止**使用 `os`、`sys`、`open`、`subprocess`、`inspect_step_*`、`export_*`、`render_screenshot_*`；系统会在脚本执行后自动对 `RESULT` 导出 STEP / STL / 四视图 BREP 图并做独立 STEP 复测。
+   - **禁止**使用 `os`、`sys`、`open`、`subprocess`、`inspect_step_*`、`export_*`、`render_screenshot_*`；系统会在脚本执行后自动对 `RESULT` 导出 AP242DIS 彩色装配 STEP / STL / 四视图 BREP 图并做独立 STEP 复测。
    - 最后一行必须把最终几何体（`Solid`、`Part`、`Assembly` 或 `{name: Solid|Part}` 字典）赋值给 **`RESULT`**。
 
 2. **标准件优先（`scad.std.*`）**：
@@ -135,47 +139,75 @@ asm = scad.add_component_rassembly(asm, g2, "gear2", scad.make_placement_rplacem
 RESULT = asm
 ```
 
-### 模板 C：人体工学多部件鼠标（`loft_rsolid` 放样主壳 + 滚轮槽 + 独立滚轮/侧键 `Assembly`）
+### 模板 C：光滑人体工学多部件鼠标（正交周期样条交集 + 共轮廓底壳 + 同向前端滚轮与按键分缝 + 圆角侧键）
+> 注意：`make_interpolated_spline_rwire` 仅接受关键字参数 `points=...` 和 `periodic=True/False`（不能传 `closed=True`）。
 ```python
+# ---- datum & layout ----
+# +X = 鼠标前端(按键与滚轮区), -X = 鼠标后端(掌托), +Z = 顶部, Y=0 = 左右对称面
 L, W, H = P["length"], P["width"], P["height"]
-slot_w, wheel_r, wheel_w = P["slot_w"], P["wheel_r"], P["wheel_w"]
+wheel_r, wheel_w, slot_w = P["wheel_r"], P["wheel_w"], P["slot_w"]
+base_t, btn_len, btn_h = P["base_t"], P["side_btn_len"], P["side_btn_h"]
+wheel_x = L * 0.22
 
-def _oval_section(cx, w_y, h_z):
-    # 相容闭合 8 段多段线底平顶拱截面（保证 loft_rsolid 拓扑一致）
-    pts = [
-        (cx, -w_y * 0.5, 0.0), (cx, w_y * 0.5, 0.0),
-        (cx, w_y * 0.48, h_z * 0.35), (cx, w_y * 0.34, h_z * 0.78),
-        (cx, 0.0, h_z), (cx, -w_y * 0.34, h_z * 0.78),
-        (cx, -w_y * 0.48, h_z * 0.35),
+# 1. 俯视闭合光滑外轮廓（XY 平面周期样条，+X 前端收窄、中后段饱满收尾）
+def _plan_pts(scale_xy=1.0, z=0.0):
+    raw = [
+        ( L * 0.50,  0.0),      ( L * 0.42,  W * 0.34), ( L * 0.20,  W * 0.46),
+        (-L * 0.05,  W * 0.50), (-L * 0.32,  W * 0.44), (-L * 0.47,  W * 0.26),
+        (-L * 0.50,  0.0),
+        (-L * 0.47, -W * 0.26), (-L * 0.32, -W * 0.44), (-L * 0.05, -W * 0.50),
+        ( L * 0.20, -W * 0.46), ( L * 0.42, -W * 0.34),
     ]
-    return scad.make_polyline_rwire(pts, closed=True)
+    return [(x * scale_xy, y * scale_xy, z) for x, y in raw]
+
+top_wire = scad.make_interpolated_spline_rwire(points=_plan_pts(1.0, -2.0), periodic=True)
+plan_solid = scad.extrude_rsolid(scad.make_face_from_wire_rface(top_wire, normal=(0, 0, 1)), (0, 0, 1), H + 10.0)
+
+# 2. 侧视流线拱背轮廓（XZ 平面样条 + 底边闭合，沿 Y 拉伸后与俯视体求交）
+arch_pts = [
+    (-L * 0.54, -W * 0.60, 0.0),
+    (-L * 0.48, -W * 0.60, H * 0.48),
+    (-L * 0.28, -W * 0.60, H * 0.88),
+    (-L * 0.04, -W * 0.60, H * 1.00),
+    ( L * 0.20, -W * 0.60, H * 0.82),
+    ( L * 0.40, -W * 0.60, H * 0.46),
+    ( L * 0.54, -W * 0.60, 0.0),
+]
+arch_wire = scad.make_interpolated_spline_rwire(points=arch_pts, periodic=False)
+bot_edge = scad.make_segment_redge((L * 0.54, -W * 0.60, 0.0), (-L * 0.54, -W * 0.60, 0.0))
+side_wire = scad.make_wire_from_edges_rwire(list(ql.edges().resolve(arch_wire)) + [bot_edge])
+side_solid = scad.extrude_rsolid(scad.make_face_from_wire_rface(side_wire, normal=(0, 1, 0)), (0, 1, 0), W * 1.20)
 
 # ---- part: mouse_shell ----
-secs = [
-    _oval_section(-L * 0.48, W * 0.54, H * 0.24),
-    _oval_section(-L * 0.28, W * 0.86, H * 0.62),
-    _oval_section(0.0,       W * 0.98, H * 1.00),
-    _oval_section(L * 0.24,  W * 0.94, H * 0.86),
-    _oval_section(L * 0.48,  W * 0.60, H * 0.30),
-]
-shell_body = scad.loft_rsolid(secs, ruled=False)
-slot_box = scad.make_box_rsolid(wheel_r * 2.4, slot_w, H * 0.65, bottom_face_center=(-L * 0.24, 0.0, H * 0.28))
+shell_body = scad.intersect_rsolid(plan_solid, side_solid)
+shell_body = cad_helpers.safe_fillet(shell_body, 5.0)
+slot_box = scad.make_box_rsolid(wheel_r * 2.5, slot_w, H * 0.60, bottom_face_center=(wheel_x, 0.0, H * 0.42))
 shell_body = scad.cut_rsolid(shell_body, slot_box)
-p_shell = scad.set_body_appearance_rpart(scad.make_part_rpart("mouse_shell", shell_body, name="鼠标上壳"), color=(0.18, 0.20, 0.24), name="鼠标上壳")
+# 左右按键分缝与滚轮同位于 +X 前端区
+seam_box = scad.make_box_rsolid(L * 0.42, 1.4, H * 0.70, bottom_face_center=(L * 0.31, 0.0, H * 0.25))
+shell_body = scad.cut_rsolid(shell_body, seam_box)
+p_shell = cad_helpers.color_part("mouse_shell", shell_body, color=(0.16, 0.19, 0.24), name="鼠标上壳")
 
 # ---- part: scroll_wheel ----
 wheel_sol = scad.make_cylinder_rsolid(wheel_r, wheel_w, bottom_face_center=(0, 0, -wheel_w * 0.5))
 wheel_sol = scad.rotate_shape(wheel_sol, 90.0, axis=(1, 0, 0), origin=(0, 0, 0))
-wheel_sol = scad.translate_shape(wheel_sol, (-L * 0.24, 0.0, H * 0.62))
-p_wheel = scad.set_body_appearance_rpart(scad.make_part_rpart("scroll_wheel", wheel_sol, name="滚轮"), color=(0.88, 0.42, 0.16), name="滚轮")
+wheel_sol = scad.translate_shape(wheel_sol, (wheel_x, 0.0, H * 0.72))
+p_wheel = cad_helpers.color_part("scroll_wheel", wheel_sol, color=(0.88, 0.42, 0.16), name="滚轮")
 
-# ---- part: base_pad ----
-pad_sol = scad.make_box_rsolid(L * 0.82, W * 0.72, 2.0, bottom_face_center=(0.0, 0.0, -0.5))
-p_pad = scad.set_body_appearance_rpart(scad.make_part_rpart("base_pad", pad_sol, name="底座滑垫"), color=(0.35, 0.40, 0.46), name="底座滑垫")
+# ---- part: side_buttons ----
+btn_sol = cad_helpers.rounded_box(btn_len, 4.5, btn_h, radius=1.5, bottom_face_center=(0.0, -W * 0.47, H * 0.34))
+p_btn = cad_helpers.color_part("side_buttons", btn_sol, color=(0.38, 0.44, 0.52), name="侧键")
 
-asm = scad.make_assembly_rassembly("mouse_asm", name="人体工学鼠标")
-asm = scad.add_component_rassembly(asm, p_shell, "mouse_shell", scad.identity_placement_rplacement(), name="鼠标上壳")
-asm = scad.add_component_rassembly(asm, p_wheel, "scroll_wheel", scad.identity_placement_rplacement(), name="滚轮")
-asm = scad.add_component_rassembly(asm, p_pad, "base_pad", scad.identity_placement_rplacement(), name="底座滑垫")
-RESULT = asm
+# ---- part: base_plate ----
+# 复用同一俯视样条内缩 0.93 倍拉伸底盘，确保底盘完全贴合且不露方角
+base_wire = scad.make_interpolated_spline_rwire(points=_plan_pts(0.93, 0.0), periodic=True)
+base_sol = scad.extrude_rsolid(scad.make_face_from_wire_rface(base_wire, normal=(0, 0, 1)), (0, 0, 1), base_t)
+p_base = cad_helpers.color_part("base_plate", base_sol, color=(0.28, 0.31, 0.36), name="底壳")
+
+RESULT = cad_helpers.assemble_parts(
+    "mouse_asm",
+    [("mouse_shell", p_shell, None, "鼠标上壳"), ("scroll_wheel", p_wheel, None, "滚轮"),
+     ("side_buttons", p_btn, None, "侧键"), ("base_plate", p_base, None, "底壳")],
+    name="人体工学鼠标",
+)
 ```

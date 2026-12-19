@@ -209,3 +209,114 @@ def retrieve_api_docs(
         if doc:
             blocks.append(doc)
     return "\n\n---\n\n".join(blocks)
+
+
+_SKILL_SHORTHAND_DIRS = (
+    _SKILL_REF_DIR,
+    _SKILL_REF_DIR / "discipline",
+    _SKILL_REF_DIR / "domains",
+    _SKILL_REF_DIR / "workflows",
+)
+
+_ASSEMBLY_BATCH_RE = re.compile(
+    r"(装配|机构|连杆|齿轮|轴承|鼠标|手机支架|机械臂|减速|分体|带盖|合页|铰链|夹具|组件|多部件|assembly|mechanism|linkage|gear|bearing|mouse|robot|arm|lid)",
+    re.I,
+)
+_STD_PART_RE = re.compile(
+    r"(齿轮|齿条|摆线|轴承|gear|rack|cycloid|bevel|helical|ring|bearing)",
+    re.I,
+)
+_SKETCH_RE = re.compile(
+    r"(草图|约束|圆弧|样条|放样|扫掠|曲面|sketch|arc|spline|loft|sweep|curve)",
+    re.I,
+)
+
+
+def read_skill_page(rel_or_name: str, *, max_chars: int = 2800) -> str | None:
+    """Read a teacher skill markdown page from simplecadapi's bundled skill tree."""
+    raw = str(rel_or_name or "").strip().replace("\\", "/").lstrip("/")
+    if not raw:
+        return None
+    root = _SKILL_REF_DIR.resolve()
+    candidates: list[Path] = []
+    candidates.append(_SKILL_REF_DIR / raw)
+    if not raw.endswith(".md"):
+        candidates.append(_SKILL_REF_DIR / f"{raw}.md")
+        for folder in _SKILL_SHORTHAND_DIRS:
+            candidates.append(folder / f"{raw}.md")
+    else:
+        stem = Path(raw).name
+        for folder in _SKILL_SHORTHAND_DIRS:
+            candidates.append(folder / stem)
+
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root)
+        except ValueError:
+            continue
+        if resolved.is_file():
+            text = resolved.read_text(encoding="utf-8", errors="replace").strip()
+            return text[:max_chars] if max_chars > 0 else text
+    return None
+
+
+def load_teacher_skill_batch(
+    user_text: str,
+    *,
+    task: str = "plan",
+    error_log: str = "",
+    max_chars: int = 5200,
+) -> str:
+    """Load the task-routed batch of teacher skill pages from simplecadapi."""
+    pages: list[tuple[str, int]] = [("discipline/core-rules.md", 1600)]
+    if task == "repair" or error_log.strip():
+        pages.append(("discipline/failure-and-repair.md", 1800))
+        pages.append(("discipline/geometric-validation.md", 1400))
+    else:
+        if _ASSEMBLY_BATCH_RE.search(user_text):
+            pages.append(("discipline/assembly-positioning.md", 1600))
+            pages.append(("discipline/feature-ordering.md", 1200))
+            if _STD_PART_RE.search(user_text):
+                pages.append(("domains/standard-parts.md", 1100))
+        else:
+            pages.append(("discipline/feature-ordering.md", 1500))
+            pages.append(("domains/part-modeling.md", 1500))
+            if _SKETCH_RE.search(user_text):
+                pages.append(("domains/sketch-and-features.md", 1200))
+
+    sections: list[str] = []
+    total = 0
+    for rel, budget in pages:
+        content = read_skill_page(rel, max_chars=budget)
+        if not content:
+            continue
+        block = f"### [{rel}]\n{content}"
+        if total + len(block) > max_chars and sections:
+            remaining = max_chars - total
+            if remaining > 300:
+                sections.append(block[:remaining])
+            break
+        sections.append(block)
+        total += len(block)
+    return "\n\n".join(sections)
+
+
+def list_catalog_ops(query: str = "", *, limit: int = 35) -> str:
+    """Format live SimpleCADAPI catalog operations (`sca ops` equivalent)."""
+    from simplecadapi import catalog
+
+    q = str(query or "").strip().lower()
+    lines: list[str] = []
+    for op in catalog.operations():
+        if q and q not in op.name.lower() and q not in op.module.lower() and q not in op.returns.lower():
+            continue
+        sig_params = ", ".join(f"{p.name}: {p.kind}" for p in op.params[:6])
+        if len(op.params) > 6:
+            sig_params += ", ..."
+        lines.append(f"- {op.name}({sig_params}) -> {op.returns} [{op.module}]")
+        if len(lines) >= limit:
+            break
+    if not lines:
+        return f"未找到匹配 {query!r} 的 SimpleCADAPI 操作。"
+    return "\n".join(lines)

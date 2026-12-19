@@ -13,7 +13,7 @@ from threading import Lock, RLock
 from typing import Any, Iterator
 
 from .cadlib import GENERIC_OPS, OPS
-from .compiler import CompileError, compile_plan, eval_expression
+from .compiler import CompileError, compile_plan, eval_expression, find_referenced_params
 from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
 from .harness import run_sca_harness
@@ -34,7 +34,7 @@ _COMPLEX_REQUEST_RE = re.compile(
     re.I,
 )
 from .sandbox import execute
-from .sca_docs import retrieve_api_docs
+from .sca_docs import load_teacher_skill_batch, retrieve_api_docs
 from .schemas import (
     AgentResponse,
     AgentStatus,
@@ -1329,6 +1329,17 @@ class AgentSession:
                 "并确认网页右上角显示的不是 Mock（离线）模式。"
             )
         params = {k: float(v) for k, v in plan.params.items()}
+        if len(features) == 1 and features[0].op == "sca_script":
+            code = str(features[0].args.get("code", ""))
+            used = set(find_referenced_params(code, params))
+            for check in plan.checks:
+                exp = check.expected
+                if isinstance(exp, str):
+                    for key in params:
+                        if f"${key}" in exp or re.search(rf"\b{re.escape(key)}\b", exp):
+                            used.add(key)
+            if used and len(used) < len(params):
+                params = {k: v for k, v in params.items() if k in used}
         checks, dropped = self._resolve_checks(plan.checks, params)
 
         assumptions = list(plan.assumptions)
@@ -1659,6 +1670,13 @@ class AgentSession:
             current_code = ""
             if self.plan and self.plan.features and self.plan.features[0].op == "sca_script":
                 current_code = str(self.plan.features[0].args.get("code", ""))
+            skill_batch = load_teacher_skill_batch(
+                f"{self._last_request}\n{text}",
+                task=task,
+                error_log=self.last_error_log,
+            )
+            if skill_batch:
+                system_content += "\n\n## SimpleCADAPI 官方 Skill 规范（直读自 simplecadapi 包）\n\n" + skill_batch
             docs = retrieve_api_docs(
                 f"{self._last_request}\n{text}",
                 error_log=self.last_error_log,

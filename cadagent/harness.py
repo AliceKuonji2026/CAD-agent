@@ -14,27 +14,30 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .sandbox import execute
-from .sca_docs import _DOCS_DIRS
+from .sca_docs import _DOCS_DIRS, list_catalog_ops, read_skill_page
 
-MAX_HARNESS_STEPS = 6
+MAX_HARNESS_STEPS = 8
 
 
 def read_full_api_docs(names: list[str], *, max_chars: int = 9000) -> str:
-    """Read full SimpleCADAPI markdown docs (including Parameters/Returns) for Rule R13."""
+    """Read full SimpleCADAPI markdown docs (including Parameters/Returns) or skill pages."""
     sections: list[str] = []
     total = 0
     for raw_name in names[:8]:
-        name = str(raw_name).strip().removesuffix(".md")
-        if not name:
+        name = str(raw_name).strip()
+        stem = name.removesuffix(".md")
+        if not stem:
             continue
         found_text = ""
         for folder in _DOCS_DIRS:
-            path = folder / f"{name}.md"
+            path = folder / f"{stem}.md"
             if path.exists():
                 found_text = path.read_text(encoding="utf-8", errors="replace").strip()
                 break
         if not found_text:
-            found_text = f"# {name}\n未找到同名文档，请确认函数全名（如 make_sketch_rsketch / add_point_rsketch）。"
+            found_text = read_skill_page(name, max_chars=2800) or ""
+        if not found_text:
+            found_text = f"# {stem}\n未找到同名文档，请确认函数全名或 Skill 页面路径（如 make_sketch_rsketch / ql-recipes.md）。"
         snippet = found_text[:2800]
         if total + len(snippet) > max_chars and sections:
             break
@@ -58,7 +61,9 @@ def run_probe(
         "import math",
         "import simplecadapi as scad",
         "from simplecadapi import ql",
-        "from cadagent.cadlib import sca_helpers as H",
+        "from cadagent.cadlib import sca_helpers as cad_helpers",
+        "hlp = cad_helpers",
+        "H = cad_helpers",
         "",
         "P = " + repr(dict(params or {})),
         "",
@@ -134,6 +139,35 @@ def run_sca_harness(
             )
             continue
 
+        if action == "list_ops":
+            if on_stage:
+                on_stage("list_ops")
+            query = str(payload.get("query") or payload.get("keyword") or "")
+            ops_text = list_catalog_ops(query)
+            if on_trace:
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "list_ops",
+                        "detail": query or "all",
+                        "ok": True,
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "SimpleCADAPI 实时操作目录（`sca ops`）：\n\n"
+                        + ops_text
+                        + "\n\n如需详细参数说明请调用 read_doc，或直接执行 probe / 提交最终模型 JSON。"
+                    ),
+                }
+            )
+            continue
+
         if action == "probe":
             if on_stage:
                 on_stage(action)
@@ -168,6 +202,12 @@ def run_sca_harness(
                     diagnostic_hint = "\n提示（Rule R6）：复数 getter（get_faces/get_edges/get_wires）不支持无参调用，请改用 ql.faces().resolve(shape) / ql.edges().resolve(shape)。"
                 elif "translate_rsolid" in err_low or "rotate_rsolid" in err_low:
                     diagnostic_hint = "\n提示：请使用 scad.translate_shape / scad.rotate_shape。"
+                elif "'float' object has no attribute" in err_low or "has no attribute 'probe_summary'" in err_low:
+                    diagnostic_hint = "\n提示：变量名 H 被高度数值覆盖了，请改用 cad_helpers.probe_summary(RESULT) 或 cad_helpers.safe_fillet(...)。"
+                elif "make_interpolated_spline_rwire" in err_low and "typeerror" in err_low:
+                    diagnostic_hint = "\n提示：make_interpolated_spline_rwire 仅接受关键字参数 points=... 和 periodic=True/False（不是 closed=True）。"
+            elif "'floating_parts': [{" in probe_res["stdout"] or '"floating_parts": [{' in probe_res["stdout"]:
+                diagnostic_hint = "\n警告：cad_helpers.probe_summary 检测到存在悬浮孤立部件（floating_parts 非空），请检查定位坐标后再提交最终模型！"
             messages.append(
                 {
                     "role": "user",
@@ -202,7 +242,7 @@ def run_sca_harness(
                     "content": (
                         "规范检查（Role 3/4 Verify-First）：这是一个复杂结构或装配体任务。"
                         "在提交最终模型前，请先返回一个 {\"action\": \"probe\", \"params\": {...}, \"code\": \"...\"} "
-                        "试算关键特征/装配代码并调用 H.probe_summary(RESULT) 验证有效体积、分件包围盒与是否存在悬浮孤立部件，"
+                        "试算关键特征/装配代码并调用 cad_helpers.probe_summary(RESULT) 验证有效体积、分件包围盒、前后轴向一致性与是否存在悬浮孤立部件，"
                         "确认探针输出全部正常后再提交最终模型 JSON。"
                     ),
                 }

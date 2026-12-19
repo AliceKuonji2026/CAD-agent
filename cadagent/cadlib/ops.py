@@ -387,6 +387,91 @@ def _assembly_spatial_diagnostics(parts_info: list[dict[str, Any]]) -> dict[str,
     }
 
 
+def _export_step_native(
+    shape: Any,
+    solids: list[Any],
+    entries: list[dict[str, Any]],
+    step_path: Path,
+) -> str:
+    """Export STEP via SimpleCADAPI native AP242DIS XCAF exporter when structured/colored."""
+    use_xcaf = isinstance(shape, (sca.Part, sca.Assembly)) or len(entries) > 1 or any(
+        e.get("color") is not None for e in entries
+    )
+    if use_xcaf:
+        try:
+            import simplecadapi._cpp as native
+
+            if isinstance(shape, sca.Part) and len(entries) == 1:
+                pid = str(shape.part_id or entries[0]["id"] or "part")
+                pname = str(entries[0].get("name") or shape.name or pid)
+                part_def: dict[str, Any] = {
+                    "id": pid,
+                    "kind": "single_solid",
+                    "name": pname,
+                    "shape": shape.body,
+                    "metadata": {},
+                }
+                if entries[0].get("color") is not None:
+                    part_def["color"] = tuple(float(c) for c in entries[0]["color"])
+                native.export_step_assembly([part_def], pid, step_path)
+            else:
+                defs: list[dict[str, Any]] = []
+                comps: list[dict[str, Any]] = []
+                used_ids: set[str] = set()
+                for idx, entry in enumerate(entries):
+                    raw_id = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in str(entry["id"]))
+                    pid = raw_id or f"part_{idx + 1}"
+                    if pid in used_ids:
+                        pid = f"{pid}_{idx + 1}"
+                    used_ids.add(pid)
+                    pname = str(entry.get("name") or pid)
+                    tmp_part = sca.make_part_rpart(part_id=pid, body=entry["solid"], name=pname)
+                    pdef: dict[str, Any] = {
+                        "id": pid,
+                        "kind": "single_solid",
+                        "name": pname,
+                        "shape": tmp_part.body,
+                        "metadata": {},
+                    }
+                    if entry.get("color") is not None:
+                        pdef["color"] = tuple(float(c) for c in entry["color"])
+                    defs.append(pdef)
+                    comps.append(
+                        {
+                            "id": pid,
+                            "name": pname,
+                            "definition_id": pid,
+                            "placement": {
+                                "origin": (0.0, 0.0, 0.0),
+                                "x_axis": (1.0, 0.0, 0.0),
+                                "y_axis": (0.0, 1.0, 0.0),
+                                "z_axis": (0.0, 0.0, 1.0),
+                            },
+                            "metadata": {},
+                        }
+                    )
+                root_id = str(getattr(shape, "assembly_id", None) or "assembly_root")
+                if root_id in used_ids:
+                    root_id = f"{root_id}_root"
+                root_name = str(getattr(shape, "name", None) or root_id)
+                defs.append(
+                    {
+                        "id": root_id,
+                        "kind": "assembly",
+                        "name": root_name,
+                        "metadata": {},
+                        "components": comps,
+                    }
+                )
+                native.export_step_assembly(defs, root_id, step_path)
+            if step_path.is_file() and step_path.stat().st_size > 0:
+                return "AP242DIS"
+        except Exception:
+            pass
+    export_step_shapes([s.wrapped for s in solids], str(step_path))
+    return "STEP"
+
+
 def export_model(
     shape,
     out_dir: str | Path = ".",
@@ -403,7 +488,7 @@ def export_model(
     png_path = out / "viewport.png"
     views_4panel_path = out / "views_4panel.png"
 
-    export_step_shapes([s.wrapped for s in solids], str(step_path))
+    step_schema = _export_step_native(shape, solids, entries, step_path)
     _export_stl_solids(solids, stl_path)
     sca.render_screenshot_rpath(
         solids[0] if len(solids) == 1 else solids,
@@ -432,21 +517,24 @@ def export_model(
             )
 
     try:
-        color_map = {
-            str(idx + 1): tuple(float(c) for c in entry["color"])
-            for idx, entry in enumerate(entries)
-            if entry.get("color") is not None
-        }
-        if len(entries) > 1 and color_map:
-            render_step_components_colored_rpath(
-                str(step_path),
-                color_map,
-                str(views_4panel_path),
-                show_legend=True,
-                dpi=140,
-            )
-        else:
+        if step_schema == "AP242DIS":
             render_step_views_rpath(str(step_path), str(views_4panel_path), dpi=140)
+        else:
+            color_map = {
+                str(idx + 1): tuple(float(c) for c in entry["color"])
+                for idx, entry in enumerate(entries)
+                if entry.get("color") is not None
+            }
+            if len(entries) > 1 and color_map:
+                render_step_components_colored_rpath(
+                    str(step_path),
+                    color_map,
+                    str(views_4panel_path),
+                    show_legend=True,
+                    dpi=140,
+                )
+            else:
+                render_step_views_rpath(str(step_path), str(views_4panel_path), dpi=140)
     except Exception:
         pass
 
@@ -455,6 +543,7 @@ def export_model(
     p = meta or {}
     metrics: dict[str, Any] = {
         "valid": bool(inspection.valid),
+        "step_schema": step_schema,
         "volume": float(inspection.volume),
         "surface_area": float(inspection.surface_area),
         "bbox": [float(v) for v in inspection.bounding_box],

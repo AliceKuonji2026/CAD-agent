@@ -14,6 +14,7 @@ from cadagent.config import PROJECT_ROOT, Settings
 from cadagent.harness import run_sca_harness
 from cadagent.llm import LLMClient, LLMResult
 from cadagent.orchestrator import AgentSession
+from cadagent.sca_docs import list_catalog_ops, load_teacher_skill_batch, read_skill_page
 from cadagent.schemas import AgentStatus
 from cadagent.web import build_demo
 
@@ -548,3 +549,103 @@ def test_verify_gate_nudges_complex_probe_first(tmp_path):
     assert actions == ["verify_gate", "probe", "submit_model"]
     assert trace[1]["ok"] is True
     assert "PROBE_SUMMARY" in (trace[1].get("stdout") or "")
+
+
+def test_teacher_skill_batch_and_catalog_ops():
+    batch = load_teacher_skill_batch("做一个四连杆装配体", task="plan")
+    assert "core-rules" in batch
+    assert "assembly-positioning" in batch
+    assert "R6" in batch
+
+    recipes = read_skill_page("ql-recipes.md")
+    assert recipes and "QL Recipes" in recipes
+
+    ops_txt = list_catalog_ops("spline")
+    assert "make_interpolated_spline_rwire" in ops_txt
+
+
+def test_cad_helpers_survives_height_H_and_dead_param_pruning(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="test-key",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    code = (
+        "L, W, H = P['length'], P['width'], P['height']\n"
+        "box = cad_helpers.rounded_box(L, W, H * 0.6, radius=3.0)\n"
+        "box = cad_helpers.safe_fillet(box, 1.0)\n"
+        "p1 = cad_helpers.color_part('body', box, (0.2, 0.4, 0.7), '主体')\n"
+        "RESULT = cad_helpers.assemble_parts('demo', [('body', p1, None, '主体')], name='测试')\n"
+    )
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [
+                {
+                    "updates": {"part_type": {"value": "mouse", "status": "confirmed"}},
+                    "next_questions": [],
+                    "ready_to_plan": True,
+                }
+            ],
+            "plan": [
+                {
+                    "action": "probe",
+                    "params": {"length": 100.0, "width": 60.0, "height": 36.0, "shell_thickness": 2.0},
+                    "code": code + "cad_helpers.probe_summary(RESULT)\n",
+                },
+                {
+                    "action": "submit_model",
+                    "part": "mouse",
+                    "summary": "cad_helpers 兼容 H 变量与死参数裁剪测试",
+                    "params": {"length": 100.0, "width": 60.0, "height": 36.0, "shell_thickness": 2.0},
+                    "features": [{"id": "body", "op": "sca_script", "args": {"code": code}}],
+                    "checks": [
+                        {"id": "solid_valid", "kind": "geometry", "expected": True},
+                        {"id": "volume_positive", "kind": "geometry", "expected": True},
+                    ],
+                    "assumptions": [],
+                },
+            ],
+        }
+    )
+
+    session = AgentSession(settings=settings, llm=llm)
+    resp = session.handle("做一个鼠标")
+    assert resp.status == AgentStatus.MODEL_READY, resp.message
+
+    probe_events = [ev for ev in session.trace_events if ev.get("action") == "probe"]
+    assert probe_events and probe_events[0]["ok"] is True
+    assert "PROBE_SUMMARY" in (probe_events[0].get("stdout") or "")
+
+    assert session.plan is not None
+    assert set(session.plan.params.keys()) == {"length", "width", "height"}
+
+    vdir = session.session_dir / f"v{session.version}"
+    assert (vdir / "views_4panel.png").stat().st_size > 0
+    metrics = json.loads((vdir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["step_schema"] == "AP242DIS"
+
+
+def test_harness_list_ops_action(tmp_path):
+    responses = [
+        {"action": "list_ops", "query": "spline"},
+        {"action": "submit_model", "part": "block", "params": {"W": 20}, "code": "RESULT = scad.make_box_rsolid(P['W'], 10, 10)"},
+    ]
+    seen_msgs: list[list[dict[str, str]]] = []
+
+    def fake_complete(msgs):
+        seen_msgs.append(list(msgs))
+        return responses.pop(0), {"model": "scripted", "latency_ms": 1}
+
+    trace: list[dict] = []
+    out = run_sca_harness(
+        llm_complete=fake_complete,
+        initial_messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "block"}],
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=25,
+        on_trace=trace.append,
+    )
+    assert out["part"] == "block"
+    assert [ev["action"] for ev in trace] == ["list_ops", "submit_model"]
+    assert "make_interpolated_spline_rwire" in seen_msgs[1][-1]["content"]

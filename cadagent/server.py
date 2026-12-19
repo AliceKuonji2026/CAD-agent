@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from . import providers
 from .config import Settings, load_settings
 from .glb import build_highlighted_glb
-from .llm import LLMError, build_llm
+from .llm import LLMError, build_llm, is_vision_configured
 from .orchestrator import (
     ALLOWED_PATCHES_BY_PART,
     MOUSE_RANGES,
@@ -31,6 +31,7 @@ from .orchestrator import (
     extract_model_parts,
 )
 from .schemas import AgentResponse, AgentStatus
+from .sca_workspace import list_workspace_files
 from .studio_versions import StudioSession, context_path, latest_version, select_version
 
 _DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -95,6 +96,9 @@ class ModelConfigRequest(BaseModel):
     base_url: str = ""
     temperature: float = 0.2
     session_id: str | None = None
+    task: str = "modeling"
+    vision: dict[str, Any] | None = None
+    clarify: dict[str, Any] | None = None
 
 
 def _get_or_create_session(session_id: str | None = None) -> tuple[StudioSession, str]:
@@ -233,6 +237,9 @@ def _session_snapshot(
         model_py = (vdir / "model.py").read_text(encoding="utf-8", errors="replace")
 
     artifacts_urls = {
+        "scadpkg": f"/api/session/{sid}/artifact/v{ver}/model.scadpkg"
+        if vdir and (vdir / "model.scadpkg").exists()
+        else None,
         "step": f"/api/session/{sid}/artifact/v{ver}/model.step"
         if vdir and (vdir / "model.step").exists()
         else None,
@@ -274,6 +281,7 @@ def _session_snapshot(
         "plan": session.plan.model_dump(mode="json") if session.plan else None,
         "param_specs": param_specs,
         "parts": parts,
+        "workspace_files": list_workspace_files(session.session_dir / "workspace"),
         "model_url": model_url,
         "prev_model_url": prev_model_url,
         "artifacts": artifacts_urls,
@@ -286,6 +294,8 @@ def _session_snapshot(
             "bbox": metrics.get("bbox"),
             "counts": metrics.get("counts"),
             "constraint_solved": metrics.get("constraint_solved"),
+            "step_schema": metrics.get("step_schema"),
+            "interference_pairs": (metrics.get("assembly_diagnostics") or {}).get("interference_pairs", []),
         }
         if metrics
         else None,
@@ -299,8 +309,10 @@ def _config_payload() -> dict[str, Any]:
     llm = build_llm(ACTIVE_SETTINGS)
     presets = []
     for key, p in providers.PROVIDERS.items():
+        saved_entry = ACTIVE_SETTINGS.provider_configs.get(key, {})
         has_env_key = bool(
             (ACTIVE_SETTINGS.provider == key and ACTIVE_SETTINGS.api_key)
+            or saved_entry.get("api_key")
             or p.configured_key(ACTIVE_SETTINGS.api_keys)
         )
         presets.append(
@@ -315,9 +327,13 @@ def _config_payload() -> dict[str, Any]:
                 "api_key_env": p.api_key_env,
                 "api_key_fallback_env": p.api_key_fallback_env,
                 "has_env_key": has_env_key,
+                "saved_base_url": saved_entry.get("base_url", ""),
+                "saved_model": saved_entry.get("model", ""),
                 "note": p.note,
             }
         )
+    vision_eff = ACTIVE_SETTINGS.for_task("vision")
+    clarify_eff = ACTIVE_SETTINGS.for_task("clarify")
     return {
         "provider": ACTIVE_SETTINGS.provider,
         "label": ACTIVE_SETTINGS.preset.label,
@@ -325,6 +341,35 @@ def _config_payload() -> dict[str, Any]:
         "base_url": ACTIVE_SETTINGS.base_url,
         "temperature": ACTIVE_SETTINGS.temperature,
         "using_mock": ACTIVE_SETTINGS.using_mock,
+        "vision_enabled": is_vision_configured(ACTIVE_SETTINGS),
+        "vision_model": (
+            ACTIVE_SETTINGS.vision_model
+            or (ACTIVE_SETTINGS.model if is_vision_configured(ACTIVE_SETTINGS) else "")
+        ),
+        "tasks": {
+            "modeling": {
+                "enabled": True,
+                "provider": ACTIVE_SETTINGS.provider,
+                "model": ACTIVE_SETTINGS.model,
+                "base_url": ACTIVE_SETTINGS.base_url,
+                "has_key": bool(ACTIVE_SETTINGS.api_key),
+                "temperature": ACTIVE_SETTINGS.temperature,
+            },
+            "vision": {
+                "enabled": bool(ACTIVE_SETTINGS.vision_provider or ACTIVE_SETTINGS.vision_model),
+                "provider": ACTIVE_SETTINGS.vision_provider or ACTIVE_SETTINGS.provider,
+                "model": ACTIVE_SETTINGS.vision_model or ACTIVE_SETTINGS.model,
+                "base_url": vision_eff.base_url,
+                "has_key": bool(vision_eff.api_key),
+            },
+            "clarify": {
+                "enabled": bool(ACTIVE_SETTINGS.clarify_provider),
+                "provider": ACTIVE_SETTINGS.clarify_provider or ACTIVE_SETTINGS.provider,
+                "model": ACTIVE_SETTINGS.clarify_model or ACTIVE_SETTINGS.model,
+                "base_url": clarify_eff.base_url,
+                "has_key": bool(clarify_eff.api_key),
+            },
+        },
         "fallback_reason": getattr(llm, "fallback_reason", "") or "",
         "providers": presets,
     }
@@ -398,9 +443,16 @@ async def test_model(req: ModelConfigRequest) -> dict[str, Any]:
 def apply_model(req: ModelConfigRequest) -> dict[str, Any]:
     global ACTIVE_SETTINGS
     settings = _requested_model_settings(req)
+    if req.vision is not None or req.clarify is not None:
+        settings = settings.with_task_configs(vision=req.vision, clarify=req.clarify)
     if settings.preset.codex_cli and settings.preset.needs_key and not settings.api_key:
         raise HTTPException(status_code=422, detail=providers.CODEX_KEY_REQUIRED)
     ACTIVE_SETTINGS = settings
+    if os.environ.get("CADAGENT_API_CONFIG_FILE") or not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            ACTIVE_SETTINGS.save_local_config()
+        except OSError:
+            pass
     llm = build_llm(settings)
     if req.session_id and req.session_id in SESSIONS:
         session = SESSIONS[req.session_id]
@@ -529,6 +581,7 @@ def get_artifact(session_id: str, ver_dir: str, filepath: str) -> FileResponse:
     if not target.is_file():
         raise HTTPException(status_code=404, detail="artifact not found")
     media_map = {
+        ".scadpkg": "application/octet-stream",
         ".glb": "model/gltf-binary",
         ".stl": "model/stl",
         ".step": "application/step",

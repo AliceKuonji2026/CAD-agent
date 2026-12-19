@@ -73,7 +73,7 @@ def select_version(session: AgentSession, number: int) -> None:
         if plan.part == "phone_stand" and "angle" in plan.params:
             state.slots["support_angle"] = Slot(name="support_angle", value=plan.params["angle"],
                                                 unit="deg", status=SlotStatus.CONFIRMED)
-        builder = (plan.part in KNOWN_PARTS and not any(f.op == "sca_script" for f in plan.features)
+        builder = (plan.part in KNOWN_PARTS and not any(f.op in {"sca_script", "sca_notebook"} for f in plan.features)
                    and (any(f.op not in GENERIC_OPS for f in plan.features)
                         or bool(session.plan and session.plan.part == plan.part and session._uses_builder)))
         checks, repairs = [], 0

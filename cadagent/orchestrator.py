@@ -6,6 +6,7 @@ import json
 import re
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -13,10 +14,10 @@ from threading import Lock, RLock
 from typing import Any, Iterator
 
 from .cadlib import GENERIC_OPS, OPS
-from .compiler import CompileError, compile_plan, eval_expression
+from .compiler import CompileError, compile_plan, eval_expression, find_referenced_params
 from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
-from .harness import run_sca_harness
+from .harness import HARNESS_TOOL_SCHEMAS, run_sca_harness
 from .llm import (
     CodexCLIClient,
     LLMClient,
@@ -34,7 +35,8 @@ _COMPLEX_REQUEST_RE = re.compile(
     re.I,
 )
 from .sandbox import execute
-from .sca_docs import retrieve_api_docs
+from .sca_docs import load_teacher_skill_batch, retrieve_api_docs
+from .sca_workspace import describe_notebook_params, list_workspace_files
 from .schemas import (
     AgentResponse,
     AgentStatus,
@@ -324,6 +326,8 @@ def extract_model_parts(
         return []
 
     is_sca_script = len(plan.features) == 1 and plan.features[0].op == "sca_script"
+    is_sca_notebook = len(plan.features) == 1 and plan.features[0].op == "sca_notebook"
+    is_sca_like = is_sca_script or is_sca_notebook
     sca_code = str(plan.features[0].args.get("code", "")) if is_sca_script else ""
 
     independent_parts = (metrics or {}).get("parts") or []
@@ -337,7 +341,7 @@ def extract_model_parts(
         params = (
             (_sca_part_params(sca_code, pid) or _sca_part_params(sca_code, base_pid))
             if is_sca_script
-            else subtree_params(pid)
+            else ([] if is_sca_notebook else subtree_params(pid))
         ) or list(numeric_params)
         display_name = str(pinfo.get("name") or pid)
         rows.append(
@@ -345,7 +349,7 @@ def extract_model_parts(
                 "id": pid,
                 "name": display_name,
                 "kind": "独立部件",
-                "op": "sca_part" if is_sca_script else (feat.op if feat else "solid"),
+                "op": "sca_part" if is_sca_like else (feat.op if feat else "solid"),
                 "note": (feat.note if feat and feat.note else display_name)
                 + (f" (V={pinfo['volume']:.0f})" if isinstance(pinfo.get("volume"), (int, float)) else ""),
                 "params": params,
@@ -442,6 +446,9 @@ class AgentSession:
         self._progress_lock = Lock()
         self._operation_id: str | None = None
         self._stage: str | None = None
+        self._op_started_at: float | None = None
+        self._thinking_text: str = ""
+        self._stream_chars: int = 0
         if saved_run is not None and not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", saved_run):
             raise ValueError("无效的会话编号。")
         self.session_id = saved_run or ("s_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6])
@@ -512,7 +519,7 @@ class AgentSession:
         if meta_path.is_file():
             provider = json.loads(meta_path.read_text(encoding="utf-8")).get("versions", {}).get("llm_provider", "")
         legacy_builder = bool(self.plan and self.plan.part in KNOWN_PARTS
-            and not any(feature.op == "sca_script" for feature in self.plan.features)
+            and not any(feature.op in {"sca_script", "sca_notebook"} for feature in self.plan.features)
             and (provider == "mock" or any(feature.op not in GENERIC_OPS for feature in self.plan.features)))
         self._uses_builder = saved.get("uses_builder", legacy_builder)
 
@@ -706,7 +713,7 @@ class AgentSession:
             or (
                 self.plan.features
                 and (
-                    self.plan.features[0].op == "sca_script"
+                    self.plan.features[0].op in {"sca_script", "sca_notebook"}
                     or all(f.op in GENERIC_OPS for f in self.plan.features)
                 )
             )
@@ -1171,12 +1178,13 @@ class AgentSession:
             part = self._part_type()
 
         has_sca_script = len(plan.features) == 1 and plan.features[0].op == "sca_script"
+        has_sca_notebook = len(plan.features) == 1 and plan.features[0].op == "sca_notebook"
         has_generic_graph = bool(plan.features) and all(
             feature.op in GENERIC_OPS for feature in plan.features
         )
         is_mock = isinstance(self.llm, MockLLM)
 
-        if has_sca_script or part not in KNOWN_PARTS or (
+        if has_sca_script or has_sca_notebook or part not in KNOWN_PARTS or (
             has_generic_graph and not is_mock
         ):
             self._uses_builder = False
@@ -1329,6 +1337,26 @@ class AgentSession:
                 "并确认网页右上角显示的不是 Mock（离线）模式。"
             )
         params = {k: float(v) for k, v in plan.params.items()}
+        if len(features) == 1 and features[0].op == "sca_notebook":
+            if not params:
+                ws = str(features[0].args.get("workspace", "")).strip()
+                entry = str(features[0].args.get("entry", "")).strip()
+                if ws and entry and (Path(ws) / entry).is_file():
+                    defaults, _ = describe_notebook_params(Path(ws) / entry)
+                    for k, v in defaults.items():
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            params[k] = float(v)
+        elif len(features) == 1 and features[0].op == "sca_script":
+            code = str(features[0].args.get("code", ""))
+            used = set(find_referenced_params(code, params))
+            for check in plan.checks:
+                exp = check.expected
+                if isinstance(exp, str):
+                    for key in params:
+                        if f"${key}" in exp or re.search(rf"\b{re.escape(key)}\b", exp):
+                            used.add(key)
+            if used and len(used) < len(params):
+                params = {k: v for k, v in params.items() if k in used}
         checks, dropped = self._resolve_checks(plan.checks, params)
 
         assumptions = list(plan.assumptions)
@@ -1495,11 +1523,13 @@ class AgentSession:
                 plan.model_dump_json(indent=2), encoding="utf-8"
             )
             compile_result = compile_plan(plan, run_dir)
+            is_ws = len(plan.features) == 1 and plan.features[0].op == "sca_notebook"
+            exec_timeout = max(self.settings.timeout_s, 180) if is_ws else self.settings.timeout_s
             execution = execute(
                 compile_result.model_py,
                 run_dir,
                 self.settings.project_root,
-                self.settings.timeout_s,
+                exec_timeout,
             )
             self.set_stage("validate")
             report = validate(plan, execution, self.acceptance)
@@ -1621,9 +1651,10 @@ class AgentSession:
 
     # -- LLM plumbing ------------------------------------------------------
     def _validate_plan_payload(self, plan_data: dict[str, Any]) -> ModelPlan:
-        """Accept either SimpleCADAPI script payloads (`code`) or FeatureGraph (`features`)."""
+        """Accept SimpleCADAPI script (`code`), workspace (`entry`), or FeatureGraph (`features`)."""
         payload = dict(plan_data)
         code = payload.pop("code", None)
+        entry = payload.pop("workspace_entry", None) or payload.pop("entry", None)
         if isinstance(code, str) and code.strip() and not payload.get("features"):
             payload["features"] = [
                 {
@@ -1631,6 +1662,18 @@ class AgentSession:
                     "op": "sca_script",
                     "args": {"code": code},
                     "note": "SimpleCADAPI 参数化脚本",
+                }
+            ]
+        elif isinstance(entry, str) and entry.strip() and not payload.get("features"):
+            payload["features"] = [
+                {
+                    "id": "sca_notebook",
+                    "op": "sca_notebook",
+                    "args": {
+                        "entry": entry.strip(),
+                        "workspace": str((self.session_dir / "workspace").resolve()),
+                    },
+                    "note": f"SimpleCADAPI Marimo 工作区入口 ({entry.strip()})",
                 }
             ]
         return ModelPlan.model_validate(payload)
@@ -1659,6 +1702,13 @@ class AgentSession:
             current_code = ""
             if self.plan and self.plan.features and self.plan.features[0].op == "sca_script":
                 current_code = str(self.plan.features[0].args.get("code", ""))
+            skill_batch = load_teacher_skill_batch(
+                f"{self._last_request}\n{text}",
+                task=task,
+                error_log=self.last_error_log,
+            )
+            if skill_batch:
+                system_content += "\n\n## SimpleCADAPI 官方 Skill 规范（直读自 simplecadapi 包）\n\n" + skill_batch
             docs = retrieve_api_docs(
                 f"{self._last_request}\n{text}",
                 error_log=self.last_error_log,
@@ -1681,21 +1731,36 @@ class AgentSession:
         with self._progress_lock:
             self._operation_id = operation_id
             self._stage = stage
+            self._op_started_at = time.perf_counter()
+            self._thinking_text = ""
+            self._stream_chars = 0
         try:
             yield
         finally:
-            self.set_stage(None)
+            with self._progress_lock:
+                self._stage = None
+                self._op_started_at = None
 
     def set_stage(self, stage: str | None) -> None:
         with self._progress_lock:
             self._stage = stage
 
+    def _on_llm_stream(self, kind: str, chunk: str) -> None:
+        with self._progress_lock:
+            self._stream_chars += len(chunk)
+            if kind == "thinking":
+                self._thinking_text = (self._thinking_text + chunk)[-4000:]
+
     def read_progress(self) -> dict[str, Any]:
         # The request producing this trace owns the model lock until it returns.
         with self._progress_lock:
+            elapsed_ms = int((time.perf_counter() - self._op_started_at) * 1000) if self._op_started_at else 0
             return {
                 "operation_id": self._operation_id,
                 "stage": self._stage,
+                "elapsed_ms": elapsed_ms,
+                "thinking": self._thinking_text[-1200:],
+                "stream_chars": self._stream_chars,
                 "trace": self.trace_events[-50:],
             }
 
@@ -1709,16 +1774,51 @@ class AgentSession:
             self.trace_events.append(item)
         self._log_event("trace", item)
 
-    def _single_json_call(self, messages: list[dict[str, str]], task: str, text: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _single_json_call(
+        self,
+        messages: list[dict[str, str]],
+        task: str,
+        text: str,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if pending_actions:
+            last_msg = str((messages[-1] if messages else {}).get("content") or "")
+            if any(tok in last_msg for tok in ("失败", "警告", "错误", "Traceback")):
+                pending_actions.clear()
+            else:
+                q_payload, q_meta = pending_actions.popleft()
+                return q_payload, {**q_meta, "queued": True}
+
+        client: LLMClient = self.llm
+        if task == "clarify" and self.settings.clarify_provider and isinstance(
+            self.llm, (OpenAICompatClient, CodexCLIClient)
+        ):
+            client = build_llm(self.settings.for_task("clarify"))
+
         last_error: Exception | None = None
         cur_messages = list(messages)
         for _ in range(2):
-            result = self.llm.complete(
-                cur_messages,
-                task=task,
-                context=self._context(text),
-                temperature=self.settings.temperature,
-            )
+            with self._progress_lock:
+                self._thinking_text = ""
+                self._stream_chars = 0
+            if isinstance(client, OpenAICompatClient):
+                result = client.complete(
+                    cur_messages,
+                    task=task,
+                    context=self._context(text),
+                    temperature=self.settings.temperature,
+                    on_stream=self._on_llm_stream,
+                    tools=tools,
+                )
+            else:
+                result = client.complete(
+                    cur_messages,
+                    task=task,
+                    context=self._context(text),
+                    temperature=self.settings.temperature,
+                )
             self._log_event(
                 "llm",
                 {
@@ -1726,14 +1826,24 @@ class AgentSession:
                     "model": result.model,
                     "latency_ms": result.latency_ms,
                     "usage": result.usage,
-                    "raw": result.text[:4000],
+                    "raw": (result.text or json.dumps(result.tool_calls, ensure_ascii=False))[:4000],
                 },
             )
+            meta = {
+                "model": result.model,
+                "latency_ms": result.latency_ms,
+            }
+            if result.tool_calls:
+                actions: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for tc in result.tool_calls:
+                    args = tc.get("arguments")
+                    item = {"action": tc.get("name", ""), **(args if isinstance(args, dict) else {})}
+                    actions.append((item, meta))
+                if pending_actions is not None and len(actions) > 1:
+                    pending_actions.extend(actions[1:])
+                return actions[0]
             try:
-                return parse_json(result.text), {
-                    "model": result.model,
-                    "latency_ms": result.latency_ms,
-                }
+                return parse_json(result.text), meta
             except Exception as exc:
                 last_error = exc
                 cur_messages = cur_messages + [
@@ -1754,15 +1864,26 @@ class AgentSession:
                 and isinstance(self.llm, (OpenAICompatClient, CodexCLIClient))
                 and bool(_COMPLEX_REQUEST_RE.search(f"{self._last_request}\n{text}\n{self._part_type()}"))
             )
+            pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] = deque()
+            tools = HARNESS_TOOL_SCHEMAS if isinstance(self.llm, OpenAICompatClient) else None
+            visual_fn = (
+                (lambda img_path, desc: review_render_with_vlm(self.settings, img_path, self._last_request, desc))
+                if is_vision_configured(self.settings)
+                else None
+            )
             return run_sca_harness(
-                llm_complete=lambda msgs: self._single_json_call(msgs, task, text),
+                llm_complete=lambda msgs: self._single_json_call(
+                    msgs, task, text, tools=tools, pending_actions=pending_actions
+                ),
                 initial_messages=messages,
                 probe_root=self.session_dir / f"probes_v{self.version + 1}",
                 project_root=self.settings.project_root,
                 timeout_s=self.settings.timeout_s,
+                workspace_dir=self.session_dir / "workspace",
                 on_trace=self._record_trace,
                 on_stage=lambda stage: self.set_stage(stage or task),
                 require_probe=need_probe,
+                visual_review_fn=visual_fn,
             )
         payload, meta = self._single_json_call(messages, task, text)
         self._record_trace(
@@ -1778,12 +1899,14 @@ class AgentSession:
         return payload
 
     def _context(self, user_text: str = "") -> dict[str, Any]:
+        ws_dir = self.session_dir / "workspace"
         return {
             "user_text": user_text,
             "slots": {
                 name: slot.model_dump(mode="json") for name, slot in self.state.slots.items()
             },
             "plan": self.plan.model_dump(mode="json") if self.plan else None,
+            "workspace_files": list_workspace_files(ws_dir) if ws_dir.exists() else [],
             "validation": self.last_validation.model_dump(mode="json") if self.last_validation else None,
             "error_log": self.last_error_log,
             "version": self.version,

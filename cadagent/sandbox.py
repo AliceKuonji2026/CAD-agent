@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .schemas import Artifacts
 
-ALLOWED_IMPORT_ROOTS = {"cadagent", "math", "simplecadapi"}
+ALLOWED_IMPORT_ROOTS = {"cadagent", "math", "simplecadapi", "marimo"}
 FORBIDDEN_CALLS = {"eval", "exec", "open", "__import__", "compile", "input", "breakpoint"}
 
 
@@ -30,8 +30,9 @@ class ExecutionResult:
     artifacts: Artifacts
 
 
-def check_source(source: str) -> list[str]:
+def check_source(source: str, extra_allowed_roots: set[str] | None = None) -> list[str]:
     issues: list[str] = []
+    allowed = ALLOWED_IMPORT_ROOTS | (extra_allowed_roots or set())
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -41,11 +42,13 @@ def check_source(source: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root not in ALLOWED_IMPORT_ROOTS:
+                if root not in allowed:
                     issues.append(f"forbidden import: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
+            if node.level > 0 and extra_allowed_roots is not None:
+                continue
             root = (node.module or "").split(".")[0]
-            if root not in ALLOWED_IMPORT_ROOTS:
+            if root not in allowed:
                 issues.append(f"forbidden import: {node.module}")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALLS:
@@ -101,9 +104,9 @@ def execute(
         "HOME": os.environ.get("HOME", ""),
     }
     if os.name == "nt":
-        env["TEMP"] = os.environ.get("TEMP", "")
-        env["TMP"] = os.environ.get("TMP", "")
-        env["USERPROFILE"] = os.environ.get("USERPROFILE", "")
+        for key in ("TEMP", "TMP", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC"):
+            if key in os.environ:
+                env[key] = os.environ[key]
 
     try:
         proc = subprocess.run(

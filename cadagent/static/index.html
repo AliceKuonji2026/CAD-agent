@@ -317,6 +317,14 @@
         <button id="closeModalBtn" class="sm" aria-label="关闭模型配置">✕</button>
       </div>
       <div class="modal-body">
+        <div id="configTaskTabs" class="config-task-tabs" role="tablist" aria-label="按任务配置 API">
+          <button type="button" class="sm active" data-task-tab="modeling" role="tab" aria-selected="true">主建模</button>
+          <button type="button" class="sm" data-task-tab="vision" role="tab" aria-selected="false">视觉审图</button>
+          <button type="button" class="sm" data-task-tab="clarify" role="tab" aria-selected="false">需求澄清</button>
+        </div>
+        <div id="taskOverrideRow" class="task-override-row" hidden>
+          <label><input id="taskOverrideToggle" type="checkbox" /> 单独配置该任务 API（取消则跟随主建模）</label>
+        </div>
         <div class="field">
           <label for="providerSelect">服务商</label>
           <select id="providerSelect"></select>
@@ -325,9 +333,9 @@
           <label for="modelSelect">模型预设</label>
           <select id="modelSelect"></select>
         </div>
-        <div id="customModelField" class="field" hidden>
-          <label for="modelInput">模型 ID</label>
-          <input id="modelInput" autocomplete="off" spellcheck="false" placeholder="输入服务商提供的模型 ID" />
+        <div id="customModelField" class="field">
+          <label for="modelInput">模型 ID（可直接手输最新名称）</label>
+          <input id="modelInput" autocomplete="off" spellcheck="false" placeholder="输入或选择服务商提供的模型 ID" />
         </div>
         <div class="field">
           <label for="apiKeyInput">API Key</label>
@@ -345,9 +353,10 @@
       </div>
       <div class="modal-foot">
         <button id="testModelBtn">测试连接</button>
+        <span style="font-size:11px; color:var(--muted);">配置自动保存到本地</span>
         <div style="display:flex; gap:8px;">
           <button id="cancelModelBtn">取消</button>
-          <button id="applyModelBtn" class="primary">应用模型</button>
+          <button id="applyModelBtn" class="primary">应用并保存</button>
         </div>
       </div>
     </div>

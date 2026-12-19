@@ -5,7 +5,15 @@ import pytest
 
 from cadagent import providers
 from cadagent.config import Settings, load_settings
-from cadagent.llm import CodexCLIClient, LLMError, MockLLM, OpenAICompatClient, build_llm, parse_json
+from cadagent.llm import (
+    CodexCLIClient,
+    LLMError,
+    MockLLM,
+    OpenAICompatClient,
+    build_llm,
+    is_vision_configured,
+    parse_json,
+)
 
 
 def test_unknown_provider_falls_back_to_custom():
@@ -140,3 +148,75 @@ def test_explicit_base_url_survives_provider_switch():
     )
     assert settings.using_mock is False
     assert settings.base_url == "http://10.0.0.5:8000/v1"
+
+
+def test_gemini_provider_preset_enables_vision():
+    preset = providers.get_provider("gemini")
+    assert preset.key == "gemini"
+    assert "generativelanguage.googleapis.com" in preset.base_url
+    assert preset.api_key_env == "GEMINI_API_KEY"
+    settings = Settings(api_keys={"GEMINI_API_KEY": "gem-test-key"}).with_model(provider="gemini")
+    assert settings.using_mock is False
+    assert is_vision_configured(settings) is True
+
+
+def test_per_task_api_config_persists_across_reload(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from cadagent import server
+    from cadagent.config import load_settings
+
+    runs_dir = tmp_path / "runs"
+    cfg_file = tmp_path / "api_config.json"
+    monkeypatch.setenv("CADAGENT_RUNS_DIR", str(runs_dir))
+    monkeypatch.setenv("CADAGENT_API_CONFIG_FILE", str(cfg_file))
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+
+    test_settings = Settings(provider="mock", runs_dir=runs_dir)
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    monkeypatch.setattr(server, "SESSIONS", {})
+
+    client = TestClient(server.app)
+    res = client.post(
+        "/api/model/apply",
+        json={
+            "provider": "deepseek",
+            "model": "deepseek-reasoner",
+            "api_key": "ds-saved-key",
+            "base_url": "https://api.deepseek.com",
+            "temperature": 0.3,
+            "vision": {
+                "enabled": True,
+                "provider": "gemini",
+                "model": "gemini-3.8-flash",
+                "api_key": "gem-saved-key",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            },
+            "clarify": {
+                "enabled": True,
+                "provider": "deepseek",
+                "model": "deepseek-chat",
+                "api_key": "ds-clarify-key",
+                "base_url": "https://api.deepseek.com",
+            },
+        },
+    )
+    assert res.status_code == 200, res.text
+    payload = res.json()
+    assert payload["vision_enabled"] is True
+    assert payload["tasks"]["vision"]["model"] == "gemini-3.8-flash"
+    assert payload["tasks"]["clarify"]["model"] == "deepseek-chat"
+    assert cfg_file.is_file()
+
+    reloaded = load_settings()
+    assert reloaded.provider == "deepseek"
+    assert reloaded.model == "deepseek-reasoner"
+    assert reloaded.api_key == "ds-saved-key"
+    assert reloaded.vision_provider == "gemini"
+    assert reloaded.vision_model == "gemini-3.8-flash"
+    assert reloaded.vision_api_key == "gem-saved-key"
+    assert is_vision_configured(reloaded) is True
+    assert reloaded.for_task("clarify").model == "deepseek-chat"
+    assert reloaded.for_task("vision").model == "gemini-3.8-flash"

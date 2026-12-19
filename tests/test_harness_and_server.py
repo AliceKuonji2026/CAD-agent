@@ -712,3 +712,246 @@ def test_server_config_and_progress_fields(tmp_path, monkeypatch):
     sid = client.post("/api/session").json()["session_id"]
     prog = client.get(f"/api/session/{sid}/progress").json()
     assert set(prog.keys()) >= {"operation_id", "stage", "elapsed_ms", "thinking", "stream_chars", "trace"}
+
+
+def test_check_assembly_interference_detects_collision():
+    import simplecadapi as scad
+    from cadagent.sca_workspace import check_assembly_interference
+
+    a = scad.make_box_rsolid(20.0, 20.0, 10.0, bottom_face_center=(0.0, 0.0, 0.0))
+    b_hit = scad.make_box_rsolid(20.0, 20.0, 10.0, bottom_face_center=(10.0, 0.0, 0.0))
+    b_clear = scad.make_box_rsolid(20.0, 20.0, 10.0, bottom_face_center=(25.0, 0.0, 0.0))
+
+    hits = check_assembly_interference(
+        [{"id": "a", "name": "A", "solid": a}, {"id": "b", "name": "B", "solid": b_hit}]
+    )
+    assert len(hits) == 1
+    assert hits[0]["volume_mm3"] > 900.0
+    assert hits[0]["severe"] is True
+
+    clear = check_assembly_interference(
+        [{"id": "a", "name": "A", "solid": a}, {"id": "b", "name": "B", "solid": b_clear}]
+    )
+    assert clear == []
+
+
+def test_marimo_workspace_harness_end_to_end_and_cached_param_edit(tmp_path):
+    from cadagent.llm import LLMClient, LLMResult
+    from cadagent.schemas import AgentStatus
+
+    base_nb = """# /// script
+# requires-python = ">=3.10"
+# dependencies = ["simplecadapi"]
+#
+# [tool.simplecadapi]
+# id = "base"
+# revision = "1.0.0"
+# ///
+import marimo
+__generated_with = "0.26.0"
+app = marimo.App()
+
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+
+@app.cell
+def _():
+    W = 50.0
+    return (W,)
+
+@app.cell
+def _():
+    H = 10.0
+    return (H,)
+
+@app.cell
+def _(scad, W, H):
+    sol = scad.make_box_rsolid(W, 30.0, H, bottom_face_center=(0.0, 0.0, 0.0))
+    part = scad.set_body_appearance_rpart(
+        scad.make_part_rpart("base", sol, name="底座"),
+        color=(0.35, 0.42, 0.50),
+        name="底座",
+    )
+    return (part,)
+
+if __name__ == "__main__":
+    app.run()
+"""
+    boss_nb = """# /// script
+# requires-python = ">=3.10"
+# dependencies = ["simplecadapi"]
+#
+# [tool.simplecadapi]
+# id = "boss"
+# revision = "1.0.0"
+# ///
+import marimo
+__generated_with = "0.26.0"
+app = marimo.App()
+
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+
+@app.cell
+def _():
+    base_h = 10.0
+    return (base_h,)
+
+@app.cell
+def _(scad, base_h):
+    boss_sol = scad.make_cylinder_rsolid(6.0, 8.0, bottom_face_center=(0.0, 0.0, base_h))
+    boss = scad.set_body_appearance_rpart(
+        scad.make_part_rpart("boss", boss_sol, name="凸台"),
+        color=(0.88, 0.45, 0.18),
+        name="凸台",
+    )
+    return (boss,)
+
+if __name__ == "__main__":
+    app.run()
+"""
+    asm_nb = """# /// script
+# requires-python = ">=3.10"
+# dependencies = ["simplecadapi"]
+#
+# [tool.simplecadapi]
+# id = "demo_asm"
+# revision = "1.0.0"
+# ///
+import marimo
+__generated_with = "0.26.0"
+app = marimo.App()
+
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+
+@app.cell
+def _():
+    base_w = 50.0
+    return (base_w,)
+
+@app.cell
+def _():
+    base_h = 10.0
+    return (base_h,)
+
+@app.cell
+def _(scad, base_w, base_h):
+    base = scad.use("base_part.py", W=base_w, H=base_h)
+    boss = scad.use("boss_part.py", base_h=base_h)
+    asm = scad.make_assembly_rassembly("demo_asm", name="双件装配体")
+    asm = scad.add_component_rassembly(asm, base, "base", scad.identity_placement_rplacement(), name="底座")
+    asm = scad.add_component_rassembly(asm, boss, "boss", scad.identity_placement_rplacement(), name="凸台")
+    return (asm,)
+
+if __name__ == "__main__":
+    app.run()
+"""
+    actions = [
+        {"action": "write_file", "path": "base_part.py", "content": base_nb},
+        {"action": "run_notebook", "path": "base_part.py", "overrides": {}},
+        {"action": "write_file", "path": "boss_part.py", "content": boss_nb},
+        {"action": "run_notebook", "path": "boss_part.py", "overrides": {}},
+        {"action": "write_file", "path": "demo_asm.py", "content": asm_nb},
+        {"action": "run_notebook", "path": "demo_asm.py", "overrides": {}},
+        {
+            "action": "submit_workspace",
+            "entry": "demo_asm.py",
+            "part": "demo_asm",
+            "summary": "多文件 Marimo 工作区双件装配体",
+            "params": {"base_w": 50.0, "base_h": 10.0},
+            "checks": [
+                {"id": "solid_valid", "kind": "geometry", "expected": True},
+                {"id": "volume_positive", "kind": "geometry", "expected": True},
+            ],
+            "assumptions": ["单位 mm"],
+        },
+    ]
+
+    class ScriptedWorkspaceLLM(LLMClient):
+        def __init__(self):
+            self.idx = 0
+
+        def complete(self, messages, *, task, context=None, temperature=0.2):
+            if task == "clarify":
+                return LLMResult(
+                    text=json.dumps(
+                        {
+                            "updates": {
+                                "part_type": {
+                                    "value": "demo_asm",
+                                    "source": "user",
+                                    "status": "confirmed",
+                                }
+                            },
+                            "questions": [],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model="scripted-ws",
+                    latency_ms=1,
+                )
+            payload = actions[self.idx]
+            self.idx += 1
+            return LLMResult(text=json.dumps(payload, ensure_ascii=False), model="scripted-ws", latency_ms=1)
+
+    settings = Settings(provider="deepseek", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT)
+    session = AgentSession(settings=settings, llm=ScriptedWorkspaceLLM())
+    res1 = session.handle("做一个双件工作区装配体")
+    assert res1.status == AgentStatus.MODEL_READY, res1.message
+    v1_dir = session.session_dir / "v1"
+    assert (v1_dir / "model.scadpkg").is_file() and (v1_dir / "model.scadpkg").stat().st_size > 0
+    assert (v1_dir / "model.step").is_file()
+    assert "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING" in (v1_dir / "model.step").read_text(encoding="utf-8", errors="ignore")[:2000]
+    assert (v1_dir / "model.stl").is_file()
+    assert (v1_dir / "views_4panel.png").is_file()
+    metrics1 = json.loads((v1_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics1["step_schema"] == "AP242DIS"
+    assert metrics1["assembly_diagnostics"]["interference_pairs"] == []
+
+    # Cached parametric edit via apply_params
+    res2 = session.apply_params({"base_w": 80.0})
+    assert res2.status == AgentStatus.MODEL_READY, res2.message
+    v2_dir = session.session_dir / "v2"
+    metrics2 = json.loads((v2_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics2["volume"] > metrics1["volume"] + 8000.0
+
+
+def test_server_serves_scadpkg_and_workspace_files(tmp_path, monkeypatch):
+    from cadagent.sca_workspace import write_workspace_file
+
+    test_settings = Settings(
+        provider="mock",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    monkeypatch.setattr(server, "SESSIONS", {})
+
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    client.post(f"/api/session/{sid}/chat", json={"message": "做个正常大小的手机支架"})
+
+    session = server.SESSIONS[sid]
+    v1_dir = session.session_dir / "v1"
+    (v1_dir / "model.scadpkg").write_bytes(b"SCADPKG-TEST")
+    write_workspace_file(
+        session.session_dir / "workspace",
+        "part_a.py",
+        "import simplecadapi as scad\n",
+    )
+
+    snap = client.get(f"/api/session/{sid}").json()
+    assert snap["artifacts"]["scadpkg"] == f"/api/session/{sid}/artifact/v1/model.scadpkg"
+    assert any(item["path"] == "part_a.py" for item in snap["workspace_files"])
+    dl = client.get(snap["artifacts"]["scadpkg"])
+    assert dl.status_code == 200
+    assert dl.content == b"SCADPKG-TEST"
+

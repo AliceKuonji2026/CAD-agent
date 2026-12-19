@@ -15,8 +15,14 @@ from typing import Any, Callable
 
 from .sandbox import execute
 from .sca_docs import _DOCS_DIRS, list_catalog_ops, read_skill_page
+from .sca_workspace import (
+    list_workspace_files,
+    read_workspace_file,
+    run_workspace_notebook,
+    write_workspace_file,
+)
 
-MAX_HARNESS_STEPS = 8
+MAX_HARNESS_STEPS = 24
 
 
 def read_full_api_docs(names: list[str], *, max_chars: int = 9000) -> str:
@@ -80,6 +86,25 @@ def run_probe(
     }
 
 
+def _diagnostic_hint_from_stderr(err_text: str) -> str:
+    err_low = (err_text or "").lower()
+    if "get_faces" in err_low or "get_edges" in err_low or "get_wires" in err_low:
+        return "\n提示（Rule R6）：复数 getter（get_faces/get_edges/get_wires）不支持无参调用，请改用 ql.faces().resolve(shape) / ql.edges().resolve(shape)。"
+    if "translate_rsolid" in err_low or "rotate_rsolid" in err_low:
+        return "\n提示：请使用 scad.translate_shape / scad.rotate_shape。"
+    if "'float' object has no attribute" in err_low or "has no attribute 'probe_summary'" in err_low:
+        return "\n提示：变量名 H 被高度数值覆盖了，请改用 cad_helpers.probe_summary(RESULT) 或 cad_helpers.safe_fillet(...)。"
+    if "make_interpolated_spline_rwire" in err_low and "typeerror" in err_low:
+        return "\n提示：make_interpolated_spline_rwire 仅接受关键字参数 points=... 和 periodic=True/False（不是 closed=True）。"
+    if "override them together" in err_low or "also defines" in err_low:
+        return "\n提示（Marimo Cell）：请把每个可调参数单独放在各自的 @app.cell 中，以便独立覆盖与缓存。"
+    if "tool.simplecadapi" in err_low or "notebookconfigerror" in err_low:
+        return '\n提示（SimpleCAD Header）：Marimo 笔记本顶部必须包含 PEP 723 脚本头 `# /// script` + `# [tool.simplecadapi]`（允许键：id, revision, kind, tolerance_profile, inputs）。'
+    if "productnotfounderror" in err_low or "is not a product" in err_low:
+        return '\n提示（SimpleCAD Product）：笔记本中必须有且仅有一个未被其他 cell 消费的顶层 `Part` 或 `Assembly`，且其 `part_id`/`assembly_id` 必须与脚本头 `[tool.simplecadapi] id` 完全一致！'
+    return ""
+
+
 def run_sca_harness(
     *,
     llm_complete: Callable[[list[dict[str, str]]], tuple[dict[str, Any], dict[str, Any]]],
@@ -87,20 +112,29 @@ def run_sca_harness(
     probe_root: Path,
     project_root: Path,
     timeout_s: int,
+    workspace_dir: Path | None = None,
     on_trace: Callable[[dict[str, Any]], None] | None = None,
     on_stage: Callable[[str | None], None] | None = None,
     require_probe: bool = False,
 ) -> dict[str, Any]:
-    """Execute up to ``MAX_HARNESS_STEPS`` of doc-read / probe before model submission.
+    """Execute up to ``MAX_HARNESS_STEPS`` of doc-read / workspace / probe before model submission.
 
     ``llm_complete(messages)`` must return ``(parsed_json_dict, meta_dict)``.
     If ``require_probe`` is True on a complex request and step 1 attempts to skip
-    directly to final submission without probing, hold submission once so the
-    agent runs a ``probe`` verification first (teacher Role 3/4 Verify-First).
+    directly to final submission without probing or running a notebook, hold
+    submission once so the agent verifies first (teacher Role 3/4 Verify-First).
     """
     messages = list(initial_messages)
     probe_idx = 0
+    notebook_runs = 0
     probe_nudged = False
+    last_written_files: dict[str, str] = {}
+    last_good_notebook: tuple[str, str] | None = None
+
+    def _deadline_note(cur_step: int) -> str:
+        if cur_step >= MAX_HARNESS_STEPS - 2:
+            return f"\n【步数预警】当前已是第 {cur_step}/{MAX_HARNESS_STEPS} 步，请下一步立即调用 submit_workspace 或 submit_model 提交最终模型！"
+        return ""
 
     for step in range(1, MAX_HARNESS_STEPS + 1):
         if on_stage:
@@ -132,7 +166,7 @@ def run_sca_harness(
                 {
                     "role": "user",
                     "content": (
-                        "以下是请求的 SimpleCADAPI 官方文档（Rule R13），请据此继续探针或直接提交最终模型 JSON：\n\n"
+                        "以下是请求的 SimpleCADAPI 官方文档（Rule R13），请据此继续探针、编写工作区模块或提交最终模型 JSON：\n\n"
                         + docs_text
                     ),
                 }
@@ -162,7 +196,188 @@ def run_sca_harness(
                     "content": (
                         "SimpleCADAPI 实时操作目录（`sca ops`）：\n\n"
                         + ops_text
-                        + "\n\n如需详细参数说明请调用 read_doc，或直接执行 probe / 提交最终模型 JSON。"
+                        + "\n\n如需详细参数说明请调用 read_doc，或继续 write_file / run_notebook / probe / 提交最终模型。"
+                    ),
+                }
+            )
+            continue
+
+        if action == "write_file":
+            if on_stage:
+                on_stage("write_file")
+            rel_path = str(payload.get("path") or "").strip()
+            content = str(payload.get("content") or "")
+            ok = True
+            try:
+                if workspace_dir is None:
+                    raise ValueError("workspace_dir is not configured")
+                if rel_path in last_written_files and last_written_files[rel_path] == content:
+                    ok = False
+                    reply = (
+                        f"警告：`{rel_path}` 的内容与上次写入完全相同，未产生任何修改！请勿重复写入相同文件。"
+                        "如果需要修改几何/装配位置，请实际更改代码（例如调整 Placement 坐标或零件尺寸）；"
+                        "如果各模块已就绪，请调用 run_notebook 验证或 submit_workspace 提交。"
+                    )
+                    detail = f"{rel_path} (duplicate)"
+                else:
+                    res = write_workspace_file(workspace_dir, rel_path, content)
+                    last_written_files[rel_path] = content
+                    reply = (
+                        "工作区文件已写入：\n"
+                        + json.dumps(res, ensure_ascii=False, indent=2)
+                        + "\n请继续 write_file 其他模块，或调用 run_notebook 验证该模块。"
+                    )
+                    detail = f"{res['path']} ({res['bytes']}B)"
+            except Exception as exc:
+                ok = False
+                reply = f"写入工作区文件失败（{rel_path}）：{exc}\n请修正后重新 write_file。"
+                detail = f"{rel_path}: {exc}"
+            if on_trace:
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "write_file",
+                        "detail": detail,
+                        "ok": ok,
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            messages.append({"role": "user", "content": reply + _deadline_note(step)})
+            continue
+
+        if action == "read_file":
+            if on_stage:
+                on_stage("read_file")
+            rel_path = str(payload.get("path") or "").strip()
+            ok = True
+            try:
+                if workspace_dir is None:
+                    raise ValueError("workspace_dir is not configured")
+                text = read_workspace_file(workspace_dir, rel_path)
+                reply = f"文件 `{rel_path}` 内容：\n\n```python\n{text}\n```"
+                detail = rel_path
+            except Exception as exc:
+                ok = False
+                reply = f"读取工作区文件失败（{rel_path}）：{exc}"
+                detail = f"{rel_path}: {exc}"
+            if on_trace:
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "read_file",
+                        "detail": detail,
+                        "ok": ok,
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            messages.append({"role": "user", "content": reply + _deadline_note(step)})
+            continue
+
+        if action == "list_files":
+            if on_stage:
+                on_stage("list_files")
+            files = list_workspace_files(workspace_dir) if workspace_dir is not None else []
+            if on_trace:
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "list_files",
+                        "detail": f"{len(files)} files",
+                        "ok": True,
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "当前工作区文件列表：\n" + json.dumps(files, ensure_ascii=False, indent=2),
+                }
+            )
+            continue
+
+        if action == "run_notebook":
+            if on_stage:
+                on_stage("run_notebook")
+            notebook_runs += 1
+            rel_path = str(payload.get("path") or "").strip()
+            overrides = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else {}
+            through = payload.get("through")
+            if workspace_dir is None:
+                nb_res: dict[str, Any] = {
+                    "returncode": -1,
+                    "duration_ms": 0,
+                    "entry": rel_path,
+                    "product_kind": "None",
+                    "cells": [],
+                    "params": {},
+                    "summary": {},
+                    "interference_pairs": [],
+                    "stdout": "",
+                    "stderr": "workspace_dir is not configured",
+                }
+            else:
+                nb_res = run_workspace_notebook(
+                    workspace_dir,
+                    rel_path,
+                    overrides=overrides,
+                    through=int(through) if isinstance(through, int) else None,
+                    cache=True,
+                    timeout_s=timeout_s,
+                    project_root=project_root,
+                )
+            ok = nb_res["returncode"] == 0 and nb_res["product_kind"] != "None"
+            if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
+                if (
+                    last_good_notebook is None
+                    or nb_res["product_kind"] == "Assembly"
+                    or last_good_notebook[1] != "Assembly"
+                ):
+                    last_good_notebook = (rel_path, nb_res["product_kind"])
+            if on_trace:
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "run_notebook",
+                        "detail": f"{rel_path} -> {nb_res['product_kind']} rc={nb_res['returncode']} ({nb_res['duration_ms']}ms)",
+                        "ok": ok,
+                        "stdout": nb_res["stdout"][:400],
+                        "stderr": nb_res["stderr"][:400],
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            hint = ""
+            if nb_res["returncode"] != 0:
+                hint = _diagnostic_hint_from_stderr(nb_res["stderr"])
+            else:
+                floating = (nb_res.get("summary") or {}).get("floating_parts") or []
+                severe_hits = [
+                    p for p in (nb_res.get("interference_pairs") or []) if p.get("severe")
+                ]
+                if floating:
+                    hint += "\n警告：检测到悬浮孤立部件（floating_parts 非空），请检查定位/配合坐标！"
+                if severe_hits:
+                    hint += (
+                        "\n警告：检测到严重实体体积干涉（interference_pairs）："
+                        + json.dumps(severe_hits, ensure_ascii=False)
+                        + "，请调整零件间距或切除避让槽！"
+                    )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Notebook 运行结果（含 Cell 缓存状态、分件包围盒与干涉检测）：\n"
+                        + json.dumps(nb_res, ensure_ascii=False, indent=2)
+                        + hint
+                        + "\n若所有零件与总成验证通过，请调用 submit_workspace 提交；若有问题请用 write_file 修正对应模块后再 run_notebook。"
+                        + _deadline_note(step)
                     ),
                 }
             )
@@ -197,15 +412,7 @@ def run_sca_harness(
             messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
             diagnostic_hint = ""
             if probe_res["returncode"] != 0:
-                err_low = probe_res["stderr"].lower()
-                if "get_faces" in err_low or "get_edges" in err_low or "get_wires" in err_low:
-                    diagnostic_hint = "\n提示（Rule R6）：复数 getter（get_faces/get_edges/get_wires）不支持无参调用，请改用 ql.faces().resolve(shape) / ql.edges().resolve(shape)。"
-                elif "translate_rsolid" in err_low or "rotate_rsolid" in err_low:
-                    diagnostic_hint = "\n提示：请使用 scad.translate_shape / scad.rotate_shape。"
-                elif "'float' object has no attribute" in err_low or "has no attribute 'probe_summary'" in err_low:
-                    diagnostic_hint = "\n提示：变量名 H 被高度数值覆盖了，请改用 cad_helpers.probe_summary(RESULT) 或 cad_helpers.safe_fillet(...)。"
-                elif "make_interpolated_spline_rwire" in err_low and "typeerror" in err_low:
-                    diagnostic_hint = "\n提示：make_interpolated_spline_rwire 仅接受关键字参数 points=... 和 periodic=True/False（不是 closed=True）。"
+                diagnostic_hint = _diagnostic_hint_from_stderr(probe_res["stderr"])
             elif "'floating_parts': [{" in probe_res["stdout"] or '"floating_parts": [{' in probe_res["stdout"]:
                 diagnostic_hint = "\n警告：cad_helpers.probe_summary 检测到存在悬浮孤立部件（floating_parts 非空），请检查定位坐标后再提交最终模型！"
             messages.append(
@@ -216,13 +423,93 @@ def run_sca_harness(
                         + json.dumps(probe_res, ensure_ascii=False, indent=2)
                         + diagnostic_hint
                         + "\n请根据探针结果修正或提交最终模型 JSON（不要再重复相同探针）。"
+                        + _deadline_note(step)
                     ),
                 }
             )
             continue
 
+        if action == "submit_workspace":
+            entry = str(payload.get("entry") or "").strip()
+            if workspace_dir is None or not entry or not (workspace_dir / entry).is_file():
+                avail = [f["path"] for f in list_workspace_files(workspace_dir)] if workspace_dir else []
+                messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"工作区入口文件 `{entry}` 不存在（当前文件：{avail}）。"
+                            "请先用 write_file 写入入口 Notebook 再调用 submit_workspace。"
+                        ),
+                    }
+                )
+                continue
+            if require_probe and (probe_idx + notebook_runs) == 0 and not probe_nudged:
+                probe_nudged = True
+                if on_stage:
+                    on_stage("verify_gate")
+                if on_trace:
+                    on_trace(
+                        {
+                            "step": step,
+                            "action": "verify_gate",
+                            "detail": "复杂装配任务要求先运行 run_notebook 校验入口装配体",
+                            "ok": True,
+                            "latency_ms": int((time.perf_counter() - started) * 1000),
+                            "model": meta.get("model", ""),
+                        }
+                    )
+                messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"规范检查（Role 3/4 Verify-First）：在提交前，请先执行 "
+                            f"{{\"action\": \"run_notebook\", \"path\": {entry!r}}} "
+                            "验证入口装配体的有效体积、悬浮部件与实体验证无误后再提交 submit_workspace。"
+                        ),
+                    }
+                )
+                continue
+            if on_stage:
+                on_stage("submit_workspace")
+            ws_plan = {
+                "part": payload.get("part") or Path(entry).stem,
+                "summary": payload.get("summary") or f"SimpleCADAPI 多文件工作区：{entry}",
+                "params": payload.get("params") if isinstance(payload.get("params"), dict) else {},
+                "features": [
+                    {
+                        "id": "sca_notebook",
+                        "op": "sca_notebook",
+                        "args": {
+                            "entry": entry,
+                            "workspace": str(workspace_dir.resolve()),
+                        },
+                        "note": f"SimpleCADAPI Marimo 工作区入口 ({entry})",
+                    }
+                ],
+                "checks": payload.get("checks")
+                or [
+                    {"id": "solid_valid", "kind": "geometry", "expected": True},
+                    {"id": "volume_positive", "kind": "geometry", "expected": True},
+                ],
+                "assumptions": payload.get("assumptions") or [],
+            }
+            if on_trace:
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "submit_workspace",
+                        "detail": f"{ws_plan['part']} ({entry})",
+                        "ok": True,
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            return ws_plan
+
         # Enforce teacher's Verify-First gate on complex tasks when requested
-        if require_probe and probe_idx == 0 and not probe_nudged:
+        if require_probe and (probe_idx + notebook_runs) == 0 and not probe_nudged:
             probe_nudged = True
             if on_stage:
                 on_stage("verify_gate")
@@ -231,7 +518,7 @@ def run_sca_harness(
                     {
                         "step": step,
                         "action": "verify_gate",
-                        "detail": "复杂任务要求先执行至少一次 probe 校验",
+                        "detail": "复杂任务要求先执行至少一次 probe 或 run_notebook 校验",
                         "ok": True,
                         "latency_ms": int((time.perf_counter() - started) * 1000),
                         "model": meta.get("model", ""),
@@ -243,9 +530,10 @@ def run_sca_harness(
                     "role": "user",
                     "content": (
                         "规范检查（Role 3/4 Verify-First）：这是一个复杂结构或装配体任务。"
-                        "在提交最终模型前，请先返回一个 {\"action\": \"probe\", \"params\": {...}, \"code\": \"...\"} "
+                        "在提交最终模型前，请先使用 write_file + run_notebook 验证或返回一个 "
+                        "{\"action\": \"probe\", \"params\": {...}, \"code\": \"...\"} "
                         "试算关键特征/装配代码并调用 cad_helpers.probe_summary(RESULT) 验证有效体积、分件包围盒、前后轴向一致性与是否存在悬浮孤立部件，"
-                        "确认探针输出全部正常后再提交最终模型 JSON。"
+                        "确认输出全部正常后再提交最终模型。"
                     ),
                 }
             )
@@ -266,5 +554,42 @@ def run_sca_harness(
                 }
             )
         return payload
+
+    if workspace_dir is not None and last_good_notebook is not None:
+        entry, _ = last_good_notebook
+        if (workspace_dir / entry).is_file():
+            ws_plan = {
+                "part": Path(entry).stem,
+                "summary": f"SimpleCADAPI 多文件工作区：{entry}",
+                "params": {},
+                "features": [
+                    {
+                        "id": "sca_notebook",
+                        "op": "sca_notebook",
+                        "args": {
+                            "entry": entry,
+                            "workspace": str(workspace_dir.resolve()),
+                        },
+                        "note": f"SimpleCADAPI Marimo 工作区入口 ({entry})",
+                    }
+                ],
+                "checks": [
+                    {"id": "solid_valid", "kind": "geometry", "expected": True},
+                    {"id": "volume_positive", "kind": "geometry", "expected": True},
+                ],
+                "assumptions": [],
+            }
+            if on_trace:
+                on_trace(
+                    {
+                        "step": MAX_HARNESS_STEPS,
+                        "action": "submit_workspace",
+                        "detail": f"{Path(entry).stem} ({entry}) [auto-submit]",
+                        "ok": True,
+                        "latency_ms": 0,
+                        "model": "",
+                    }
+                )
+            return ws_plan
 
     raise ValueError(f"Agent Harness 超过最大工具步数（{MAX_HARNESS_STEPS} 步）仍未提交最终模型。")

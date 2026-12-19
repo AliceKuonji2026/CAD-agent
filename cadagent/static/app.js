@@ -516,6 +516,11 @@ const progressLabels = {
   verify_gate: '正在执行复杂模型探针门禁…',
   read_doc: '正在查阅 SimpleCADAPI 文档…',
   list_ops: '正在查询 SimpleCADAPI 操作目录…',
+  write_file: '正在编写零件 Notebook 模块…',
+  read_file: '正在读取工作区模块…',
+  list_files: '正在扫描工作区目录…',
+  run_notebook: '正在运行 Notebook 单元测试（含缓存）…',
+  submit_workspace: '正在封装产品包与装配体…',
   probe: '正在执行探针试算…',
   modify_params: '正在应用参数…',
   build: '正在生成几何模型…',
@@ -532,6 +537,11 @@ const stepLabels = {
   verify_gate: 'Verify-First 门禁',
   read_doc: '查阅文档',
   list_ops: '查询目录',
+  write_file: '写入模块',
+  read_file: '读取模块',
+  list_files: '扫描工作区',
+  run_notebook: '运行 Notebook',
+  submit_workspace: '提交工作区',
   probe: '几何探针',
   submit_model: '提交方案',
   build: '内核编译',
@@ -658,6 +668,9 @@ function finalizeProgressCard(card, snap, failed, errMsg = '') {
   const artBox = card.querySelector('.artifact-cards');
   if (artBox && !failed && snap?.status === 'model_ready') {
     const items = [];
+    if (snap.artifacts?.scadpkg) {
+      items.push(`<a class="artifact-card" href="${escapeHtml(snap.artifacts.scadpkg)}" download="model.scadpkg"><span><strong>model.scadpkg</strong><small>SimpleCAD 产品包</small></span><span class="artifact-dl">下载</span></a>`);
+    }
     if (snap.artifacts?.step) {
       items.push(`<a class="artifact-card" href="${escapeHtml(snap.artifacts.step)}" download="model.step"><span><strong>model.step</strong><small>AP242 装配体 STEP</small></span><span class="artifact-dl">下载</span></a>`);
     }

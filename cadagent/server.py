@@ -31,6 +31,7 @@ from .orchestrator import (
     extract_model_parts,
 )
 from .schemas import AgentResponse, AgentStatus
+from .sca_workspace import list_workspace_files
 from .studio_versions import StudioSession, context_path, latest_version, select_version
 
 _DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -233,6 +234,9 @@ def _session_snapshot(
         model_py = (vdir / "model.py").read_text(encoding="utf-8", errors="replace")
 
     artifacts_urls = {
+        "scadpkg": f"/api/session/{sid}/artifact/v{ver}/model.scadpkg"
+        if vdir and (vdir / "model.scadpkg").exists()
+        else None,
         "step": f"/api/session/{sid}/artifact/v{ver}/model.step"
         if vdir and (vdir / "model.step").exists()
         else None,
@@ -274,6 +278,7 @@ def _session_snapshot(
         "plan": session.plan.model_dump(mode="json") if session.plan else None,
         "param_specs": param_specs,
         "parts": parts,
+        "workspace_files": list_workspace_files(session.session_dir / "workspace"),
         "model_url": model_url,
         "prev_model_url": prev_model_url,
         "artifacts": artifacts_urls,
@@ -286,6 +291,8 @@ def _session_snapshot(
             "bbox": metrics.get("bbox"),
             "counts": metrics.get("counts"),
             "constraint_solved": metrics.get("constraint_solved"),
+            "step_schema": metrics.get("step_schema"),
+            "interference_pairs": (metrics.get("assembly_diagnostics") or {}).get("interference_pairs", []),
         }
         if metrics
         else None,
@@ -534,6 +541,7 @@ def get_artifact(session_id: str, ver_dir: str, filepath: str) -> FileResponse:
     if not target.is_file():
         raise HTTPException(status_code=404, detail="artifact not found")
     media_map = {
+        ".scadpkg": "application/octet-stream",
         ".glb": "model/gltf-binary",
         ".stl": "model/stl",
         ".step": "application/step",

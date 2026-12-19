@@ -260,7 +260,7 @@ def _normalize_export_target(
         entries = _extract_assembly_items(shape)
     elif isinstance(shape, sca.Part):
         body = shape.body
-        sol = body.solid
+        sol = getattr(body, "solid", body)
         entries = [
             {
                 "id": str(shape.part_id or "part"),
@@ -280,7 +280,7 @@ def _normalize_export_target(
                     {
                         "id": pid,
                         "name": val.name or pid,
-                        "solid": val.body.solid,
+                        "solid": getattr(val.body, "solid", val.body),
                         "color": _part_color(val),
                     }
                 )
@@ -297,7 +297,7 @@ def _normalize_export_target(
                         {
                             "id": str(pid),
                             "name": pshape.name or str(pid),
-                            "solid": pshape.body.solid,
+                            "solid": getattr(pshape.body, "solid", pshape.body),
                             "color": _part_color(pshape),
                         }
                     )

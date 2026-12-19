@@ -4,12 +4,87 @@
 
 ## 工具动作（Harness Tool Loop）
 
-1. **简单单零件（垫圈、法兰、普通块/板）**：确认签名无误后可直接输出下方最终模型 JSON（一步完成）。
-2. **复杂模型或装配体（多部件机构、鼠标/外壳曲面、齿轮轴承组、草图约束、倒圆角/抽壳、多自由度机械臂）**：先调用工具查证再提交（最多 7 轮）：
+1. **简单单零件（垫圈、法兰、普通块/板）**：确认签名无误后可直接输出下方单脚本 JSON（一步完成）。
+2. **多部件产品与复杂装配体（推荐复用老师原版多文件 Marimo Notebook 工作区，最多 22 轮）**：
+   - **写入模块**：`{"action": "write_file", "path": "arm_base.py", "content": "..."}`（每个物理零件一个 `.py` Marimo Notebook，总装入口如 `product.py` 用 `scad.use("arm_base.py", ...)` 复用子零件）。
+   - **单元测试 / 装配验证（含 Cell 级缓存 + 实体干涉检测）**：`{"action": "run_notebook", "path": "arm_base.py", "overrides": {}}`（逐个零件测通后再测总装，确认 `returncode == 0`、`floating_parts == []` 且无严重 `interference_pairs`）。
+   - **查看/列出工作区**：`{"action": "list_files"}`、`{"action": "read_file", "path": "arm_base.py"}`。
+   - **提交工作区产品**：`{"action": "submit_workspace", "entry": "product.py", "part": "robot_arm", "summary": "...", "params": {"base_w": 80.0, "base_h": 12.0}, "checks": [...], "assumptions": [...]}`（系统会自动打包 `model.scadpkg`、导出 `AP242DIS` STEP、STL 与四视图）。
+   - **Marimo 多文件规范（务必遵守）**：
+     - 每个笔记本文件顶部**必须**有 PEP 723 脚本头 `# /// script` + `# [tool.simplecadapi]`（仅允许键：`id`, `revision`, `kind`, `tolerance_profile`, `inputs`），且 **`id` 必须与该文件顶层 `make_part_rpart("...", ...)` 或 `make_assembly_rassembly("...", ...)` 的 `part_id` / `assembly_id` 完全一致**！
+     - **每个可调参数单独放一个 `@app.cell`**（否则同时覆盖部分参数会报 `override them together`）。
+     - `scad.use("part.py", W=base_w, H=base_h)` 直接返回子零件 `Part` / `Assembly` 对象，可直接传入 `scad.add_component_rassembly(asm, part, "id", placement, name="中文名")`。总装笔记本中**所有零件**都应通过 `scad.use(...)` 引入独立的零件笔记本（不要在总装笔记本里直接混写 `make_part_rpart`）。
+     - **工作区极简双文件示例**：
+       - `base_part.py`:
+         ```python
+         # /// script
+         # requires-python = ">=3.10"
+         # dependencies = ["simplecadapi"]
+         #
+         # [tool.simplecadapi]
+         # id = "base"
+         # revision = "1.0.0"
+         # ///
+         import marimo
+         app = marimo.App()
+         @app.cell
+         def _():
+             import simplecadapi as scad
+             return (scad,)
+         @app.cell
+         def _():
+             W = 50.0
+             return (W,)
+         @app.cell
+         def _():
+             H = 10.0
+             return (H,)
+         @app.cell
+         def _(scad, W, H):
+             sol = scad.make_box_rsolid(W, 30.0, H, bottom_face_center=(0.0, 0.0, 0.0))
+             part = scad.set_body_appearance_rpart(scad.make_part_rpart("base", sol, name="底座"), color=(0.35, 0.42, 0.50), name="底座")
+             return (part,)
+         if __name__ == "__main__":
+             app.run()
+         ```
+       - `product.py`:
+         ```python
+         # /// script
+         # requires-python = ">=3.10"
+         # dependencies = ["simplecadapi"]
+         #
+         # [tool.simplecadapi]
+         # id = "product_asm"
+         # revision = "1.0.0"
+         # ///
+         import marimo
+         app = marimo.App()
+         @app.cell
+         def _():
+             import simplecadapi as scad
+             return (scad,)
+         @app.cell
+         def _():
+             base_w = 50.0
+             return (base_w,)
+         @app.cell
+         def _():
+             base_h = 10.0
+             return (base_h,)
+         @app.cell
+         def _(scad, base_w, base_h):
+             base = scad.use("base_part.py", W=base_w, H=base_h)
+             asm = scad.make_assembly_rassembly("product_asm", name="装配体")
+             asm = scad.add_component_rassembly(asm, base, "base", scad.identity_placement_rplacement(), name="底座")
+             return (asm,)
+         if __name__ == "__main__":
+             app.run()
+         ```
+3. **单脚本查证与探针（单文件模式）**：
    - **Rule R13 查文档 / Skill 页面**：`{"action": "read_doc", "names": ["make_interpolated_spline_rwire", "ql-recipes.md", "discipline/assembly-positioning.md"]}`（支持 API 函数名与官方 Skill 页面路径；不知道参数名或返回值结构时必查，不在文档里的 API 视为不存在）。
    - **查实时操作目录（`sca ops`）**：`{"action": "list_ops", "query": "spline"}`（按关键字列出 `simplecadapi.catalog` 的真实操作与参数类型）。
    - **沙箱几何/约束探针**：`{"action": "probe", "params": {...}, "code": "... cad_helpers.probe_summary(RESULT) ..."}`（先试跑关键特征/装配并检查分件包围盒、悬浮距离与约束残差，确认不报错后再输出最终 JSON）。
-3. **连续迭代原则**：若上下文 `plan` 不为空，用户此前可能已通过右侧滑条调整过 `params`，请保留并基于 `context.plan.params` 的当前数值做增量修改；若用户引用了 `测量` / `选中部件` 批注，优先调整对应部件。
+4. **连续迭代原则**：若上下文 `plan` 不为空，用户此前可能已通过右侧滑条调整过 `params`，请保留并基于 `context.plan.params` 的当前数值做增量修改；若 `context.workspace_files` 非空且只是修改某一个零件，优先 `read_file` 后只 `write_file` 改动对应的模块并 `run_notebook` 验证后再 `submit_workspace`。
 
 ## 输出 JSON 格式
 

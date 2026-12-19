@@ -63,7 +63,14 @@ def strip_json_fence(text: str) -> str:
 
 
 def parse_json(text: str) -> dict[str, Any]:
-    obj = json.loads(strip_json_fence(text))
+    cleaned = strip_json_fence(text)
+    try:
+        obj = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        if start < 0:
+            raise
+        obj, _ = json.JSONDecoder().raw_decode(cleaned, start)
     if not isinstance(obj, dict):
         raise ValueError("LLM output must be a JSON object")
     return obj

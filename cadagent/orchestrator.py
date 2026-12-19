@@ -35,6 +35,7 @@ _COMPLEX_REQUEST_RE = re.compile(
 )
 from .sandbox import execute
 from .sca_docs import load_teacher_skill_batch, retrieve_api_docs
+from .sca_workspace import describe_notebook_params, list_workspace_files
 from .schemas import (
     AgentResponse,
     AgentStatus,
@@ -324,6 +325,8 @@ def extract_model_parts(
         return []
 
     is_sca_script = len(plan.features) == 1 and plan.features[0].op == "sca_script"
+    is_sca_notebook = len(plan.features) == 1 and plan.features[0].op == "sca_notebook"
+    is_sca_like = is_sca_script or is_sca_notebook
     sca_code = str(plan.features[0].args.get("code", "")) if is_sca_script else ""
 
     independent_parts = (metrics or {}).get("parts") or []
@@ -337,7 +340,7 @@ def extract_model_parts(
         params = (
             (_sca_part_params(sca_code, pid) or _sca_part_params(sca_code, base_pid))
             if is_sca_script
-            else subtree_params(pid)
+            else ([] if is_sca_notebook else subtree_params(pid))
         ) or list(numeric_params)
         display_name = str(pinfo.get("name") or pid)
         rows.append(
@@ -345,7 +348,7 @@ def extract_model_parts(
                 "id": pid,
                 "name": display_name,
                 "kind": "独立部件",
-                "op": "sca_part" if is_sca_script else (feat.op if feat else "solid"),
+                "op": "sca_part" if is_sca_like else (feat.op if feat else "solid"),
                 "note": (feat.note if feat and feat.note else display_name)
                 + (f" (V={pinfo['volume']:.0f})" if isinstance(pinfo.get("volume"), (int, float)) else ""),
                 "params": params,
@@ -515,7 +518,7 @@ class AgentSession:
         if meta_path.is_file():
             provider = json.loads(meta_path.read_text(encoding="utf-8")).get("versions", {}).get("llm_provider", "")
         legacy_builder = bool(self.plan and self.plan.part in KNOWN_PARTS
-            and not any(feature.op == "sca_script" for feature in self.plan.features)
+            and not any(feature.op in {"sca_script", "sca_notebook"} for feature in self.plan.features)
             and (provider == "mock" or any(feature.op not in GENERIC_OPS for feature in self.plan.features)))
         self._uses_builder = saved.get("uses_builder", legacy_builder)
 
@@ -709,7 +712,7 @@ class AgentSession:
             or (
                 self.plan.features
                 and (
-                    self.plan.features[0].op == "sca_script"
+                    self.plan.features[0].op in {"sca_script", "sca_notebook"}
                     or all(f.op in GENERIC_OPS for f in self.plan.features)
                 )
             )
@@ -1174,12 +1177,13 @@ class AgentSession:
             part = self._part_type()
 
         has_sca_script = len(plan.features) == 1 and plan.features[0].op == "sca_script"
+        has_sca_notebook = len(plan.features) == 1 and plan.features[0].op == "sca_notebook"
         has_generic_graph = bool(plan.features) and all(
             feature.op in GENERIC_OPS for feature in plan.features
         )
         is_mock = isinstance(self.llm, MockLLM)
 
-        if has_sca_script or part not in KNOWN_PARTS or (
+        if has_sca_script or has_sca_notebook or part not in KNOWN_PARTS or (
             has_generic_graph and not is_mock
         ):
             self._uses_builder = False
@@ -1332,7 +1336,16 @@ class AgentSession:
                 "并确认网页右上角显示的不是 Mock（离线）模式。"
             )
         params = {k: float(v) for k, v in plan.params.items()}
-        if len(features) == 1 and features[0].op == "sca_script":
+        if len(features) == 1 and features[0].op == "sca_notebook":
+            if not params:
+                ws = str(features[0].args.get("workspace", "")).strip()
+                entry = str(features[0].args.get("entry", "")).strip()
+                if ws and entry and (Path(ws) / entry).is_file():
+                    defaults, _ = describe_notebook_params(Path(ws) / entry)
+                    for k, v in defaults.items():
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            params[k] = float(v)
+        elif len(features) == 1 and features[0].op == "sca_script":
             code = str(features[0].args.get("code", ""))
             used = set(find_referenced_params(code, params))
             for check in plan.checks:
@@ -1635,9 +1648,10 @@ class AgentSession:
 
     # -- LLM plumbing ------------------------------------------------------
     def _validate_plan_payload(self, plan_data: dict[str, Any]) -> ModelPlan:
-        """Accept either SimpleCADAPI script payloads (`code`) or FeatureGraph (`features`)."""
+        """Accept SimpleCADAPI script (`code`), workspace (`entry`), or FeatureGraph (`features`)."""
         payload = dict(plan_data)
         code = payload.pop("code", None)
+        entry = payload.pop("workspace_entry", None) or payload.pop("entry", None)
         if isinstance(code, str) and code.strip() and not payload.get("features"):
             payload["features"] = [
                 {
@@ -1645,6 +1659,18 @@ class AgentSession:
                     "op": "sca_script",
                     "args": {"code": code},
                     "note": "SimpleCADAPI 参数化脚本",
+                }
+            ]
+        elif isinstance(entry, str) and entry.strip() and not payload.get("features"):
+            payload["features"] = [
+                {
+                    "id": "sca_notebook",
+                    "op": "sca_notebook",
+                    "args": {
+                        "entry": entry.strip(),
+                        "workspace": str((self.session_dir / "workspace").resolve()),
+                    },
+                    "note": f"SimpleCADAPI Marimo 工作区入口 ({entry.strip()})",
                 }
             ]
         return ModelPlan.model_validate(payload)
@@ -1808,6 +1834,7 @@ class AgentSession:
                 probe_root=self.session_dir / f"probes_v{self.version + 1}",
                 project_root=self.settings.project_root,
                 timeout_s=self.settings.timeout_s,
+                workspace_dir=self.session_dir / "workspace",
                 on_trace=self._record_trace,
                 on_stage=lambda stage: self.set_stage(stage or task),
                 require_probe=need_probe,
@@ -1826,12 +1853,14 @@ class AgentSession:
         return payload
 
     def _context(self, user_text: str = "") -> dict[str, Any]:
+        ws_dir = self.session_dir / "workspace"
         return {
             "user_text": user_text,
             "slots": {
                 name: slot.model_dump(mode="json") for name, slot in self.state.slots.items()
             },
             "plan": self.plan.model_dump(mode="json") if self.plan else None,
+            "workspace_files": list_workspace_files(ws_dir) if ws_dir.exists() else [],
             "validation": self.last_validation.model_dump(mode="json") if self.last_validation else None,
             "error_log": self.last_error_log,
             "version": self.version,

@@ -1523,11 +1523,13 @@ class AgentSession:
                 plan.model_dump_json(indent=2), encoding="utf-8"
             )
             compile_result = compile_plan(plan, run_dir)
+            is_ws = len(plan.features) == 1 and plan.features[0].op == "sca_notebook"
+            exec_timeout = max(self.settings.timeout_s, 180) if is_ws else self.settings.timeout_s
             execution = execute(
                 compile_result.model_py,
                 run_dir,
                 self.settings.project_root,
-                self.settings.timeout_s,
+                exec_timeout,
             )
             self.set_stage("validate")
             report = validate(plan, execution, self.acceptance)
@@ -1786,7 +1788,8 @@ class AgentSession:
             if any(tok in last_msg for tok in ("失败", "警告", "错误", "Traceback")):
                 pending_actions.clear()
             else:
-                return pending_actions.popleft()
+                q_payload, q_meta = pending_actions.popleft()
+                return q_payload, {**q_meta, "queued": True}
 
         client: LLMClient = self.llm
         if task == "clarify" and self.settings.clarify_provider and isinstance(

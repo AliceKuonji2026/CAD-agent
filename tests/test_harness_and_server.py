@@ -1058,3 +1058,99 @@ def _(scad):
     assert vlm_calls == [True, True]
     assert any("视觉审图未通过" in m and "改为15mm" in m for m in seen_msgs)
 
+
+def test_workspace_filters_marimo_cache_and_ignores_geometry_cell_constants(tmp_path):
+    from cadagent.sca_workspace import (
+        _expand_overrides_for_notebook,
+        describe_notebook_params,
+        list_workspace_files,
+        write_workspace_file,
+    )
+
+    ws = tmp_path / "workspace"
+    cache_dir = ws / "__marimo__" / "simplecad-native" / "part.py"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "deps.json").write_text("{}", encoding="utf-8")
+
+    nb = """# /// script
+# [tool.simplecadapi]
+# id = "part_a"
+# ///
+import marimo
+app = marimo.App()
+
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+
+@app.cell
+def _():
+    W = 50.0
+    return (W,)
+
+@app.cell
+def _(scad, W):
+    slot_d = 12.0
+    body = scad.make_box_rsolid(W, 20.0, slot_d)
+    part = scad.make_part_rpart("part_a", body, name="零件")
+    return (part,)
+"""
+    write_workspace_file(ws, "part_a.py", nb)
+    listed = list_workspace_files(ws)
+    assert [item["path"] for item in listed] == ["part_a.py"]
+
+    nb_path = ws / "part_a.py"
+    defaults, _ = describe_notebook_params(nb_path)
+    assert "W" in defaults and defaults["W"] == 50.0
+    assert "slot_d" not in defaults
+    assert "body" not in defaults
+
+    assert _expand_overrides_for_notebook(nb_path, {"W": 50.0, "slot_d": 12.0}) == {}
+    assert _expand_overrides_for_notebook(nb_path, {"W": 60.0, "slot_d": 15.0}) == {"W": 60.0}
+
+
+def test_harness_parallel_tool_calls_count_as_one_turn(tmp_path):
+    from cadagent.harness import MAX_HARNESS_STEPS, run_sca_harness
+
+    ws = tmp_path / "workspace"
+    # Simulate 30 queued write_file calls in 1 LLM turn (> MAX_HARNESS_STEPS=24),
+    # followed by 1 real submit_workspace turn.
+    nb_tpl = """# /// script
+# [tool.simplecadapi]
+# id = "p{i}"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p = scad.make_part_rpart("p{i}", scad.make_box_rsolid(10.0, 10.0, 5.0))
+    return (p,)
+"""
+    queue = [
+        ({"action": "write_file", "path": f"p{i}.py", "content": nb_tpl.format(i=i)}, {"model": "m", "queued": i > 0})
+        for i in range(MAX_HARNESS_STEPS + 6)
+    ]
+    queue.append(({"action": "submit_workspace", "entry": "p0.py", "part": "p0", "summary": "ok"}, {"model": "m"}))
+    idx = {"i": 0}
+
+    def fake_llm(msgs):
+        item = queue[idx["i"]]
+        idx["i"] += 1
+        return item
+
+    plan = run_sca_harness(
+        llm_complete=fake_llm,
+        initial_messages=[{"role": "user", "content": "build"}],
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        workspace_dir=ws,
+    )
+    assert plan["features"][0]["op"] == "sca_notebook"
+    assert idx["i"] == len(queue)
+

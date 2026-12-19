@@ -37,6 +37,7 @@ from .sandbox import check_source
 
 _JSON_START = "__SCA_NB_JSON_START__"
 _JSON_END = "__SCA_NB_JSON_END__"
+_IGNORED_DIRS = {".simplecad", "__pycache__", "__marimo__"}
 
 
 def _safe_workspace_path(workspace_dir: Path, rel_path: str) -> Path:
@@ -44,7 +45,7 @@ def _safe_workspace_path(workspace_dir: Path, rel_path: str) -> Path:
     if not raw or raw in {".", ".."}:
         raise ValueError(f"invalid workspace path: {rel_path!r}")
     parts = [p for p in raw.split("/") if p]
-    if any(p in {"..", "."} for p in parts) or ".simplecad" in parts:
+    if any(p in {"..", "."} for p in parts) or any(p in _IGNORED_DIRS for p in parts):
         raise ValueError(f"forbidden workspace path: {rel_path!r}")
     ws_root = workspace_dir.resolve()
     target = (ws_root / "/".join(parts)).resolve()
@@ -92,7 +93,7 @@ def write_workspace_file(workspace_dir: Path, rel_path: str, content: str) -> di
         sibling_stems = {
             p.stem
             for p in workspace_dir.rglob("*.py")
-            if ".simplecad" not in p.parts and "__pycache__" not in p.parts
+            if not any(part in _IGNORED_DIRS for part in p.parts)
         }
         sibling_stems.add(target.stem)
         issues = check_source(content, extra_allowed_roots=sibling_stems)
@@ -119,8 +120,19 @@ def read_workspace_file(workspace_dir: Path, rel_path: str, *, max_chars: int = 
     return text
 
 
+def _literal_value(node: ast.AST) -> tuple[bool, Any]:
+    """Return ``(True, value)`` only for literal constants (including signed numbers)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool)):
+        return True, node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        ok, val = _literal_value(node.operand)
+        if ok and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return True, (-val if isinstance(node.op, ast.USub) else +val)
+    return False, None
+
+
 def describe_notebook_params(nb_path: Path) -> tuple[dict[str, Any], dict[str, list[str]]]:
-    """Return ``(defaults, cell_groups)`` from ``describe_notebook`` + AST cell scan."""
+    """Return ``(defaults, cell_groups)`` from ``describe_notebook`` + pure-literal AST cell scan."""
     defaults: dict[str, Any] = {}
     cell_groups: dict[str, list[str]] = {}
     try:
@@ -138,9 +150,8 @@ def describe_notebook_params(nb_path: Path) -> tuple[dict[str, Any], dict[str, l
     except Exception:
         pass
 
-    # Also scan @app.cell AST for top-level numeric/string parameter assignments
-    # that lack `# ---- params ----` / `# ui:` annotations so overrides are
-    # both discovered and safely filtered against what the notebook defines.
+    # Only scan pure-literal @app.cell parameter cells (no imports or function calls)
+    # so constants inside geometry-building cells are never mistaken for parameters.
     try:
         tree = ast.parse(nb_path.read_text(encoding="utf-8", errors="replace"))
         for idx, node in enumerate(tree.body):
@@ -153,32 +164,53 @@ def describe_notebook_params(nb_path: Path) -> tuple[dict[str, Any], dict[str, l
             )
             if not is_cell:
                 continue
+            has_code = any(
+                isinstance(sub, (ast.Import, ast.ImportFrom, ast.Call))
+                for sub in ast.walk(node)
+            )
+            if has_code:
+                continue
             cell_names: list[str] = []
+            cell_vals: dict[str, Any] = {}
+            all_literal = True
             for stmt in node.body:
+                if isinstance(stmt, ast.Return):
+                    continue
                 if isinstance(stmt, ast.Assign):
+                    ok, lit = _literal_value(stmt.value)
                     for tgt in stmt.targets:
                         if isinstance(tgt, ast.Name) and not tgt.id.startswith("_"):
-                            vname = tgt.id
-                            cell_names.append(vname)
-                            if vname not in defaults and isinstance(stmt.value, ast.Constant):
-                                if isinstance(stmt.value.value, (int, float, str, bool)):
-                                    defaults[vname] = stmt.value.value
-                            elif vname not in defaults:
-                                defaults[vname] = None
-            if cell_names:
-                cell_key = f"ast_cell_{idx}"
-                if not any(set(cell_names) & set(g) for g in cell_groups.values()):
-                    cell_groups[cell_key] = cell_names
+                            if not ok:
+                                all_literal = False
+                                break
+                            cell_names.append(tgt.id)
+                            cell_vals[tgt.id] = lit
+                    if not all_literal:
+                        break
+            if not all_literal or not cell_names:
+                continue
+            for vname, lit in cell_vals.items():
+                if vname not in defaults:
+                    defaults[vname] = lit
+            cell_key = f"ast_cell_{idx}"
+            if not any(set(cell_names) & set(g) for g in cell_groups.values()):
+                cell_groups[cell_key] = cell_names
     except Exception:
         pass
 
     return defaults, cell_groups
 
 
+def _values_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return abs(float(a) - float(b)) <= 1e-9
+    return a == b
+
+
 def _expand_overrides_for_notebook(
     nb_path: Path, params: dict[str, Any] | None
 ) -> dict[str, Any]:
-    """Expand parameter overrides so multi-var Marimo cells are overridden together."""
+    """Expand parameter overrides safely, returning ``{}`` when all match defaults."""
     if not params:
         return {}
     defaults, cell_groups = describe_notebook_params(nb_path)
@@ -189,14 +221,25 @@ def _expand_overrides_for_notebook(
     for names in cell_groups.values():
         grouped.update(names)
         if any(n in params for n in names):
+            resolved: dict[str, Any] = {}
+            complete = True
             for n in names:
                 if n in params:
-                    eff[n] = params[n]
+                    resolved[n] = params[n]
                 elif defaults.get(n) is not None:
-                    eff[n] = defaults[n]
+                    resolved[n] = defaults[n]
+                else:
+                    complete = False
+                    break
+            if complete:
+                eff.update(resolved)
     for key, val in params.items():
         if key not in grouped and key in defaults:
             eff[key] = val
+    if not eff:
+        return {}
+    if all(k in defaults and defaults[k] is not None and _values_equal(v, defaults[k]) for k, v in eff.items()):
+        return {}
     return eff
 
 
@@ -222,7 +265,7 @@ def list_workspace_files(workspace_dir: Path) -> list[dict[str, Any]]:
         if not path.is_file():
             continue
         rel = path.relative_to(ws_root)
-        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+        if any(part.startswith(".") or part in _IGNORED_DIRS for part in rel.parts):
             continue
         info: dict[str, Any] = {
             "path": rel.as_posix(),

@@ -287,16 +287,21 @@ def run_sca_harness(
     last_written_files: dict[str, str] = {}
     last_good_notebook: tuple[str, str] | None = None
 
-    def _deadline_note(cur_step: int) -> str:
-        if cur_step >= MAX_HARNESS_STEPS - 2:
-            return f"\n【步数预警】当前已是第 {cur_step}/{MAX_HARNESS_STEPS} 步，请下一步立即调用 submit_workspace 或 submit_model 提交最终模型！"
+    def _deadline_note(cur_turn: int) -> str:
+        if cur_turn >= MAX_HARNESS_STEPS - 2:
+            return f"\n【步数预警】当前已是第 {cur_turn}/{MAX_HARNESS_STEPS} 轮，请下一步立即调用 submit_workspace 或 submit_model 提交最终模型！"
         return ""
 
-    for step in range(1, MAX_HARNESS_STEPS + 1):
+    llm_turns = 0
+    step = 0
+    while llm_turns < MAX_HARNESS_STEPS and step < MAX_HARNESS_STEPS * 4:
+        step += 1
         if on_stage:
             on_stage(None)
         started = time.perf_counter()
         payload, meta = llm_complete(messages)
+        if not meta.get("queued"):
+            llm_turns += 1
         action = str(payload.get("action") or "").strip().lower()
 
         if action == "read_doc":
@@ -400,7 +405,7 @@ def run_sca_harness(
                     }
                 )
             messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
-            messages.append({"role": "user", "content": reply + _deadline_note(step)})
+            messages.append({"role": "user", "content": reply + _deadline_note(llm_turns)})
             continue
 
         if action == "read_file":
@@ -430,7 +435,7 @@ def run_sca_harness(
                     }
                 )
             messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
-            messages.append({"role": "user", "content": reply + _deadline_note(step)})
+            messages.append({"role": "user", "content": reply + _deadline_note(llm_turns)})
             continue
 
         if action == "list_files":
@@ -533,7 +538,7 @@ def run_sca_harness(
                         + json.dumps(nb_res, ensure_ascii=False, indent=2)
                         + hint
                         + "\n若所有零件与总成验证通过，请调用 submit_workspace 提交；若有问题请用 write_file 修正对应模块后再 run_notebook。"
-                        + _deadline_note(step)
+                        + _deadline_note(llm_turns)
                     ),
                 }
             )
@@ -628,7 +633,7 @@ def run_sca_harness(
                         )
                         + hint
                         + "\n若视觉检查与几何校验均通过，请调用 submit_workspace 提交。"
-                        + _deadline_note(step)
+                        + _deadline_note(llm_turns)
                     ),
                 }
             )
@@ -674,7 +679,7 @@ def run_sca_harness(
                         + json.dumps(probe_res, ensure_ascii=False, indent=2)
                         + diagnostic_hint
                         + "\n请根据探针结果修正或提交最终模型 JSON（不要再重复相同探针）。"
-                        + _deadline_note(step)
+                        + _deadline_note(llm_turns)
                     ),
                 }
             )
@@ -807,7 +812,12 @@ def run_sca_harness(
         return payload
 
     if workspace_dir is not None and last_good_notebook is not None:
-        entry, _ = last_good_notebook
+        entry, kind = last_good_notebook
+        if kind != "Assembly":
+            for item in list_workspace_files(workspace_dir):
+                if item.get("kind") == "assembly" or item.get("path") == "product.py":
+                    entry = str(item["path"])
+                    break
         if (workspace_dir / entry).is_file():
             ws_plan = {
                 "part": Path(entry).stem,

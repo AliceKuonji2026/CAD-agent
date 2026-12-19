@@ -6,6 +6,7 @@ import json
 import re
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,7 @@ from .cadlib import GENERIC_OPS, OPS
 from .compiler import CompileError, compile_plan, eval_expression, find_referenced_params
 from .config import Settings
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
-from .harness import run_sca_harness
+from .harness import HARNESS_TOOL_SCHEMAS, run_sca_harness
 from .llm import (
     CodexCLIClient,
     LLMClient,
@@ -1771,23 +1772,45 @@ class AgentSession:
             self.trace_events.append(item)
         self._log_event("trace", item)
 
-    def _single_json_call(self, messages: list[dict[str, str]], task: str, text: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _single_json_call(
+        self,
+        messages: list[dict[str, str]],
+        task: str,
+        text: str,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if pending_actions:
+            last_msg = str((messages[-1] if messages else {}).get("content") or "")
+            if any(tok in last_msg for tok in ("失败", "警告", "错误", "Traceback")):
+                pending_actions.clear()
+            else:
+                return pending_actions.popleft()
+
+        client: LLMClient = self.llm
+        if task == "clarify" and self.settings.clarify_provider and isinstance(
+            self.llm, (OpenAICompatClient, CodexCLIClient)
+        ):
+            client = build_llm(self.settings.for_task("clarify"))
+
         last_error: Exception | None = None
         cur_messages = list(messages)
         for _ in range(2):
             with self._progress_lock:
                 self._thinking_text = ""
                 self._stream_chars = 0
-            if isinstance(self.llm, OpenAICompatClient):
-                result = self.llm.complete(
+            if isinstance(client, OpenAICompatClient):
+                result = client.complete(
                     cur_messages,
                     task=task,
                     context=self._context(text),
                     temperature=self.settings.temperature,
                     on_stream=self._on_llm_stream,
+                    tools=tools,
                 )
             else:
-                result = self.llm.complete(
+                result = client.complete(
                     cur_messages,
                     task=task,
                     context=self._context(text),
@@ -1800,14 +1823,24 @@ class AgentSession:
                     "model": result.model,
                     "latency_ms": result.latency_ms,
                     "usage": result.usage,
-                    "raw": result.text[:4000],
+                    "raw": (result.text or json.dumps(result.tool_calls, ensure_ascii=False))[:4000],
                 },
             )
+            meta = {
+                "model": result.model,
+                "latency_ms": result.latency_ms,
+            }
+            if result.tool_calls:
+                actions: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for tc in result.tool_calls:
+                    args = tc.get("arguments")
+                    item = {"action": tc.get("name", ""), **(args if isinstance(args, dict) else {})}
+                    actions.append((item, meta))
+                if pending_actions is not None and len(actions) > 1:
+                    pending_actions.extend(actions[1:])
+                return actions[0]
             try:
-                return parse_json(result.text), {
-                    "model": result.model,
-                    "latency_ms": result.latency_ms,
-                }
+                return parse_json(result.text), meta
             except Exception as exc:
                 last_error = exc
                 cur_messages = cur_messages + [
@@ -1828,8 +1861,17 @@ class AgentSession:
                 and isinstance(self.llm, (OpenAICompatClient, CodexCLIClient))
                 and bool(_COMPLEX_REQUEST_RE.search(f"{self._last_request}\n{text}\n{self._part_type()}"))
             )
+            pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] = deque()
+            tools = HARNESS_TOOL_SCHEMAS if isinstance(self.llm, OpenAICompatClient) else None
+            visual_fn = (
+                (lambda img_path, desc: review_render_with_vlm(self.settings, img_path, self._last_request, desc))
+                if is_vision_configured(self.settings)
+                else None
+            )
             return run_sca_harness(
-                llm_complete=lambda msgs: self._single_json_call(msgs, task, text),
+                llm_complete=lambda msgs: self._single_json_call(
+                    msgs, task, text, tools=tools, pending_actions=pending_actions
+                ),
                 initial_messages=messages,
                 probe_root=self.session_dir / f"probes_v{self.version + 1}",
                 project_root=self.settings.project_root,
@@ -1838,6 +1880,7 @@ class AgentSession:
                 on_trace=self._record_trace,
                 on_stage=lambda stage: self.set_stage(stage or task),
                 require_probe=need_probe,
+                visual_review_fn=visual_fn,
             )
         payload, meta = self._single_json_call(messages, task, text)
         self._record_trace(

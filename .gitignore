@@ -3,8 +3,11 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
+.api_config.json
+.cadagent_api_config.json
 runs/*
 !runs/.gitkeep
+runs/.api_config.json
 *.egg-info/
 
 .gradio/

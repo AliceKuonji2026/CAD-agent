@@ -96,6 +96,9 @@ class ModelConfigRequest(BaseModel):
     base_url: str = ""
     temperature: float = 0.2
     session_id: str | None = None
+    task: str = "modeling"
+    vision: dict[str, Any] | None = None
+    clarify: dict[str, Any] | None = None
 
 
 def _get_or_create_session(session_id: str | None = None) -> tuple[StudioSession, str]:
@@ -306,8 +309,10 @@ def _config_payload() -> dict[str, Any]:
     llm = build_llm(ACTIVE_SETTINGS)
     presets = []
     for key, p in providers.PROVIDERS.items():
+        saved_entry = ACTIVE_SETTINGS.provider_configs.get(key, {})
         has_env_key = bool(
             (ACTIVE_SETTINGS.provider == key and ACTIVE_SETTINGS.api_key)
+            or saved_entry.get("api_key")
             or p.configured_key(ACTIVE_SETTINGS.api_keys)
         )
         presets.append(
@@ -322,9 +327,13 @@ def _config_payload() -> dict[str, Any]:
                 "api_key_env": p.api_key_env,
                 "api_key_fallback_env": p.api_key_fallback_env,
                 "has_env_key": has_env_key,
+                "saved_base_url": saved_entry.get("base_url", ""),
+                "saved_model": saved_entry.get("model", ""),
                 "note": p.note,
             }
         )
+    vision_eff = ACTIVE_SETTINGS.for_task("vision")
+    clarify_eff = ACTIVE_SETTINGS.for_task("clarify")
     return {
         "provider": ACTIVE_SETTINGS.provider,
         "label": ACTIVE_SETTINGS.preset.label,
@@ -337,6 +346,30 @@ def _config_payload() -> dict[str, Any]:
             ACTIVE_SETTINGS.vision_model
             or (ACTIVE_SETTINGS.model if is_vision_configured(ACTIVE_SETTINGS) else "")
         ),
+        "tasks": {
+            "modeling": {
+                "enabled": True,
+                "provider": ACTIVE_SETTINGS.provider,
+                "model": ACTIVE_SETTINGS.model,
+                "base_url": ACTIVE_SETTINGS.base_url,
+                "has_key": bool(ACTIVE_SETTINGS.api_key),
+                "temperature": ACTIVE_SETTINGS.temperature,
+            },
+            "vision": {
+                "enabled": bool(ACTIVE_SETTINGS.vision_provider or ACTIVE_SETTINGS.vision_model),
+                "provider": ACTIVE_SETTINGS.vision_provider or ACTIVE_SETTINGS.provider,
+                "model": ACTIVE_SETTINGS.vision_model or ACTIVE_SETTINGS.model,
+                "base_url": vision_eff.base_url,
+                "has_key": bool(vision_eff.api_key),
+            },
+            "clarify": {
+                "enabled": bool(ACTIVE_SETTINGS.clarify_provider),
+                "provider": ACTIVE_SETTINGS.clarify_provider or ACTIVE_SETTINGS.provider,
+                "model": ACTIVE_SETTINGS.clarify_model or ACTIVE_SETTINGS.model,
+                "base_url": clarify_eff.base_url,
+                "has_key": bool(clarify_eff.api_key),
+            },
+        },
         "fallback_reason": getattr(llm, "fallback_reason", "") or "",
         "providers": presets,
     }
@@ -410,9 +443,16 @@ async def test_model(req: ModelConfigRequest) -> dict[str, Any]:
 def apply_model(req: ModelConfigRequest) -> dict[str, Any]:
     global ACTIVE_SETTINGS
     settings = _requested_model_settings(req)
+    if req.vision is not None or req.clarify is not None:
+        settings = settings.with_task_configs(vision=req.vision, clarify=req.clarify)
     if settings.preset.codex_cli and settings.preset.needs_key and not settings.api_key:
         raise HTTPException(status_code=422, detail=providers.CODEX_KEY_REQUIRED)
     ACTIVE_SETTINGS = settings
+    if os.environ.get("CADAGENT_API_CONFIG_FILE") or not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            ACTIVE_SETTINGS.save_local_config()
+        except OSError:
+            pass
     llm = build_llm(settings)
     if req.session_id and req.session_id in SESSIONS:
         session = SESSIONS[req.session_id]

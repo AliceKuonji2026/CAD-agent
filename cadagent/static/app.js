@@ -520,6 +520,7 @@ const progressLabels = {
   read_file: '正在读取工作区模块…',
   list_files: '正在扫描工作区目录…',
   run_notebook: '正在运行 Notebook 单元测试（含缓存）…',
+  render_preview: '正在渲染预览图并进行视觉自检…',
   submit_workspace: '正在封装产品包与装配体…',
   probe: '正在执行探针试算…',
   modify_params: '正在应用参数…',
@@ -541,6 +542,7 @@ const stepLabels = {
   read_file: '读取模块',
   list_files: '扫描工作区',
   run_notebook: '运行 Notebook',
+  render_preview: '渲染自检',
   submit_workspace: '提交工作区',
   probe: '几何探针',
   submit_model: '提交方案',
@@ -1291,15 +1293,101 @@ async function resumeHistorySession(history) {
 }
 
 // ---------------------------------------------------------------------------
-// Model Settings Modal
+// Model Settings Modal (Per-task & Persistent)
 // ---------------------------------------------------------------------------
+let modalDraft = null;
+
+function buildModalDraftFromConfig(cfg) {
+  const tasks = cfg?.tasks || {};
+  const m = tasks.modeling || {};
+  const v = tasks.vision || {};
+  const c = tasks.clarify || {};
+  return {
+    activeTask: 'modeling',
+    modeling: {
+      enabled: true,
+      provider: m.provider || cfg?.provider || 'mock',
+      model: m.model || cfg?.model || '',
+      base_url: m.base_url ?? cfg?.base_url ?? '',
+      api_key: '',
+      has_key: Boolean(m.has_key),
+      temperature: m.temperature ?? cfg?.temperature ?? 0.2,
+    },
+    vision: {
+      enabled: Boolean(v.enabled),
+      provider: v.provider || 'gemini',
+      model: v.model || 'gemini-2.5-pro',
+      base_url: v.base_url ?? '',
+      api_key: '',
+      has_key: Boolean(v.has_key),
+    },
+    clarify: {
+      enabled: Boolean(c.enabled),
+      provider: c.provider || cfg?.provider || 'deepseek',
+      model: c.model || 'deepseek-chat',
+      base_url: c.base_url ?? '',
+      api_key: '',
+      has_key: Boolean(c.has_key),
+    },
+  };
+}
+
+function saveCurrentTaskFormIntoDraft() {
+  if (!modalDraft) return;
+  const t = modalDraft.activeTask;
+  const d = modalDraft[t];
+  if (t !== 'modeling') d.enabled = el('taskOverrideToggle').checked;
+  d.provider = el('providerSelect').value;
+  d.model = el('modelInput').value.trim() || el('modelSelect').value;
+  d.base_url = el('baseUrlInput').value;
+  const typedKey = el('apiKeyInput').value.trim();
+  if (typedKey) d.api_key = typedKey;
+  if (t === 'modeling') d.temperature = parseFloat(el('tempInput').value);
+}
+
+function renderTaskTabs() {
+  if (!modalDraft) return;
+  document.querySelectorAll('#configTaskTabs [data-task-tab]').forEach((btn) => {
+    const active = btn.dataset.taskTab === modalDraft.activeTask;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+}
+
+function loadTaskDraftIntoForm(taskKey) {
+  if (!modalDraft) return;
+  modalDraft.activeTask = taskKey;
+  renderTaskTabs();
+  const d = modalDraft[taskKey];
+  const isTaskOverride = taskKey !== 'modeling';
+  el('taskOverrideRow').hidden = !isTaskOverride;
+  el('taskOverrideToggle').checked = Boolean(d.enabled);
+  el('providerSelect').value = d.provider;
+  syncProviderFields(d.provider, {
+    model: d.model,
+    base_url: d.base_url,
+    api_key: d.api_key,
+    has_key: d.has_key,
+    temperature: modalDraft.modeling.temperature,
+  });
+  updateTaskOverrideDisabledState();
+}
+
+function updateTaskOverrideDisabledState() {
+  if (!modalDraft) return;
+  const disabled = modalDraft.activeTask !== 'modeling' && !el('taskOverrideToggle').checked;
+  for (const id of ['providerSelect', 'modelSelect', 'modelInput', 'apiKeyInput', 'baseUrlInput']) {
+    el(id).disabled = disabled;
+  }
+}
+
 async function loadConfig() {
   const res = await fetch('/api/config');
   state.config = await res.json();
   const sel = el('providerSelect');
   sel.replaceChildren(...state.config.providers.map((p) => new Option(p.label, p.key)));
-  sel.value = state.config.provider;
-  syncProviderFields(state.config.provider, true);
+  modalDraft = buildModalDraftFromConfig(state.config);
+  loadTaskDraftIntoForm('modeling');
   renderModelPill(state.config);
 }
 
@@ -1310,36 +1398,41 @@ function renderModelPill(config) {
     pill.textContent = '● Mock（离线）';
   } else {
     pill.className = 'pill btn-pill live';
-    pill.textContent = `● ${config.label} · ${config.model}`;
+    const visBadge = config.vision_enabled ? ' + 视觉' : '';
+    pill.textContent = `● ${config.label} · ${config.model}${visBadge}`;
   }
 }
 
-function syncProviderFields(providerKey, keepInitial = false) {
+function syncProviderFields(providerKey, initial = null) {
   const p = (state.config?.providers || []).find((x) => x.key === providerKey);
   if (!p) return;
-  const model = keepInitial ? state.config.model : p.default_model;
+  const model = initial ? (initial.model || p.saved_model || p.default_model) : (p.saved_model || p.default_model);
   const modelSelect = el('modelSelect');
   const usesPreset = p.models.includes(model);
   modelSelect.replaceChildren(
     ...p.models.map((id) => new Option(id, id)),
-    new Option('手动输入模型 ID…', ''),
+    new Option('自定义模型 ID（下方输入）', ''),
   );
   modelSelect.value = usesPreset ? model : '';
   el('modelPresetField').hidden = !p.models.length;
-  el('customModelField').hidden = usesPreset;
-  el('modelInput').value = usesPreset ? '' : model;
-  el('baseUrlInput').value = keepInitial ? state.config.base_url : p.base_url;
-  el('apiKeyInput').value = '';
+  el('customModelField').hidden = false;
+  el('modelInput').value = model || '';
+  el('baseUrlInput').value = initial && initial.base_url !== undefined && initial.base_url !== ''
+    ? initial.base_url
+    : (p.saved_base_url || p.base_url);
+  el('apiKeyInput').value = initial?.api_key || '';
+  const hasSaved = Boolean(p.has_env_key || initial?.has_key);
   const keySettings = [p.api_key_env, p.api_key_fallback_env].filter(Boolean).join(' / ');
-  el('apiKeyInput').placeholder = p.has_env_key
-    ? '已有密钥配置，留空沿用'
+  el('apiKeyInput').placeholder = hasSaved
+    ? '已有已保存密钥，留空沿用'
     : (keySettings ? `填写密钥，或设置 ${keySettings}` : '可留空');
-  el('tempInput').value = state.config.temperature;
-  el('tempVal').textContent = String(state.config.temperature);
+  const tempVal = initial?.temperature ?? state.config.temperature ?? 0.2;
+  el('tempInput').value = tempVal;
+  el('tempVal').textContent = String(tempVal);
   el('apiKeyInput').closest('.field').hidden = Boolean(p.codex_cli && !p.needs_key);
   el('baseUrlInput').closest('.field').hidden = Boolean(p.codex_cli);
-  el('tempInput').closest('.field').hidden = Boolean(p.codex_cli);
-  el('modelTestMsg').textContent = p.note || '可点击测试连接或应用模型。';
+  el('tempInput').closest('.field').hidden = Boolean(p.codex_cli) || (modalDraft && modalDraft.activeTask !== 'modeling');
+  el('modelTestMsg').textContent = p.note || '可点击测试连接或应用并保存。';
 }
 
 function escapeHtml(str) {
@@ -1596,33 +1689,92 @@ function closeModelModal() {
 
 el('modelBtn').onclick = () => {
   if (!state.config) return;
-  el('providerSelect').value = state.config.provider;
-  syncProviderFields(state.config.provider, true);
+  modalDraft = buildModalDraftFromConfig(state.config);
+  loadTaskDraftIntoForm('modeling');
   el('modelModal').classList.add('open');
   el('providerSelect').focus();
 };
 el('closeModalBtn').onclick = closeModelModal;
 el('cancelModelBtn').onclick = closeModelModal;
-el('providerSelect').onchange = (e) => syncProviderFields(e.target.value, false);
-el('modelSelect').onchange = () => {
-  el('customModelField').hidden = Boolean(el('modelSelect').value);
-  if (!el('modelSelect').value) el('modelInput').focus();
-};
-el('tempInput').oninput = (e) => { el('tempVal').textContent = e.target.value; };
-
-const gatherModelReq = () => ({
-  provider: el('providerSelect').value,
-  model: el('modelSelect').value || el('modelInput').value.trim(),
-  api_key: el('apiKeyInput').value || null,
-  base_url: el('baseUrlInput').value,
-  temperature: parseFloat(el('tempInput').value),
-  session_id: state.sessionId,
+document.querySelectorAll('#configTaskTabs [data-task-tab]').forEach((btn) => {
+  btn.onclick = () => {
+    saveCurrentTaskFormIntoDraft();
+    loadTaskDraftIntoForm(btn.dataset.taskTab);
+  };
 });
+el('taskOverrideToggle').onchange = () => {
+  saveCurrentTaskFormIntoDraft();
+  updateTaskOverrideDisabledState();
+};
+el('providerSelect').onchange = (e) => {
+  syncProviderFields(e.target.value, null);
+  saveCurrentTaskFormIntoDraft();
+};
+el('modelSelect').onchange = () => {
+  const picked = el('modelSelect').value;
+  if (picked) el('modelInput').value = picked;
+  else el('modelInput').focus();
+  saveCurrentTaskFormIntoDraft();
+};
+el('modelInput').oninput = () => {
+  const val = el('modelInput').value.trim();
+  const hasOption = [...el('modelSelect').options].some((opt) => opt.value === val);
+  el('modelSelect').value = hasOption ? val : '';
+  saveCurrentTaskFormIntoDraft();
+};
+el('tempInput').oninput = (e) => {
+  el('tempVal').textContent = e.target.value;
+  saveCurrentTaskFormIntoDraft();
+};
+
+const gatherTaskTestReq = () => {
+  saveCurrentTaskFormIntoDraft();
+  const t = modalDraft?.activeTask || 'modeling';
+  const d = modalDraft?.[t] || {};
+  return {
+    provider: d.provider || el('providerSelect').value,
+    model: d.model || el('modelInput').value.trim(),
+    api_key: d.api_key || el('apiKeyInput').value || null,
+    base_url: d.base_url ?? el('baseUrlInput').value,
+    temperature: parseFloat(el('tempInput').value),
+    session_id: state.sessionId,
+    task: t,
+  };
+};
+
+const gatherApplyReq = () => {
+  saveCurrentTaskFormIntoDraft();
+  const m = modalDraft.modeling;
+  const v = modalDraft.vision;
+  const c = modalDraft.clarify;
+  return {
+    provider: m.provider,
+    model: m.model,
+    api_key: m.api_key || null,
+    base_url: m.base_url,
+    temperature: m.temperature,
+    session_id: state.sessionId,
+    vision: {
+      enabled: Boolean(v.enabled),
+      provider: v.provider,
+      model: v.model,
+      api_key: v.api_key || null,
+      base_url: v.base_url,
+    },
+    clarify: {
+      enabled: Boolean(c.enabled),
+      provider: c.provider,
+      model: c.model,
+      api_key: c.api_key || null,
+      base_url: c.base_url,
+    },
+  };
+};
 
 el('testModelBtn').onclick = async () => {
   el('testModelBtn').disabled = true;
   el('modelTestMsg').textContent = '正在测试连接…';
-  const request = gatherModelReq();
+  const request = gatherTaskTestReq();
   try {
     const res = await fetch('/api/model/test', {
       method: 'POST',
@@ -1630,9 +1782,7 @@ el('testModelBtn').onclick = async () => {
       body: JSON.stringify(request),
     });
     const data = await res.json();
-    if (JSON.stringify(gatherModelReq()) === JSON.stringify(request)) {
-      el('modelTestMsg').textContent = (data.ok ? '✅ ' : '❌ ') + (data.message || '连接测试失败');
-    }
+    el('modelTestMsg').textContent = (data.ok ? '✅ ' : '❌ ') + (data.message || '连接测试失败');
   } catch {
     el('modelTestMsg').textContent = '连接测试失败，本地工作台未返回结果。';
   } finally {
@@ -1646,7 +1796,7 @@ el('applyModelBtn').onclick = async () => {
     const res = await fetch('/api/model/apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(gatherModelReq()),
+      body: JSON.stringify(gatherApplyReq()),
     });
     const config = await res.json();
     if (!res.ok) {
@@ -1654,6 +1804,7 @@ el('applyModelBtn').onclick = async () => {
       return;
     }
     state.config = config;
+    modalDraft = buildModalDraftFromConfig(config);
     renderModelPill(config);
     closeModelModal();
   } catch {

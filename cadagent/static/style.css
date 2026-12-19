@@ -1084,3 +1084,38 @@ button.history-result[aria-pressed="true"] { border-color: var(--accent); backgr
   .explosion-bar label { font-size:11px; }
   #explodeRange { min-width:28px; }
 }
+
+.config-task-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.config-task-tabs button.sm {
+  justify-content: center;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+  color: var(--muted);
+  font-weight: 600;
+}
+.config-task-tabs button.sm.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.task-override-row {
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.task-override-row label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}

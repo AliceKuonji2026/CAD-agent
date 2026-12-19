@@ -480,6 +480,161 @@ def run_workspace_notebook(
     }
 
 
+def _render_notebook_preview_inproc(
+    entry_path: Path,
+    preview_dir: Path,
+    *,
+    overrides: dict[str, Any] | None = None,
+    cache: bool = True,
+) -> dict[str, Any]:
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    eff_overrides = _expand_overrides_for_notebook(entry_path, overrides)
+    run = run_notebook(entry_path, overrides=eff_overrides or None, cache=cache)
+    if run.product is None:
+        raise ValueError(f"notebook {entry_path.name} produced no product")
+
+    pkg_path = preview_dir / "preview.scadpkg"
+    step_path = preview_dir / "preview.step"
+    views_path = preview_dir / "preview_4panel.png"
+    vp_path = preview_dir / "preview_viewport.png"
+
+    scad.capture(run.definition, pkg_path)
+    export_product_package_to_step(pkg_path, step_path)
+
+    solids, entries, _, _ = ops._normalize_export_target(run.product)
+    image_path = ""
+    try:
+        render_step_views_rpath(str(step_path), str(views_path), dpi=140)
+        if views_path.is_file() and views_path.stat().st_size > 0:
+            image_path = str(views_path)
+    except Exception:
+        pass
+    if not image_path:
+        scad.render_screenshot_rpath(
+            solids[0] if len(solids) == 1 else solids,
+            str(vp_path),
+            image_size=(1100, 760),
+        )
+        if vp_path.is_file() and vp_path.stat().st_size > 0:
+            image_path = str(vp_path)
+
+    parts_info: list[dict[str, Any]] = []
+    for ent in entries:
+        insp = inspect_shape_rbrepinspection(ent["solid"].wrapped)
+        parts_info.append(
+            {
+                "id": ent["id"],
+                "name": ent["name"],
+                "volume": round(float(insp.volume), 2),
+                "bbox": [round(float(v), 3) for v in insp.bounding_box],
+            }
+        )
+    diag = ops._assembly_spatial_diagnostics(parts_info)
+    interference_pairs = check_assembly_interference(entries)
+    return {
+        "entry": entry_path.name,
+        "product_kind": type(run.product).__name__,
+        "image_path": image_path,
+        "summary": {
+            "solid_count": len(solids),
+            "parts": parts_info,
+            "floating_parts": diag.get("floating_parts", []),
+        },
+        "interference_pairs": interference_pairs,
+    }
+
+
+def render_workspace_preview(
+    workspace_dir: Path,
+    entry_rel: str,
+    preview_dir: Path,
+    *,
+    overrides: dict[str, Any] | None = None,
+    timeout_s: int = 60,
+    project_root: Path | None = None,
+) -> dict[str, Any]:
+    """Render a 4-panel preview PNG of a workspace notebook inside an isolated subprocess."""
+    ws_root = workspace_dir.resolve()
+    entry_path = _safe_workspace_path(ws_root, entry_rel)
+    if not entry_path.is_file():
+        return {
+            "returncode": -1,
+            "duration_ms": 0,
+            "entry": entry_rel,
+            "image_path": "",
+            "summary": {},
+            "interference_pairs": [],
+            "stdout": "",
+            "stderr": f"notebook not found: {entry_rel}",
+        }
+
+    root = (project_root or Path(__file__).resolve().parents[1]).resolve()
+    driver = (
+        "import json; from pathlib import Path; "
+        "from cadagent.sca_workspace import _render_notebook_preview_inproc, _JSON_START, _JSON_END; "
+        f"res = _render_notebook_preview_inproc(Path({str(entry_path)!r}), Path({str(preview_dir.resolve())!r}), "
+        f"overrides={dict(overrides or {})!r}, cache=True); "
+        "print(_JSON_START); print(json.dumps(res, ensure_ascii=False)); print(_JSON_END)"
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": os.pathsep.join([str(root), str(ws_root)]),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONWARNINGS": "ignore::RuntimeWarning",
+        "PYTHONHASHSEED": "0",
+        "MPLBACKEND": "Agg",
+        "HOME": os.environ.get("HOME", ""),
+    }
+    if os.name == "nt":
+        for key in ("TEMP", "TMP", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-s", "-c", driver],
+            cwd=ws_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        returncode = proc.returncode
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        returncode = -9
+        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        stderr = f"preview render timeout after {timeout_s}s"
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    parsed: dict[str, Any] = {}
+    if _JSON_START in stdout and _JSON_END in stdout:
+        body = stdout.split(_JSON_START, 1)[1].split(_JSON_END, 1)[0].strip()
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = {}
+        stdout_clean = stdout.split(_JSON_START, 1)[0].strip()
+    else:
+        stdout_clean = stdout.strip()
+
+    return {
+        "returncode": returncode,
+        "duration_ms": duration_ms,
+        "entry": parsed.get("entry", entry_rel),
+        "image_path": parsed.get("image_path", ""),
+        "summary": parsed.get("summary", {}),
+        "interference_pairs": parsed.get("interference_pairs", []),
+        "stdout": stdout_clean[-1500:],
+        "stderr": stderr.strip()[-1500:],
+    }
+
+
 def run_and_export_notebook(
     workspace_dir: str | Path,
     entry_rel: str,

@@ -18,11 +18,165 @@ from .sca_docs import _DOCS_DIRS, list_catalog_ops, read_skill_page
 from .sca_workspace import (
     list_workspace_files,
     read_workspace_file,
+    render_workspace_preview,
     run_workspace_notebook,
     write_workspace_file,
 )
 
 MAX_HARNESS_STEPS = 24
+
+HARNESS_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_doc",
+            "description": "查阅 SimpleCADAPI 官方 API 文档或 Skill 页面（Rule R13）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "API 函数名或 Skill 页面路径列表，如 ['make_interpolated_spline_rwire', 'ql-recipes.md']",
+                    }
+                },
+                "required": ["names"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_ops",
+            "description": "按关键字查询 SimpleCADAPI 实时操作目录（sca ops）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键字，如 spline / gear / loft"}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "写入一个 SimpleCAD Marimo Notebook 零件或装配体模块文件到工作区。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作区路径，如 base_plate.py 或 product.py"},
+                    "content": {"type": "string", "description": "完整的 Python Marimo 笔记本源码"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "读取工作区中已有的 .py 文件内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "相对路径"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "列出当前工作区的所有文件及其参数/依赖信息。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_notebook",
+            "description": "运行工作区中的某个零件或装配体 Notebook（带 Cell 缓存、悬浮与实体验证）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要运行的 .py 文件路径"},
+                    "overrides": {"type": "object", "description": "可选参数覆盖字典"},
+                    "through": {"type": "integer", "description": "可选：只运行到第 N 个 Cell"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_preview",
+            "description": "渲染工作区入口模型的四视图截图，并调用视觉模型检查外观光顺度、零件比例、定位贴合度与穿模问题。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要渲染预览的 .py 入口文件，如 product.py"},
+                    "overrides": {"type": "object", "description": "可选参数覆盖字典"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "probe",
+            "description": "单脚本模式下的沙箱几何/约束试算探针。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "params": {"type": "object", "description": "参数字典"},
+                    "code": {"type": "string", "description": "试算代码（通常调用 cad_helpers.probe_summary(RESULT)）"},
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "submit_workspace",
+            "description": "提交已通过验证的多文件 Marimo 工作区入口模型作为最终产物。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entry": {"type": "string", "description": "总装入口文件名，如 product.py"},
+                    "part": {"type": "string", "description": "简短英文 snake_case 模型名"},
+                    "summary": {"type": "string", "description": "一句中文简介"},
+                    "params": {"type": "object", "description": "入口顶层可调数值参数字典"},
+                    "checks": {"type": "array", "items": {"type": "object"}, "description": "几何与尺寸校验项"},
+                    "assumptions": {"type": "array", "items": {"type": "string"}, "description": "工程假设"},
+                },
+                "required": ["entry", "part", "summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "submit_model",
+            "description": "单脚本模式下提交最终参数化 SimpleCADAPI 模型。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "part": {"type": "string", "description": "简短英文 snake_case 零件名"},
+                    "summary": {"type": "string", "description": "一句中文简介"},
+                    "params": {"type": "object", "description": "数值参数字典"},
+                    "code": {"type": "string", "description": "将最终几何体赋值给 RESULT 的脚本"},
+                    "checks": {"type": "array", "items": {"type": "object"}, "description": "校验项"},
+                    "assumptions": {"type": "array", "items": {"type": "string"}, "description": "工程假设"},
+                },
+                "required": ["part", "summary", "params", "code"],
+            },
+        },
+    },
+]
 
 
 def read_full_api_docs(names: list[str], *, max_chars: int = 9000) -> str:
@@ -116,6 +270,7 @@ def run_sca_harness(
     on_trace: Callable[[dict[str, Any]], None] | None = None,
     on_stage: Callable[[str | None], None] | None = None,
     require_probe: bool = False,
+    visual_review_fn: Callable[[Path, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute up to ``MAX_HARNESS_STEPS`` of doc-read / workspace / probe before model submission.
 
@@ -127,6 +282,7 @@ def run_sca_harness(
     messages = list(initial_messages)
     probe_idx = 0
     notebook_runs = 0
+    preview_idx = 0
     probe_nudged = False
     last_written_files: dict[str, str] = {}
     last_good_notebook: tuple[str, str] | None = None
@@ -377,6 +533,101 @@ def run_sca_harness(
                         + json.dumps(nb_res, ensure_ascii=False, indent=2)
                         + hint
                         + "\n若所有零件与总成验证通过，请调用 submit_workspace 提交；若有问题请用 write_file 修正对应模块后再 run_notebook。"
+                        + _deadline_note(step)
+                    ),
+                }
+            )
+            continue
+
+        if action == "render_preview":
+            if on_stage:
+                on_stage("render_preview")
+            preview_idx += 1
+            notebook_runs += 1
+            rel_path = str(payload.get("path") or "").strip()
+            overrides = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else {}
+            if workspace_dir is None:
+                prev_res: dict[str, Any] = {
+                    "returncode": -1,
+                    "duration_ms": 0,
+                    "entry": rel_path,
+                    "image_path": "",
+                    "summary": {},
+                    "interference_pairs": [],
+                    "stdout": "",
+                    "stderr": "workspace_dir is not configured",
+                }
+            else:
+                prev_res = render_workspace_preview(
+                    workspace_dir,
+                    rel_path,
+                    probe_root / f"preview_{preview_idx}",
+                    overrides=overrides,
+                    timeout_s=timeout_s,
+                    project_root=project_root,
+                )
+            ok = prev_res["returncode"] == 0 and bool(prev_res.get("image_path"))
+            vrev: dict[str, Any] = {"enabled": False, "ok": True}
+            if ok and visual_review_fn is not None:
+                try:
+                    vrev = visual_review_fn(Path(prev_res["image_path"]), f"工作区预览 {rel_path}")
+                except Exception:
+                    vrev = {"enabled": False, "ok": True}
+            if prev_res["returncode"] == 0:
+                pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
+                if last_good_notebook is None or pkind == "Assembly" or last_good_notebook[1] != "Assembly":
+                    last_good_notebook = (rel_path, pkind)
+            if on_trace:
+                vdetail = f" · 视觉:{'通过' if vrev.get('ok', True) else '不通过'}" if vrev.get("enabled") else ""
+                on_trace(
+                    {
+                        "step": step,
+                        "action": "render_preview",
+                        "detail": f"{rel_path} rc={prev_res['returncode']} ({prev_res['duration_ms']}ms){vdetail}",
+                        "ok": ok and bool(vrev.get("ok", True)),
+                        "stderr": prev_res["stderr"][:400],
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                        "model": meta.get("model", ""),
+                    }
+                )
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            hint = ""
+            if prev_res["returncode"] != 0:
+                hint = _diagnostic_hint_from_stderr(prev_res["stderr"])
+            elif vrev.get("enabled") and not vrev.get("ok", True):
+                hint += (
+                    "\n警告（视觉审图未通过）："
+                    + json.dumps(
+                        {
+                            "summary": vrev.get("summary", ""),
+                            "issues": vrev.get("issues", []),
+                            "fix_hint": vrev.get("fix_hint", ""),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n请根据上述视觉审图意见，使用 write_file 修改对应零件模块后重新验证，不要直接原样提交！"
+                )
+            elif vrev.get("enabled"):
+                hint += f"\n视觉审图通过：{vrev.get('summary', '')}"
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "渲染预览与视觉检查结果：\n"
+                        + json.dumps(
+                            {
+                                "returncode": prev_res["returncode"],
+                                "entry": prev_res["entry"],
+                                "summary": prev_res["summary"],
+                                "interference_pairs": prev_res["interference_pairs"],
+                                "visual_review": vrev,
+                                "stderr": prev_res["stderr"],
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                        + hint
+                        + "\n若视觉检查与几何校验均通过，请调用 submit_workspace 提交。"
                         + _deadline_note(step)
                     ),
                 }

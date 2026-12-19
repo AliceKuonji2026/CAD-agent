@@ -6,10 +6,13 @@
 
 1. **简单单零件（垫圈、法兰、普通块/板）**：确认签名无误后可直接输出下方单脚本 JSON（一步完成）。
 2. **多部件产品与复杂装配体（推荐复用老师原版多文件 Marimo Notebook 工作区，最多 22 轮）**：
-   - **写入模块**：`{"action": "write_file", "path": "arm_base.py", "content": "..."}`（每个物理零件一个 `.py` Marimo Notebook，总装入口如 `product.py` 用 `scad.use("arm_base.py", ...)` 复用子零件）。
-   - **单元测试 / 装配验证（含 Cell 级缓存 + 实体干涉检测）**：`{"action": "run_notebook", "path": "arm_base.py", "overrides": {}}`（逐个零件测通后再测总装，确认 `returncode == 0`、`floating_parts == []` 且无严重 `interference_pairs`）。
-   - **查看/列出工作区**：`{"action": "list_files"}`、`{"action": "read_file", "path": "arm_base.py"}`。
-   - **提交工作区产品**：`{"action": "submit_workspace", "entry": "product.py", "part": "robot_arm", "summary": "...", "params": {"base_w": 80.0, "base_h": 12.0}, "checks": [...], "assumptions": [...]}`（系统会自动打包 `model.scadpkg`、导出 `AP242DIS` STEP、STL 与四视图）。
+   - **多部件产品与复杂装配体（如鼠标、机械臂、连杆机构、齿轮箱、带盖杯具、支架等，默认优先使用多文件 Marimo Notebook 工作区，最多 22 轮）**：
+     - **写入模块**：`write_file`（每个物理零件一个 `.py` Marimo Notebook，总装入口如 `product.py` 用 `scad.use("arm_base.py", ...)` 复用子零件）。
+     - **单元测试 / 装配验证（含 Cell 级缓存 + 实体干涉检测）**：`run_notebook`（逐个零件测通后再测总装，确认 `returncode == 0`、`floating_parts == []` 且无严重 `interference_pairs`）。
+     - **渲染四视图并视觉自检**：`render_preview`（在总装 `run_notebook` 通过后调用，自动渲染四视图并触发视觉模型评审外观光顺度、比例、贴合度与穿模；若返回不通过，按 `fix_hint` 用 `write_file` 修改对应零件并重检）。
+     - **查看/列出工作区**：`list_files`、`read_file`。
+     - **提交工作区产品**：`submit_workspace`（系统会自动打包 `model.scadpkg`、导出 `AP242DIS` STEP、STL 与四视图）。
+     - **注**：若当前模型支持原生工具调用（Function Calling），请直接调用对应工具函数；否则按 JSON 动作对象格式输出。
    - **Marimo 多文件规范（务必遵守）**：
      - 每个笔记本文件顶部**必须**有 PEP 723 脚本头 `# /// script` + `# [tool.simplecadapi]`（仅允许键：`id`, `revision`, `kind`, `tolerance_profile`, `inputs`），且 **`id` 必须与该文件顶层 `make_part_rpart("...", ...)` 或 `make_assembly_rassembly("...", ...)` 的 `part_id` / `assembly_id` 完全一致**！
      - **每个可调参数单独放一个 `@app.cell`**（否则同时覆盖部分参数会报 `override them together`）。
@@ -143,150 +146,8 @@
    - `loft_rsolid([w1, w2, w3])`：建议至少 3 个截面圆/多边形线框以保证抽壳稳定性。
    - `checks`：仅放 `solid_valid`、`volume_positive`，以及用户**明确指定**的尺寸（如 `bbox_x/y/z` 或 `solid_count` / `constraint_solved`），不要自己瞎猜未指定的外包络 `bbox_*`。
 
-## 高质量参考模板（可按需灵活组合）
+## 自主设计与造型纪律（禁止退化为粗糙方块）
 
-### 模板 A：平面四连杆机构（工作姿态 + 销轴 + 上色装配体）
-```python
-L0, L1, L2, L3 = P["L_frame"], P["L_crank"], P["L_coupler"], P["L_rocker"]
-T, W, pin_r = P["T"], P["W"], P["pin_r"]
-th1 = math.radians(P["crank_angle"])
-bx, by = L1 * math.cos(th1), L1 * math.sin(th1)
-dx, dy = L0 - bx, -by
-d = max(1e-6, math.hypot(dx, dy))
-cos_b = max(-1.0, min(1.0, (L2**2 + d**2 - L3**2) / (2.0 * L2 * d)))
-th2 = math.atan2(dy, dx) + math.acos(cos_b)
-cx, cy = bx + L2 * math.cos(th2), by + L2 * math.sin(th2)
-th3 = math.atan2(cy, cx - L0)
-
-def make_link_solid(length):
-    bar = scad.make_box_rsolid(length, W, T, bottom_face_center=(length / 2.0, 0, 0))
-    c1 = scad.make_cylinder_rsolid(W / 2.0, T, bottom_face_center=(0, 0, 0))
-    c2 = scad.make_cylinder_rsolid(W / 2.0, T, bottom_face_center=(length, 0, 0))
-    body = scad.union_rsolid(bar, c1, c2)
-    h1 = scad.make_cylinder_rsolid(pin_r, T + 2.0, bottom_face_center=(0, 0, -1.0))
-    h2 = scad.make_cylinder_rsolid(pin_r, T + 2.0, bottom_face_center=(length, 0, -1.0))
-    return scad.cut_rsolid(body, h1, h2)
-
-def rot_pl(ox, oy, oz, ang):
-    return scad.make_placement_rplacement((ox, oy, oz), x_axis=(math.cos(ang), math.sin(ang), 0), y_axis=(-math.sin(ang), math.cos(ang), 0))
-
-# ---- part: frame ----
-p_frame = scad.set_body_appearance_rpart(scad.make_part_rpart("frame", make_link_solid(L0), name="机架"), color=(0.35, 0.40, 0.48), name="机架")
-# ---- part: crank ----
-p_crank = scad.set_body_appearance_rpart(scad.make_part_rpart("crank", make_link_solid(L1), name="曲柄"), color=(0.90, 0.42, 0.16), name="曲柄")
-# ---- part: coupler ----
-p_coupler = scad.set_body_appearance_rpart(scad.make_part_rpart("coupler", make_link_solid(L2), name="连杆"), color=(0.18, 0.52, 0.92), name="连杆")
-# ---- part: rocker ----
-p_rocker = scad.set_body_appearance_rpart(scad.make_part_rpart("rocker", make_link_solid(L3), name="摇杆"), color=(0.20, 0.72, 0.46), name="摇杆")
-# ---- part: pins ----
-pin_sol = scad.make_cylinder_rsolid(pin_r * 0.96, 3 * T + 4.0, bottom_face_center=(0, 0, -2.0))
-p_pin = scad.set_body_appearance_rpart(scad.make_part_rpart("pin", pin_sol, name="销轴"), color=(0.82, 0.84, 0.88), name="销轴")
-
-asm = scad.make_assembly_rassembly("four_bar", name="四连杆机构")
-asm = scad.add_component_rassembly(asm, p_frame, "frame", rot_pl(0, 0, 0, 0), name="机架")
-asm = scad.add_component_rassembly(asm, p_crank, "crank", rot_pl(0, 0, T, th1), name="曲柄")
-asm = scad.add_component_rassembly(asm, p_coupler, "coupler", rot_pl(bx, by, 2 * T, th2), name="连杆")
-asm = scad.add_component_rassembly(asm, p_rocker, "rocker", rot_pl(L0, 0, T, th3), name="摇杆")
-for idx, (px, py) in enumerate([(0, 0), (bx, by), (cx, cy), (L0, 0)], start=1):
-    asm = scad.add_component_rassembly(asm, p_pin, f"pin_{idx}", rot_pl(px, py, 0, 0), name=f"销轴{idx}")
-RESULT = asm
-```
-
-### 模板 B：啮合渐开线齿轮副（`scad.std.gear`）
-```python
-m, z1, z2, T, bore_r = P["m"], int(round(P["z1"])), int(round(P["z2"])), P["T"], P["bore_r"]
-def make_gear(n, hub_r=0.0, hub_h=0.0):
-    g = scad.std.gear.make_spur_gear_rsolid(n_teeth=n, module=m, gear_height=T)
-    if hub_r > 0 and hub_h > 0:
-        g = scad.union_rsolid(g, scad.make_cylinder_rsolid(hub_r, T + hub_h))
-    if bore_r > 0:
-        g = scad.cut_rsolid(g, scad.make_cylinder_rsolid(bore_r, T + hub_h + 2.0, bottom_face_center=(0, 0, -1.0)))
-    return g
-# ---- part: gear1 ----
-g1 = scad.set_body_appearance_rpart(scad.make_part_rpart("gear1", make_gear(z1, P["hub_r"], P["hub_h"]), name="主动轮"), color=(0.22, 0.50, 0.88), name="主动轮")
-# ---- part: gear2 ----
-g2 = scad.set_body_appearance_rpart(scad.make_part_rpart("gear2", make_gear(z2), name="从动轮"), color=(0.88, 0.45, 0.18), name="从动轮")
-phase = math.radians((1 - z2 % 2) * 180.0 / z2)
-cd = m * (z1 + z2) / 2.0
-asm = scad.make_assembly_rassembly("gear_pair", name="啮合齿轮副")
-asm = scad.add_component_rassembly(asm, g1, "gear1", scad.identity_placement_rplacement(), name="主动轮")
-asm = scad.add_component_rassembly(asm, g2, "gear2", scad.make_placement_rplacement((cd, 0, 0), x_axis=(math.cos(phase), math.sin(phase), 0), y_axis=(-math.sin(phase), math.cos(phase), 0)), name="从动轮")
-RESULT = asm
-```
-
-### 模板 C：光滑人体工学多部件鼠标（正交周期样条交集 + 共轮廓底壳 + 同向前端滚轮与按键分缝 + 圆角侧键）
-> 比例与曲面硬约束：
-> - 严禁把侧视或俯视光滑样条 `make_interpolated_spline_rwire` 退化改回多段线 `make_polyline_rwire`（否则机身出现明显折棱）；
-> - 正常鼠标尺寸下，滚轮半径 `wheel_r` 须控制在 **`8.0 ~ 10.0 mm`**（不要超过 `11 mm`），滚轮中心高度 `z ≈ H * 0.66 ~ 0.72`（仅顶部微露）；
-> - 侧键（每枚长度 `<= 16 mm`）必须贴合中前段侧腰局部半宽（`x` 在 `-0.12L ~ +0.12L`、`y ≈ -W * 0.45 ~ -W * 0.47`），禁止摆在尾部收窄区外侧导致悬空探出；
-> - `make_interpolated_spline_rwire` 仅接受关键字参数 `points=...` 和 `periodic=True/False`（不能传 `closed=True`）。
-```python
-# ---- datum & layout ----
-# +X = 鼠标前端(按键与滚轮区), -X = 鼠标后端(掌托), +Z = 顶部, Y=0 = 左右对称面
-L, W, H = P["length"], P["width"], P["height"]
-wheel_r, wheel_w, slot_w = P["wheel_r"], P["wheel_w"], P["slot_w"]
-base_t, btn_len, btn_h = P["base_t"], P["side_btn_len"], P["side_btn_h"]
-wheel_x = L * 0.22
-
-# 1. 俯视闭合光滑外轮廓（XY 平面周期样条，+X 前端收窄、中后段饱满收尾）
-def _plan_pts(scale_xy=1.0, z=0.0):
-    raw = [
-        ( L * 0.50,  0.0),      ( L * 0.42,  W * 0.34), ( L * 0.20,  W * 0.46),
-        (-L * 0.05,  W * 0.50), (-L * 0.32,  W * 0.44), (-L * 0.47,  W * 0.26),
-        (-L * 0.50,  0.0),
-        (-L * 0.47, -W * 0.26), (-L * 0.32, -W * 0.44), (-L * 0.05, -W * 0.50),
-        ( L * 0.20, -W * 0.46), ( L * 0.42, -W * 0.34),
-    ]
-    return [(x * scale_xy, y * scale_xy, z) for x, y in raw]
-
-top_wire = scad.make_interpolated_spline_rwire(points=_plan_pts(1.0, -2.0), periodic=True)
-plan_solid = scad.extrude_rsolid(scad.make_face_from_wire_rface(top_wire, normal=(0, 0, 1)), (0, 0, 1), H + 10.0)
-
-# 2. 侧视流线拱背轮廓（XZ 平面样条 + 底边闭合，沿 Y 拉伸后与俯视体求交）
-arch_pts = [
-    (-L * 0.54, -W * 0.60, 0.0),
-    (-L * 0.48, -W * 0.60, H * 0.48),
-    (-L * 0.28, -W * 0.60, H * 0.88),
-    (-L * 0.04, -W * 0.60, H * 1.00),
-    ( L * 0.20, -W * 0.60, H * 0.82),
-    ( L * 0.40, -W * 0.60, H * 0.46),
-    ( L * 0.54, -W * 0.60, 0.0),
-]
-arch_wire = scad.make_interpolated_spline_rwire(points=arch_pts, periodic=False)
-bot_edge = scad.make_segment_redge((L * 0.54, -W * 0.60, 0.0), (-L * 0.54, -W * 0.60, 0.0))
-side_wire = scad.make_wire_from_edges_rwire(list(ql.edges().resolve(arch_wire)) + [bot_edge])
-side_solid = scad.extrude_rsolid(scad.make_face_from_wire_rface(side_wire, normal=(0, 1, 0)), (0, 1, 0), W * 1.20)
-
-# ---- part: mouse_shell ----
-shell_body = scad.intersect_rsolid(plan_solid, side_solid)
-shell_body = cad_helpers.safe_fillet(shell_body, 5.0)
-slot_box = scad.make_box_rsolid(wheel_r * 2.5, slot_w, H * 0.60, bottom_face_center=(wheel_x, 0.0, H * 0.42))
-shell_body = scad.cut_rsolid(shell_body, slot_box)
-# 左右按键分缝与滚轮同位于 +X 前端区
-seam_box = scad.make_box_rsolid(L * 0.42, 1.4, H * 0.70, bottom_face_center=(L * 0.31, 0.0, H * 0.25))
-shell_body = scad.cut_rsolid(shell_body, seam_box)
-p_shell = cad_helpers.color_part("mouse_shell", shell_body, color=(0.16, 0.19, 0.24), name="鼠标上壳")
-
-# ---- part: scroll_wheel ----
-wheel_sol = scad.make_cylinder_rsolid(wheel_r, wheel_w, bottom_face_center=(0, 0, -wheel_w * 0.5))
-wheel_sol = scad.rotate_shape(wheel_sol, 90.0, axis=(1, 0, 0), origin=(0, 0, 0))
-wheel_sol = scad.translate_shape(wheel_sol, (wheel_x, 0.0, H * 0.72))
-p_wheel = cad_helpers.color_part("scroll_wheel", wheel_sol, color=(0.88, 0.42, 0.16), name="滚轮")
-
-# ---- part: side_buttons ----
-btn_sol = cad_helpers.rounded_box(btn_len, 4.5, btn_h, radius=1.5, bottom_face_center=(0.0, -W * 0.47, H * 0.34))
-p_btn = cad_helpers.color_part("side_buttons", btn_sol, color=(0.38, 0.44, 0.52), name="侧键")
-
-# ---- part: base_plate ----
-# 复用同一俯视样条内缩 0.93 倍拉伸底盘，确保底盘完全贴合且不露方角
-base_wire = scad.make_interpolated_spline_rwire(points=_plan_pts(0.93, 0.0), periodic=True)
-base_sol = scad.extrude_rsolid(scad.make_face_from_wire_rface(base_wire, normal=(0, 0, 1)), (0, 0, 1), base_t)
-p_base = cad_helpers.color_part("base_plate", base_sol, color=(0.28, 0.31, 0.36), name="底壳")
-
-RESULT = cad_helpers.assemble_parts(
-    "mouse_asm",
-    [("mouse_shell", p_shell, None, "鼠标上壳"), ("scroll_wheel", p_wheel, None, "滚轮"),
-     ("side_buttons", p_btn, None, "侧键"), ("base_plate", p_base, None, "底壳")],
-    name="人体工学鼠标",
-)
-```
+- **自主拆件与独立造型**：根据用户需求和注入的 SimpleCADAPI Skill 规范自主设计结构、零件拆分与定位坐标；**不要**套用与需求无关的固定尺寸或简陋积木拼接。
+- **曲面与工业外观**：流线型外壳（如鼠标、手柄、壳体）须用正交样条轮廓交集（`make_interpolated_spline_rwire(points=..., periodic=...)` + `intersect_rsolid`）或 `loft_rsolid` 多截面光滑放样；严禁用未倒圆的直棱方盒敷衍工业产品。
+- **零件比例与基准对齐**：所有零件共用统一坐标系基准（如 `+X=前端, -X=后端, +Z=上方, Y=0=对称面`）；滚轮/按键/侧键/孔位/关节必须处于真实物理贴合位置，装配体提交前务必通过 `run_notebook`（零悬浮、零严重干涉）及 `render_preview` 视觉自检。

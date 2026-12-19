@@ -955,3 +955,106 @@ def test_server_serves_scadpkg_and_workspace_files(tmp_path, monkeypatch):
     assert dl.status_code == 200
     assert dl.content == b"SCADPKG-TEST"
 
+
+def test_openai_compat_native_tool_calls_streaming(monkeypatch):
+    import urllib.request
+    from cadagent.harness import HARNESS_TOOL_SCHEMAS
+    from cadagent.llm import OpenAICompatClient
+
+    sse_lines = [
+        b'data: {"model":"deepseek-chat","choices":[{"delta":{"reasoning_content":"plan "}}]}\n',
+        b'data: {"model":"deepseek-chat","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"write_file","arguments":"{\\"path\\": \\"a.py\\", "}}]}}]}\n',
+        b'data: {"model":"deepseek-chat","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"content\\": \\"x = 1\\"}"}}]}}]}\n',
+        b'data: {"model":"deepseek-chat","usage":{"total_tokens":20},"choices":[{"delta":{}}]}\n',
+        b"data: [DONE]\n",
+    ]
+
+    class FakeResp:
+        headers = {"Content-Type": "text/event-stream"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            return iter(sse_lines)
+
+    seen_payloads = []
+
+    def fake_urlopen(req, timeout=60):
+        seen_payloads.append(json.loads(req.data.decode("utf-8")))
+        return FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    client = OpenAICompatClient(Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test"))
+    res = client.complete(
+        [{"role": "user", "content": "hi"}],
+        task="plan",
+        tools=HARNESS_TOOL_SCHEMAS,
+        on_stream=lambda k, c: None,
+    )
+    assert "tools" in seen_payloads[0]
+    assert "response_format" not in seen_payloads[0]
+    assert len(res.tool_calls) == 1
+    assert res.tool_calls[0]["name"] == "write_file"
+    assert res.tool_calls[0]["arguments"] == {"path": "a.py", "content": "x = 1"}
+
+
+def test_harness_render_preview_with_vlm_feedback(tmp_path):
+    from cadagent.harness import run_sca_harness
+
+    nb = """# /// script
+# [tool.simplecadapi]
+# id = "box_part"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    part = scad.make_part_rpart("box_part", scad.make_box_rsolid(20.0, 20.0, 10.0), name="方块")
+    return (part,)
+"""
+    ws_dir = tmp_path / "workspace"
+    turns = [
+        {"action": "write_file", "path": "box_part.py", "content": nb},
+        {"action": "render_preview", "path": "box_part.py"},
+        {"action": "write_file", "path": "box_part.py", "content": nb.replace("10.0", "15.0")},
+        {"action": "render_preview", "path": "box_part.py"},
+        {"action": "submit_workspace", "entry": "box_part.py", "part": "box_part", "summary": "ok"},
+    ]
+    vlm_calls = []
+
+    def fake_vlm(img_path, desc):
+        vlm_calls.append(img_path.exists())
+        if len(vlm_calls) == 1:
+            return {"enabled": True, "ok": False, "summary": "太薄", "issues": ["高度偏薄"], "fix_hint": "改为15mm"}
+        return {"enabled": True, "ok": True, "summary": "比例协调", "issues": [], "fix_hint": ""}
+
+    idx = {"i": 0}
+    seen_msgs = []
+
+    def fake_llm(msgs):
+        seen_msgs.append(msgs[-1]["content"])
+        p = turns[idx["i"]]
+        idx["i"] += 1
+        return p, {"model": "mock-ws"}
+
+    plan = run_sca_harness(
+        llm_complete=fake_llm,
+        initial_messages=[{"role": "user", "content": "build box"}],
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=60,
+        workspace_dir=ws_dir,
+        visual_review_fn=fake_vlm,
+    )
+    assert plan["features"][0]["op"] == "sca_notebook"
+    assert vlm_calls == [True, True]
+    assert any("视觉审图未通过" in m and "改为15mm" in m for m in seen_msgs)
+

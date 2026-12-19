@@ -39,6 +39,7 @@ class LLMResult:
     model: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     latency_ms: int = 0
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LLMClient(ABC):
@@ -500,23 +501,36 @@ class OpenAICompatClient(LLMClient):
         context: dict[str, Any] | None = None,
         temperature: float = 0.2,
         on_stream: Callable[[str, str], None] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> LLMResult:
-        payload: dict[str, Any] = {"model": self.model, "messages": messages}
-        # DeepSeek's reasoner rejects sampling knobs and JSON mode; leave the
-        # request to the model defaults there.
-        if not str(self.model).startswith("deepseek-reasoner"):
-            payload["temperature"] = temperature
-            if self.json_mode and task in {"clarify", "plan", "repair"}:
-                payload["response_format"] = {"type": "json_object"}
+        base_payload: dict[str, Any] = {"model": self.model, "messages": messages}
+        is_reasoner = str(self.model).startswith("deepseek-reasoner")
+        if not is_reasoner:
+            base_payload["temperature"] = temperature
 
+        want_tools = bool(tools) and not is_reasoner
         want_stream = on_stream is not None and task != "ping"
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key:
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
 
+        def _parse_tool_args(raw_args: str) -> dict[str, Any]:
+            raw = (raw_args or "").strip()
+            if not raw:
+                return {}
+            try:
+                return parse_json(raw)
+            except Exception:
+                return {}
+
         last_error: Exception | None = None
         for attempt in range(1, 4):
-            req_payload = dict(payload)
+            req_payload = dict(base_payload)
+            if want_tools:
+                req_payload["tools"] = tools
+                req_payload["tool_choice"] = "auto"
+            elif not is_reasoner and self.json_mode and task in {"clarify", "plan", "repair"}:
+                req_payload["response_format"] = {"type": "json_object"}
             if want_stream:
                 req_payload["stream"] = True
             data = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
@@ -533,6 +547,7 @@ class OpenAICompatClient(LLMClient):
                     ctype = (resp_headers.get("Content-Type") if resp_headers else "") or ""
                     if want_stream and "text/event-stream" in ctype.lower():
                         content_parts: list[str] = []
+                        tc_acc: dict[int, dict[str, Any]] = {}
                         resp_model = self.model
                         resp_usage: dict[str, Any] = {}
                         for raw_line in response:
@@ -559,30 +574,75 @@ class OpenAICompatClient(LLMClient):
                                 s_piece = str(c_piece)
                                 content_parts.append(s_piece)
                                 on_stream("content", s_piece)
+                            for tc in delta.get("tool_calls") or []:
+                                if not isinstance(tc, dict):
+                                    continue
+                                idx = int(tc.get("index", 0))
+                                slot = tc_acc.setdefault(
+                                    idx, {"id": "", "name": "", "arguments_parts": []}
+                                )
+                                if tc.get("id"):
+                                    slot["id"] = str(tc["id"])
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["name"] = str(fn["name"])
+                                arg_piece = fn.get("arguments")
+                                if arg_piece:
+                                    s_arg = str(arg_piece)
+                                    slot["arguments_parts"].append(s_arg)
+                                    on_stream("content", s_arg)
                         text = "".join(content_parts)
-                        if not text:
+                        parsed_tcs = [
+                            {
+                                "id": slot["id"],
+                                "name": slot["name"],
+                                "arguments": _parse_tool_args("".join(slot["arguments_parts"])),
+                            }
+                            for _, slot in sorted(tc_acc.items())
+                            if slot["name"]
+                        ]
+                        if not text and not parsed_tcs:
                             raise LLMError("模型流式返回了空内容。")
                         return LLMResult(
                             text=text,
                             model=resp_model,
                             usage=resp_usage,
                             latency_ms=int((time.perf_counter() - started) * 1000),
+                            tool_calls=parsed_tcs,
                         )
 
                     body = json.loads(response.read().decode("utf-8"))
                 message = (body.get("choices") or [{}])[0].get("message") or {}
                 text = message.get("content") or ""
-                if not text:
+                parsed_tcs = []
+                for tc in message.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "")
+                    if name:
+                        parsed_tcs.append(
+                            {
+                                "id": str(tc.get("id") or ""),
+                                "name": name,
+                                "arguments": _parse_tool_args(str(fn.get("arguments") or "")),
+                            }
+                        )
+                if not text and not parsed_tcs:
                     raise LLMError(f"模型返回了空内容：{json.dumps(body, ensure_ascii=False)[:400]}")
                 return LLMResult(
                     text=text,
                     model=body.get("model", self.model),
                     usage=body.get("usage", {}),
                     latency_ms=int((time.perf_counter() - started) * 1000),
+                    tool_calls=parsed_tcs,
                 )
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:800]
                 last_error = LLMError(f"HTTP {exc.code}: {detail}")
+                if exc.code == 400 and want_tools:
+                    want_tools = False
+                    continue
                 if exc.code == 400 and want_stream:
                     want_stream = False
                     continue
@@ -733,7 +793,7 @@ def build_llm(settings: Settings) -> LLMClient:
 
 
 _VISION_MODEL_RE = re.compile(
-    r"(gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-sonnet|claude-opus|gemini|qwen.*vl|glm-4v)",
+    r"(gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-sonnet|claude-opus|gemini|qwen.*vl|glm-4v|glm-4\.5v)",
     re.I,
 )
 
@@ -743,7 +803,16 @@ def is_vision_configured(settings: Settings) -> bool:
     if settings.using_mock and not settings.vision_model:
         return False
     if settings.vision_model:
-        return bool(settings.vision_api_key or (settings.api_key and not settings.preset.codex_cli) or settings.vision_base_url)
+        v_prov = settings.vision_provider or settings.provider
+        v_preset = providers.get_provider(v_prov)
+        saved_v_key = settings.provider_configs.get(v_preset.key, {}).get("api_key", "")
+        return bool(
+            settings.vision_api_key
+            or saved_v_key
+            or v_preset.configured_key(settings.api_keys)
+            or (settings.api_key and not settings.preset.codex_cli)
+            or settings.vision_base_url
+        )
     if settings.preset.codex_cli:
         return False
     return bool(_VISION_MODEL_RE.search(settings.model or ""))
@@ -762,9 +831,10 @@ def review_render_with_vlm(
 
     v_provider = settings.vision_provider or settings.provider
     preset = providers.get_provider(v_provider)
+    saved_entry = settings.provider_configs.get(preset.key, {})
     v_model = settings.vision_model or settings.model
-    v_base = (settings.vision_base_url or preset.base_url or settings.base_url).rstrip("/")
-    v_key = settings.vision_api_key
+    v_base = (settings.vision_base_url or saved_entry.get("base_url") or preset.base_url or settings.base_url).rstrip("/")
+    v_key = settings.vision_api_key or saved_entry.get("api_key", "")
     if not v_key and not preset.codex_cli:
         v_key = preset.configured_key(settings.api_keys)
     if not v_key and not settings.preset.codex_cli:
@@ -774,11 +844,14 @@ def review_render_with_vlm(
 
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
     prompt = (
-        "你是 CAD 建模质量评审（Role 3/4 Visual Reviewer）。请仔细看这张 CAD 四视图/透视图：\n"
+        "你是严格的工业设计 & CAD 装配质量评审专家（Role 3/4 Visual Reviewer）。请仔细审视这张四视图/透视图：\n"
         f"用户需求：{request_text}\n"
         f"模型简介：{part_summary}\n"
-        "检查 3 件事：1) 是否有零件明显悬浮脱节；2) 是否有明显不合理穿模/错位；3) 外观结构是否严重违背需求。\n"
-        '仅输出 JSON：{"ok": true或false, "summary": "一句中文评价", "issues": ["问题..."], "fix_hint": "给建模代码的修改建议（通过则为空字符串）"}'
+        "请逐项严格核对（只要存在任何明显缺陷就必须判 ok=false，不要敷衍放行）：\n"
+        "1) 外观轮廓与曲面光顺度：是否符合工业产品比例与造型（例如曲面鼠标不应退化成棱角方盒、滚轮不应过大突出、连杆/支架不应过粗过薄）；\n"
+        "2) 零件贴合与定位：是否有部件悬浮脱节、侧键/按键/滚轮/盖子与主体明显错位或探出轮廓外；\n"
+        "3) 实体穿模与干涉：不同颜色零件之间是否存在明显的非配合穿插或遮挡。\n"
+        '仅输出 JSON：{"ok": true或false, "summary": "一句客观中文评价", "issues": ["具体问题1", "..."], "fix_hint": "精确到零件/坐标/尺寸的修改建议（通过则为空字符串）"}'
     )
     payload: dict[str, Any] = {
         "model": v_model,

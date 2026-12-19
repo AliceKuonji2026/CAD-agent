@@ -224,6 +224,8 @@ def run_sca_harness(
         # Enforce teacher's Verify-First gate on complex tasks when requested
         if require_probe and probe_idx == 0 and not probe_nudged:
             probe_nudged = True
+            if on_stage:
+                on_stage("verify_gate")
             if on_trace:
                 on_trace(
                     {

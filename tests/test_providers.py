@@ -5,7 +5,15 @@ import pytest
 
 from cadagent import providers
 from cadagent.config import Settings, load_settings
-from cadagent.llm import CodexCLIClient, LLMError, MockLLM, OpenAICompatClient, build_llm, parse_json
+from cadagent.llm import (
+    CodexCLIClient,
+    LLMError,
+    MockLLM,
+    OpenAICompatClient,
+    build_llm,
+    is_vision_configured,
+    parse_json,
+)
 
 
 def test_unknown_provider_falls_back_to_custom():
@@ -140,3 +148,13 @@ def test_explicit_base_url_survives_provider_switch():
     )
     assert settings.using_mock is False
     assert settings.base_url == "http://10.0.0.5:8000/v1"
+
+
+def test_gemini_provider_preset_enables_vision():
+    preset = providers.get_provider("gemini")
+    assert preset.key == "gemini"
+    assert "generativelanguage.googleapis.com" in preset.base_url
+    assert preset.api_key_env == "GEMINI_API_KEY"
+    settings = Settings(api_keys={"GEMINI_API_KEY": "gem-test-key"}).with_model(provider="gemini")
+    assert settings.using_mock is False
+    assert is_vision_configured(settings) is True

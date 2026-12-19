@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from . import providers
 from .config import Settings, load_settings
 from .glb import build_highlighted_glb
-from .llm import LLMError, build_llm
+from .llm import LLMError, build_llm, is_vision_configured
 from .orchestrator import (
     ALLOWED_PATCHES_BY_PART,
     MOUSE_RANGES,
@@ -325,6 +325,11 @@ def _config_payload() -> dict[str, Any]:
         "base_url": ACTIVE_SETTINGS.base_url,
         "temperature": ACTIVE_SETTINGS.temperature,
         "using_mock": ACTIVE_SETTINGS.using_mock,
+        "vision_enabled": is_vision_configured(ACTIVE_SETTINGS),
+        "vision_model": (
+            ACTIVE_SETTINGS.vision_model
+            or (ACTIVE_SETTINGS.model if is_vision_configured(ACTIVE_SETTINGS) else "")
+        ),
         "fallback_reason": getattr(llm, "fallback_reason", "") or "",
         "providers": presets,
     }

@@ -513,17 +513,168 @@ const progressLabels = {
   received: '正在读取建模需求…',
   clarify: '正在分析建模条件…',
   plan: '正在制定建模方案…',
+  verify_gate: '正在执行复杂模型探针门禁…',
   read_doc: '正在查阅 SimpleCADAPI 文档…',
+  list_ops: '正在查询 SimpleCADAPI 操作目录…',
   probe: '正在执行探针试算…',
   modify_params: '正在应用参数…',
   build: '正在生成几何模型…',
   validate: '正在校验模型…',
-  visual_review: '正在检查模型外观…',
+  visual_review: '正在进行视觉审图…',
   repair: '正在自动修复模型…',
   preview: '正在准备 3D 预览…',
 };
 
-async function requestModel(action, body) {
+const stepLabels = {
+  received: '接收需求',
+  clarify: '需求分析',
+  plan: '模型规划',
+  verify_gate: 'Verify-First 门禁',
+  read_doc: '查阅文档',
+  list_ops: '查询目录',
+  probe: '几何探针',
+  submit_model: '提交方案',
+  build: '内核编译',
+  validate: '几何校验',
+  visual_review: '视觉审图',
+  repair: '自动修复',
+  modify_params: '参数重建',
+  preview: '生成预览',
+};
+
+function formatElapsed(ms) {
+  const sec = Math.max(0, Math.floor((ms || 0) / 1000));
+  const m = String(Math.floor(sec / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function renderRunStepsHtml(steps, activeStage) {
+  const pills = (steps || []).map((t) => {
+    const label = stepLabels[t.action] || t.action || 'step';
+    const badge = t.ok ? 'DONE' : 'FAIL';
+    const cls = t.ok ? 'ok' : 'fail';
+    const detail = t.detail ? ` · ${escapeHtml(t.detail)}` : '';
+    const ms = t.latency_ms ? `${escapeHtml(t.latency_ms)}ms` : '';
+    return `<div class="run-step-pill ${cls}"><span class="run-step-cmd">&gt;_ ${escapeHtml(label)}${detail}</span><span class="run-step-meta">${ms}</span><span class="run-step-badge ${cls}">${badge}</span></div>`;
+  });
+  if (activeStage && activeStage !== 'preview') {
+    const label = stepLabels[activeStage] || activeStage;
+    pills.push(`<div class="run-step-pill run"><span class="run-step-cmd">&gt;_ ${escapeHtml(label)}…</span><span class="run-step-badge run">RUN</span></div>`);
+  }
+  return pills.join('');
+}
+
+function createProgressCard(initialLabel, baseTraceCount = 0) {
+  const box = el('chatMessages');
+  const card = document.createElement('div');
+  card.className = 'run-card running';
+  const startedAt = Date.now();
+  card.dataset.baseTraceCount = String(baseTraceCount);
+  card.innerHTML = `
+    <div class="run-card-head">
+      <span class="run-dot" aria-hidden="true"></span>
+      <span class="run-card-stage">${escapeHtml(initialLabel || '正在处理…')}</span>
+      <span class="run-card-chars"></span>
+      <span class="run-card-timer">00:00</span>
+    </div>
+    <details class="run-thinking" open>
+      <summary>THINKING · 思考过程</summary>
+      <div class="run-thinking-body">正在连接模型推理…</div>
+    </details>
+    <div class="run-steps"></div>
+    <div class="artifact-cards"></div>
+  `;
+  box.appendChild(card);
+  box.scrollTop = box.scrollHeight;
+  const timerId = setInterval(() => {
+    const tEl = card.querySelector('.run-card-timer');
+    if (tEl) tEl.textContent = formatElapsed(Date.now() - startedAt);
+  }, 1000);
+  card._timerId = timerId;
+  card._startedAt = startedAt;
+  return card;
+}
+
+function updateProgressCard(card, progress) {
+  if (!card || !progress) return;
+  const stageEl = card.querySelector('.run-card-stage');
+  const charsEl = card.querySelector('.run-card-chars');
+  const thinkBody = card.querySelector('.run-thinking-body');
+  const stepsEl = card.querySelector('.run-steps');
+  const label = progressLabels[progress.stage];
+  if (stageEl && label) stageEl.textContent = label;
+  if (charsEl) {
+    charsEl.textContent = progress.stream_chars ? `已生成 ${progress.stream_chars} 字` : '';
+  }
+  if (thinkBody) {
+    const nextText = (progress.thinking || '').trim() || (progress.stream_chars ? `模型已输出 ${progress.stream_chars} 字符，正在整理结构化 CAD 脚本…` : '模型正在思考几何规划与坐标基准…');
+    if (thinkBody.textContent !== nextText) {
+      thinkBody.textContent = nextText;
+      thinkBody.scrollTop = thinkBody.scrollHeight;
+    }
+  }
+  if (stepsEl) {
+    const base = Number(card.dataset.baseTraceCount || 0);
+    const slice = (progress.trace || []).slice(base);
+    const html = renderRunStepsHtml(slice, progress.stage);
+    if (stepsEl.dataset.key !== html) {
+      stepsEl.dataset.key = html;
+      stepsEl.innerHTML = html;
+      const box = el('chatMessages');
+      if (box) box.scrollTop = box.scrollHeight;
+    }
+  }
+}
+
+function finalizeProgressCard(card, snap, failed, errMsg = '') {
+  if (!card) return;
+  if (card._timerId) {
+    clearInterval(card._timerId);
+    card._timerId = null;
+  }
+  const elapsed = formatElapsed(Date.now() - (card._startedAt || Date.now()));
+  const timerEl = card.querySelector('.run-card-timer');
+  if (timerEl) timerEl.textContent = elapsed;
+  card.classList.remove('running');
+  card.classList.add(failed ? 'fail' : 'done');
+
+  const details = card.querySelector('.run-thinking');
+  if (details) details.open = false;
+
+  const base = Number(card.dataset.baseTraceCount || 0);
+  const steps = (snap?.trace || []).slice(base);
+  const stepsEl = card.querySelector('.run-steps');
+  if (stepsEl && steps.length) {
+    stepsEl.innerHTML = renderRunStepsHtml(steps, null);
+  }
+  const stageEl = card.querySelector('.run-card-stage');
+  if (stageEl) {
+    stageEl.textContent = failed
+      ? `执行中断${errMsg ? '：' + errMsg : ''}`
+      : `执行完成 · 共 ${steps.length || 1} 步`;
+  }
+
+  const artBox = card.querySelector('.artifact-cards');
+  if (artBox && !failed && snap?.status === 'model_ready') {
+    const items = [];
+    if (snap.artifacts?.step) {
+      items.push(`<a class="artifact-card" href="${escapeHtml(snap.artifacts.step)}" download="model.step"><span><strong>model.step</strong><small>AP242 装配体 STEP</small></span><span class="artifact-dl">下载</span></a>`);
+    }
+    if (snap.artifacts?.stl) {
+      items.push(`<a class="artifact-card" href="${escapeHtml(snap.artifacts.stl)}" download="model.stl"><span><strong>model.stl</strong><small>3D 打印网格</small></span><span class="artifact-dl">下载</span></a>`);
+    }
+    if (snap.artifacts?.views_4panel) {
+      items.push(`<button type="button" class="artifact-card artifact-btn" data-open-validation="1"><span><strong>四视图检查图</strong><small>BREP 多视角渲染</small></span><span class="artifact-dl">查看</span></button>`);
+    }
+    artBox.innerHTML = items.join('');
+    artBox.querySelectorAll('[data-open-validation]').forEach((btn) => {
+      btn.addEventListener('click', () => document.querySelector('.tab-btn[data-tab="validation"]')?.click());
+    });
+  }
+}
+
+async function requestModel(action, body, { card = null } = {}) {
   const url = `/api/session/${state.sessionId}`;
   const operationId = crypto.randomUUID();
   const controller = new AbortController();
@@ -537,14 +688,15 @@ async function requestModel(action, body) {
           const label = progressLabels[progress.stage];
           if (label && el('busyText').textContent !== label) el('busyText').textContent = label;
           renderTrace(progress.trace);
+          if (card) updateProgressCard(card, progress);
         }
       }
     } catch {
       // A transient progress request failure leaves the modeling request running.
     }
-    if (!controller.signal.aborted) timer = setTimeout(poll, 500);
+    if (!controller.signal.aborted) timer = setTimeout(poll, 400);
   };
-  timer = setTimeout(poll, 250);
+  timer = setTimeout(poll, 200);
   try {
     const res = await fetch(`${url}/${action}`, {
       method: 'POST',
@@ -1027,11 +1179,15 @@ async function sendChat(text) {
   const msg = (text || '').trim();
   if (!msg || state.busy) return;
   setBusy('正在建模…', { showPreview: true });
+  let card = null;
   try {
     if (!state.sessionId) await initSession();
+    const baseTraceCount = (state.snapshot?.trace || []).length;
     appendChat('user', msg);
     el('chatInput').value = '';
-    const snap = await requestModel('chat', { message: msg });
+    card = createProgressCard('正在读取建模需求…', baseTraceCount);
+    const snap = await requestModel('chat', { message: msg }, { card });
+    finalizeProgressCard(card, snap, snap.status === 'failed');
     let reply = replyText(snap);
     if (snap.questions && snap.questions.length) {
       const questions = snap.questions.map((q) => q.text || q.prompt).filter(Boolean);
@@ -1045,6 +1201,7 @@ async function sendChat(text) {
     }
     await renderSnapshot(snap, { fitCamera: true });
   } catch (err) {
+    if (card) finalizeProgressCard(card, null, true, err.message);
     appendChat('agent', `请求异常：${err.message}`, true);
   } finally {
     setBusy();

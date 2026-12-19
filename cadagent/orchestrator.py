@@ -442,6 +442,9 @@ class AgentSession:
         self._progress_lock = Lock()
         self._operation_id: str | None = None
         self._stage: str | None = None
+        self._op_started_at: float | None = None
+        self._thinking_text: str = ""
+        self._stream_chars: int = 0
         if saved_run is not None and not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", saved_run):
             raise ValueError("无效的会话编号。")
         self.session_id = saved_run or ("s_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6])
@@ -1699,21 +1702,36 @@ class AgentSession:
         with self._progress_lock:
             self._operation_id = operation_id
             self._stage = stage
+            self._op_started_at = time.perf_counter()
+            self._thinking_text = ""
+            self._stream_chars = 0
         try:
             yield
         finally:
-            self.set_stage(None)
+            with self._progress_lock:
+                self._stage = None
+                self._op_started_at = None
 
     def set_stage(self, stage: str | None) -> None:
         with self._progress_lock:
             self._stage = stage
 
+    def _on_llm_stream(self, kind: str, chunk: str) -> None:
+        with self._progress_lock:
+            self._stream_chars += len(chunk)
+            if kind == "thinking":
+                self._thinking_text = (self._thinking_text + chunk)[-4000:]
+
     def read_progress(self) -> dict[str, Any]:
         # The request producing this trace owns the model lock until it returns.
         with self._progress_lock:
+            elapsed_ms = int((time.perf_counter() - self._op_started_at) * 1000) if self._op_started_at else 0
             return {
                 "operation_id": self._operation_id,
                 "stage": self._stage,
+                "elapsed_ms": elapsed_ms,
+                "thinking": self._thinking_text[-1200:],
+                "stream_chars": self._stream_chars,
                 "trace": self.trace_events[-50:],
             }
 
@@ -1731,12 +1749,24 @@ class AgentSession:
         last_error: Exception | None = None
         cur_messages = list(messages)
         for _ in range(2):
-            result = self.llm.complete(
-                cur_messages,
-                task=task,
-                context=self._context(text),
-                temperature=self.settings.temperature,
-            )
+            with self._progress_lock:
+                self._thinking_text = ""
+                self._stream_chars = 0
+            if isinstance(self.llm, OpenAICompatClient):
+                result = self.llm.complete(
+                    cur_messages,
+                    task=task,
+                    context=self._context(text),
+                    temperature=self.settings.temperature,
+                    on_stream=self._on_llm_stream,
+                )
+            else:
+                result = self.llm.complete(
+                    cur_messages,
+                    task=task,
+                    context=self._context(text),
+                    temperature=self.settings.temperature,
+                )
             self._log_event(
                 "llm",
                 {

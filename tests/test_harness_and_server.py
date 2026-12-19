@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from cadagent import desktop, server
 from cadagent.config import PROJECT_ROOT, Settings
 from cadagent.harness import run_sca_harness
-from cadagent.llm import LLMClient, LLMResult
+from cadagent.llm import LLMClient, LLMResult, OpenAICompatClient
 from cadagent.orchestrator import AgentSession
 from cadagent.sca_docs import list_catalog_ops, load_teacher_skill_batch, read_skill_page
 from cadagent.schemas import AgentStatus
@@ -649,3 +649,66 @@ def test_harness_list_ops_action(tmp_path):
     assert out["part"] == "block"
     assert [ev["action"] for ev in trace] == ["list_ops", "submit_model"]
     assert "make_interpolated_spline_rwire" in seen_msgs[1][-1]["content"]
+
+
+def test_openai_compat_streaming_updates_thinking_and_content(monkeypatch):
+    sse_lines = [
+        b'data: {"model":"deepseek-v4-pro","choices":[{"delta":{"reasoning_content":"step1 "}}]}\n',
+        b'data: {"choices":[{"delta":{"reasoning_content":"step2"}}]}\n',
+        b'data: {"choices":[{"delta":{"content":"{\\"ok\\": "}}]}\n',
+        b'data: {"choices":[{"delta":{"content":"true}"}}],"usage":{"total_tokens":12}}\n',
+        b"data: [DONE]\n",
+    ]
+
+    class _FakeHeaders:
+        def get(self, key, default=""):
+            return "text/event-stream; charset=utf-8" if key.lower() == "content-type" else default
+
+    class _FakeResp:
+        headers = _FakeHeaders()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            return iter(sse_lines)
+
+    monkeypatch.setattr("cadagent.llm.urllib.request.urlopen", lambda req, timeout=60: _FakeResp())
+
+    settings = Settings(provider="deepseek", model="deepseek-v4-pro", api_key="sk-test")
+    client = OpenAICompatClient(settings)
+    events: list[tuple[str, str]] = []
+    res = client.complete(
+        [{"role": "user", "content": "hi"}],
+        task="plan",
+        on_stream=lambda kind, chunk: events.append((kind, chunk)),
+    )
+    assert res.text == '{"ok": true}'
+    assert res.model == "deepseek-v4-pro"
+    assert res.usage == {"total_tokens": 12}
+    assert ("thinking", "step1 ") in events
+    assert ("thinking", "step2") in events
+    assert ("content", '{"ok": ') in events
+
+
+def test_server_config_and_progress_fields(tmp_path, monkeypatch):
+    test_settings = Settings(
+        provider="mock",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    monkeypatch.setattr(server, "SESSIONS", {})
+
+    client = TestClient(server.app)
+    cfg = client.get("/api/config").json()
+    assert "vision_enabled" in cfg
+    assert any(p["key"] == "gemini" for p in cfg["providers"])
+
+    sid = client.post("/api/session").json()["session_id"]
+    prog = client.get(f"/api/session/{sid}/progress").json()
+    assert set(prog.keys()) >= {"operation_id", "stage", "elapsed_ms", "thinking", "stream_chars", "trace"}

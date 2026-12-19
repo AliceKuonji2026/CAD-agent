@@ -91,6 +91,16 @@ PROVIDERS: dict[str, ProviderPreset] = {
         api_key_env="OPENAI_API_KEY",
         json_mode=True,
     ),
+    "gemini": ProviderPreset(
+        key="gemini",
+        label="Google Gemini（支持视觉审图）",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model="gemini-2.5-pro",
+        models=("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"),
+        api_key_env="GEMINI_API_KEY",
+        json_mode=True,
+        note="原生支持多模态视觉审图（自动查看四视图检查造型与装配错位）。",
+    ),
     "zhipu": ProviderPreset(
         key="zhipu",
         label="智谱 GLM",

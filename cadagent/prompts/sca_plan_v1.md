@@ -140,7 +140,11 @@ RESULT = asm
 ```
 
 ### 模板 C：光滑人体工学多部件鼠标（正交周期样条交集 + 共轮廓底壳 + 同向前端滚轮与按键分缝 + 圆角侧键）
-> 注意：`make_interpolated_spline_rwire` 仅接受关键字参数 `points=...` 和 `periodic=True/False`（不能传 `closed=True`）。
+> 比例与曲面硬约束：
+> - 严禁把侧视或俯视光滑样条 `make_interpolated_spline_rwire` 退化改回多段线 `make_polyline_rwire`（否则机身出现明显折棱）；
+> - 正常鼠标尺寸下，滚轮半径 `wheel_r` 须控制在 **`8.0 ~ 10.0 mm`**（不要超过 `11 mm`），滚轮中心高度 `z ≈ H * 0.66 ~ 0.72`（仅顶部微露）；
+> - 侧键（每枚长度 `<= 16 mm`）必须贴合中前段侧腰局部半宽（`x` 在 `-0.12L ~ +0.12L`、`y ≈ -W * 0.45 ~ -W * 0.47`），禁止摆在尾部收窄区外侧导致悬空探出；
+> - `make_interpolated_spline_rwire` 仅接受关键字参数 `points=...` 和 `periodic=True/False`（不能传 `closed=True`）。
 ```python
 # ---- datum & layout ----
 # +X = 鼠标前端(按键与滚轮区), -X = 鼠标后端(掌托), +Z = 顶部, Y=0 = 左右对称面

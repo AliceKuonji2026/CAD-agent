@@ -20,7 +20,7 @@ import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import providers
 from .config import Settings
@@ -492,6 +492,7 @@ class OpenAICompatClient(LLMClient):
         task: str,
         context: dict[str, Any] | None = None,
         temperature: float = 0.2,
+        on_stream: Callable[[str, str], None] | None = None,
     ) -> LLMResult:
         payload: dict[str, Any] = {"model": self.model, "messages": messages}
         # DeepSeek's reasoner rejects sampling knobs and JSON mode; leave the
@@ -501,13 +502,17 @@ class OpenAICompatClient(LLMClient):
             if self.json_mode and task in {"clarify", "plan", "repair"}:
                 payload["response_format"] = {"type": "json_object"}
 
+        want_stream = on_stream is not None and task != "ping"
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key:
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
 
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         last_error: Exception | None = None
         for attempt in range(1, 4):
+            req_payload = dict(payload)
+            if want_stream:
+                req_payload["stream"] = True
+            data = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
             started = time.perf_counter()
             try:
                 request = urllib.request.Request(
@@ -517,6 +522,46 @@ class OpenAICompatClient(LLMClient):
                     method="POST",
                 )
                 with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                    resp_headers = getattr(response, "headers", None)
+                    ctype = (resp_headers.get("Content-Type") if resp_headers else "") or ""
+                    if want_stream and "text/event-stream" in ctype.lower():
+                        content_parts: list[str] = []
+                        resp_model = self.model
+                        resp_usage: dict[str, Any] = {}
+                        for raw_line in response:
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line or line.startswith(":") or not line.startswith("data:"):
+                                continue
+                            chunk_str = line[5:].strip()
+                            if chunk_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(chunk_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if chunk.get("model"):
+                                resp_model = str(chunk["model"])
+                            if isinstance(chunk.get("usage"), dict):
+                                resp_usage = chunk["usage"]
+                            delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
+                            r_piece = delta.get("reasoning_content")
+                            if r_piece:
+                                on_stream("thinking", str(r_piece))
+                            c_piece = delta.get("content")
+                            if c_piece:
+                                s_piece = str(c_piece)
+                                content_parts.append(s_piece)
+                                on_stream("content", s_piece)
+                        text = "".join(content_parts)
+                        if not text:
+                            raise LLMError("模型流式返回了空内容。")
+                        return LLMResult(
+                            text=text,
+                            model=resp_model,
+                            usage=resp_usage,
+                            latency_ms=int((time.perf_counter() - started) * 1000),
+                        )
+
                     body = json.loads(response.read().decode("utf-8"))
                 message = (body.get("choices") or [{}])[0].get("message") or {}
                 text = message.get("content") or ""
@@ -531,6 +576,9 @@ class OpenAICompatClient(LLMClient):
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:800]
                 last_error = LLMError(f"HTTP {exc.code}: {detail}")
+                if exc.code == 400 and want_stream:
+                    want_stream = False
+                    continue
                 if exc.code not in (429, 500, 502, 503, 504):
                     break
             except Exception as exc:  # network errors

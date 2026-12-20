@@ -285,11 +285,12 @@ def list_workspace_files(workspace_dir: Path) -> list[dict[str, Any]]:
 
 
 def check_assembly_interference(
-    entries: list[dict[str, Any]], *, max_pairs: int = 40
+    entries: list[dict[str, Any]], *, max_pairs: int = 40, time_budget_s: float = 6.0
 ) -> list[dict[str, Any]]:
     """Pairwise solid-solid volume interference check via ``scad.intersect_rsolid``."""
     if len(entries) < 2:
         return []
+    started = time.perf_counter()
     inspected: list[tuple[dict[str, Any], list[float], float]] = []
     for entry in entries:
         sol = entry.get("solid")
@@ -307,7 +308,7 @@ def check_assembly_interference(
     for i in range(n):
         ea, ba, va = inspected[i]
         for j in range(i + 1, n):
-            if checked >= max_pairs:
+            if checked >= max_pairs or (time.perf_counter() - started) > time_budget_s:
                 return pairs
             eb, bb, vb = inspected[j]
             # Fast AABB overlap rejection
@@ -536,51 +537,32 @@ def _render_notebook_preview_inproc(
     if run.product is None:
         raise ValueError(f"notebook {entry_path.name} produced no product")
 
-    pkg_path = preview_dir / "preview.scadpkg"
-    step_path = preview_dir / "preview.step"
-    views_path = preview_dir / "preview_4panel.png"
-    vp_path = preview_dir / "preview_viewport.png"
-
-    scad.capture(run.definition, pkg_path)
-    export_product_package_to_step(pkg_path, step_path)
+    metrics = ops.export_model(run.product, preview_dir)
+    image_path = str(metrics.get("views_4panel") or "")
+    if not image_path or not Path(image_path).is_file():
+        vp = preview_dir / "viewport.png"
+        if vp.is_file() and vp.stat().st_size > 0:
+            image_path = str(vp)
 
     solids, entries, _, _ = ops._normalize_export_target(run.product)
-    image_path = ""
-    try:
-        render_step_views_rpath(str(step_path), str(views_path), dpi=140)
-        if views_path.is_file() and views_path.stat().st_size > 0:
-            image_path = str(views_path)
-    except Exception:
-        pass
-    if not image_path:
-        scad.render_screenshot_rpath(
-            solids[0] if len(solids) == 1 else solids,
-            str(vp_path),
-            image_size=(1100, 760),
-        )
-        if vp_path.is_file() and vp_path.stat().st_size > 0:
-            image_path = str(vp_path)
-
-    parts_info: list[dict[str, Any]] = []
-    for ent in entries:
-        insp = inspect_shape_rbrepinspection(ent["solid"].wrapped)
-        parts_info.append(
-            {
-                "id": ent["id"],
-                "name": ent["name"],
-                "volume": round(float(insp.volume), 2),
-                "bbox": [round(float(v), 3) for v in insp.bounding_box],
-            }
-        )
-    diag = ops._assembly_spatial_diagnostics(parts_info)
-    interference_pairs = check_assembly_interference(entries)
+    diag = metrics.get("assembly_diagnostics") or {}
+    parts_summary = [
+        {
+            "id": p.get("id"),
+            "name": p.get("name"),
+            "volume": round(float(p.get("volume", 0.0)), 2),
+            "bbox": p.get("bbox"),
+        }
+        for p in (metrics.get("parts") or [])
+    ]
+    interference_pairs = check_assembly_interference(entries, time_budget_s=6.0)
     return {
         "entry": entry_path.name,
         "product_kind": type(run.product).__name__,
         "image_path": image_path,
         "summary": {
             "solid_count": len(solids),
-            "parts": parts_info,
+            "parts": parts_summary,
             "floating_parts": diag.get("floating_parts", []),
         },
         "interference_pairs": interference_pairs,
@@ -678,6 +660,51 @@ def render_workspace_preview(
     }
 
 
+def _try_capture_scadpkg(
+    ws_root: Path,
+    entry_path: Path,
+    pkg_path: Path,
+    overrides: dict[str, Any],
+    *,
+    timeout_s: int = 25,
+) -> bool:
+    """Best-effort bounded ``scad.capture(..., include_scene=False)`` in a subprocess."""
+    root = Path(__file__).resolve().parents[1].resolve()
+    driver = (
+        "from pathlib import Path; import simplecadapi as scad; "
+        "from simplecadapi.runtime import run_notebook; "
+        f"r = run_notebook(Path({str(entry_path)!r}), overrides={overrides or None!r}, cache=True); "
+        f"scad.capture(r.definition, Path({str(pkg_path)!r}), include_scene=False)"
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": os.pathsep.join([str(root), str(ws_root)]),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONWARNINGS": "ignore::RuntimeWarning",
+        "PYTHONHASHSEED": "0",
+        "MPLBACKEND": "Agg",
+        "HOME": os.environ.get("HOME", ""),
+    }
+    if os.name == "nt":
+        for key in ("TEMP", "TMP", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-s", "-c", driver],
+            cwd=ws_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        return proc.returncode == 0 and pkg_path.is_file() and pkg_path.stat().st_size > 0
+    except Exception:
+        return False
+
+
 def run_and_export_notebook(
     workspace_dir: str | Path,
     entry_rel: str,
@@ -686,7 +713,7 @@ def run_and_export_notebook(
     out_dir: str | Path = ".",
     cache: bool = True,
 ) -> dict[str, Any]:
-    """Execute entry Marimo notebook and export ``.scadpkg``, AP242DIS STEP, STL, and PNGs."""
+    """Execute entry Marimo notebook and export AP242DIS STEP, STL, PNGs, and bounded ``.scadpkg``."""
     ws_root = Path(workspace_dir).resolve()
     entry_path = _safe_workspace_path(ws_root, entry_rel)
     out = Path(out_dir).resolve()
@@ -700,76 +727,23 @@ def run_and_export_notebook(
     if run.product is None:
         raise ValueError(f"notebook {entry_rel} produced no product")
 
-    pkg_path = out / "model.scadpkg"
-    step_path = out / "model.step"
-    stl_path = out / "model.stl"
-    png_path = out / "viewport.png"
-    views_4panel_path = out / "views_4panel.png"
-
-    scad.capture(run.definition, pkg_path)
-    export_product_package_to_step(pkg_path, step_path)
-    export_product_package_to_stl(pkg_path, stl_path)
-
-    solids, entries, constraint_solved, constraint_residuals = ops._normalize_export_target(
-        run.product
-    )
-    scad.render_screenshot_rpath(
-        solids[0] if len(solids) == 1 else solids,
-        str(png_path),
-        image_size=(1100, 760),
-    )
-
-    parts_info: list[dict[str, Any]] = []
-    if len(entries) > 1 or any(e.get("color") is not None for e in entries):
-        parts_dir = out / "parts"
-        parts_dir.mkdir(parents=True, exist_ok=True)
-        for entry in entries:
-            safe_id = "".join(
-                ch if ch.isalnum() or ch in "_-" else "_" for ch in str(entry["id"])
-            )
-            sub_stl = parts_dir / f"{safe_id}.stl"
-            ops.export_stl_shape(entry["solid"].wrapped, str(sub_stl))
-            part_insp = inspect_shape_rbrepinspection(entry["solid"].wrapped)
-            parts_info.append(
-                {
-                    "id": entry["id"],
-                    "name": entry["name"],
-                    "stl": str(sub_stl),
-                    "volume": float(part_insp.volume),
-                    "bbox": [round(float(v), 3) for v in part_insp.bounding_box],
-                    "color": entry["color"],
-                }
-            )
-
-    try:
-        render_step_views_rpath(str(step_path), str(views_4panel_path), dpi=140)
-    except Exception:
-        pass
-
-    inspection = inspect_step_rbrepinspection(str(step_path))
-    assembly_diag = ops._assembly_spatial_diagnostics(parts_info)
-    assembly_diag["interference_pairs"] = check_assembly_interference(entries)
-
+    # Export STEP (AP242DIS), STL, per-part STLs, viewport & 4-panel PNGs via fast path (~2-3s).
     p = dict(params or {})
-    metrics: dict[str, Any] = {
-        "valid": bool(inspection.valid),
-        "step_schema": "AP242DIS",
-        "scadpkg": str(pkg_path),
-        "notebook_entry": entry_rel,
-        "notebook_cells": _summarize_notebook_cells(run.cells),
-        "volume": float(inspection.volume),
-        "surface_area": float(inspection.surface_area),
-        "bbox": [float(v) for v in inspection.bounding_box],
-        "counts": inspection.counts,
-        "parts": parts_info,
-        "assembly_diagnostics": assembly_diag,
-        "views_4panel": str(views_4panel_path) if views_4panel_path.exists() else None,
-        "constraint_solved": constraint_solved,
-        "constraint_residuals": constraint_residuals,
-        "angle": p["angle"] if "angle" in p else p.get("support_angle"),
-        "notch_w": p["notch_w"] if "notch_w" in p else p.get("notch_width"),
-        "params": p,
-    }
+    metrics = ops.export_model(run.product, out, meta=p)
+
+    solids, entries, _, _ = ops._normalize_export_target(run.product)
+    assembly_diag = metrics.get("assembly_diagnostics") or {}
+    assembly_diag["interference_pairs"] = check_assembly_interference(entries, time_budget_s=6.0)
+    metrics["assembly_diagnostics"] = assembly_diag
+    metrics["notebook_entry"] = entry_rel
+    metrics["notebook_cells"] = _summarize_notebook_cells(run.cells)
+
+    pkg_path = out / "model.scadpkg"
+    if _try_capture_scadpkg(ws_root, entry_path, pkg_path, overrides, timeout_s=25):
+        metrics["scadpkg"] = str(pkg_path)
+    else:
+        metrics["scadpkg"] = None
+
     (out / "metrics.json").write_text(
         json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8"
     )

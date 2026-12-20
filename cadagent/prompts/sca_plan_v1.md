@@ -11,8 +11,8 @@
      - **单元测试 / 装配验证（含 Cell 级缓存 + 实体干涉检测）**：`run_notebook`（逐个零件测通后再测总装，确认 `returncode == 0`、`floating_parts == []` 且无严重 `interference_pairs`）。
      - **渲染四视图并视觉自检**：`render_preview`（在总装 `run_notebook` 通过后调用，自动渲染四视图并触发视觉模型评审外观光顺度、比例、贴合度与穿模；若返回不通过，按 `fix_hint` 用 `write_file` 修改对应零件并重检）。
      - **查看/列出工作区**：`list_files`、`read_file`。
-     - **提交工作区产品**：`submit_workspace`（系统会自动打包 `model.scadpkg`、导出 `AP242DIS` STEP、STL 与四视图）。
-     - **注**：若当前模型支持原生工具调用（Function Calling），请直接调用对应工具函数；否则按 JSON 动作对象格式输出。
+     - **提交工作区产品**：`submit_workspace(entry="product.py", part="...", summary="...", params_json='{"w": 80.0}', checks_json='[{"id": "solid_valid", "kind": "geometry", "expected": true}, {"id": "volume_positive", "kind": "geometry", "expected": true}]')`（系统会自动打包导出 `AP242DIS` STEP、STL 与四视图）。
+     - **注**：请直接调用已注册的函数工具（Function Calling）；字典/数组参数若工具签名为 `*_json` 字符串请传入合法 JSON 字符串。
    - **Marimo 多文件规范（务必遵守）**：
      - 每个笔记本文件顶部**必须**有 PEP 723 脚本头 `# /// script` + `# [tool.simplecadapi]`（仅允许键：`id`, `revision`, `kind`, `tolerance_profile`, `inputs`），且 **`id` 必须与该文件顶层 `make_part_rpart("...", ...)` 或 `make_assembly_rassembly("...", ...)` 的 `part_id` / `assembly_id` 完全一致**！
      - **每个可调参数单独放一个 `@app.cell`**（否则同时覆盖部分参数会报 `override them together`）。

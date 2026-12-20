@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Lock, RLock
 from typing import Any, Iterator
 
+from .agents_harness import is_agents_sdk_available, run_openai_agents_harness
 from .cadlib import GENERIC_OPS, OPS
 from .compiler import CompileError, compile_plan, eval_expression, find_referenced_params
 from .config import Settings
@@ -1864,13 +1865,28 @@ class AgentSession:
                 and isinstance(self.llm, (OpenAICompatClient, CodexCLIClient))
                 and bool(_COMPLEX_REQUEST_RE.search(f"{self._last_request}\n{text}\n{self._part_type()}"))
             )
-            pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] = deque()
-            tools = HARNESS_TOOL_SCHEMAS if isinstance(self.llm, OpenAICompatClient) else None
             visual_fn = (
                 (lambda img_path, desc: review_render_with_vlm(self.settings, img_path, self._last_request, desc))
                 if is_vision_configured(self.settings)
                 else None
             )
+            if isinstance(self.llm, OpenAICompatClient) and is_agents_sdk_available():
+                return run_openai_agents_harness(
+                    settings=self.settings,
+                    system_instructions=messages[0]["content"],
+                    user_prompt=messages[1]["content"],
+                    workspace_dir=self.session_dir / "workspace",
+                    probe_root=self.session_dir / f"probes_v{self.version + 1}",
+                    project_root=self.settings.project_root,
+                    timeout_s=self.settings.timeout_s,
+                    max_turns=24,
+                    on_trace=self._record_trace,
+                    on_stage=lambda stage: self.set_stage(stage or task),
+                    on_stream=self._on_llm_stream,
+                    visual_review_fn=visual_fn,
+                )
+            pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] = deque()
+            tools = HARNESS_TOOL_SCHEMAS if isinstance(self.llm, OpenAICompatClient) else None
             return run_sca_harness(
                 llm_complete=lambda msgs: self._single_json_call(
                     msgs, task, text, tools=tools, pending_actions=pending_actions

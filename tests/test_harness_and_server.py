@@ -1154,3 +1154,119 @@ def _(scad):
     assert plan["features"][0]["op"] == "sca_notebook"
     assert idx["i"] == len(queue)
 
+
+def test_openai_agents_harness_uses_official_sdk_and_stops_on_submit(tmp_path, monkeypatch):
+    import agents
+    from cadagent.agents_harness import is_agents_sdk_available, run_openai_agents_harness
+
+    assert is_agents_sdk_available() is True
+
+    nb = """# /// script
+# [tool.simplecadapi]
+# id = "sdk_part"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p = scad.make_part_rpart("sdk_part", scad.make_box_rsolid(20.0, 20.0, 10.0), name="方块")
+    return (p,)
+"""
+
+    class FakeRunResult:
+        final_output = "SUBMITTED_OK"
+
+        async def stream_events(self):
+            if False:
+                yield None
+
+    def fake_run_streamed(agent, input, max_turns=10, **kwargs):
+        tools_by_name = {t.name: t for t in agent.tools}
+
+        async def _drive():
+            from agents.tool_context import ToolContext
+
+            def _ctx(tname, arg_str):
+                return ToolContext(context=None, tool_name=tname, tool_call_id=f"call_{tname}", tool_arguments=arg_str)
+
+            w_arg = json.dumps({"path": "sdk_part.py", "content": nb})
+            w_res = await tools_by_name["write_file"].on_invoke_tool(_ctx("write_file", w_arg), w_arg)
+            assert "sdk_part.py" in str(w_res)
+            r_arg = json.dumps({"path": "sdk_part.py", "overrides_json": "{}"})
+            r_res = await tools_by_name["run_notebook"].on_invoke_tool(_ctx("run_notebook", r_arg), r_arg)
+            assert '"returncode": 0' in str(r_res)
+            s_arg = json.dumps(
+                {
+                    "entry": "sdk_part.py",
+                    "part": "sdk_part",
+                    "summary": "SDK 测试零件",
+                    "params_json": "{}",
+                }
+            )
+            s_res = await tools_by_name["submit_workspace"].on_invoke_tool(_ctx("submit_workspace", s_arg), s_arg)
+            assert str(s_res) == "SUBMITTED_OK"
+
+        class _Streamed:
+            final_output = "SUBMITTED_OK"
+
+            async def stream_events(self_inner):
+                await _drive()
+                if False:
+                    yield None
+
+        return _Streamed()
+
+    monkeypatch.setattr(agents.Runner, "run_streamed", staticmethod(fake_run_streamed))
+    ws = tmp_path / "workspace"
+    traces = []
+    plan = run_openai_agents_harness(
+        settings=Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test"),
+        system_instructions="sys",
+        user_prompt="build sdk_part",
+        workspace_dir=ws,
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        on_trace=traces.append,
+    )
+    assert plan["features"][0]["op"] == "sca_notebook"
+    assert plan["features"][0]["args"]["entry"] == "sdk_part.py"
+    assert [t["action"] for t in traces] == ["write_file", "run_notebook", "submit_workspace"]
+
+
+def test_run_and_export_notebook_fast_path_on_complex_assembly(tmp_path, monkeypatch):
+    from cadagent import sca_workspace
+
+    ws = tmp_path / "workspace"
+    out = tmp_path / "out"
+    nb = """# /// script
+# [tool.simplecadapi]
+# id = "fast_part"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p = scad.make_part_rpart("fast_part", scad.make_box_rsolid(30.0, 20.0, 10.0), name="快导件")
+    return (p,)
+"""
+    sca_workspace.write_workspace_file(ws, "fast_part.py", nb)
+    monkeypatch.setattr(sca_workspace, "_try_capture_scadpkg", lambda *args, **kwargs: False)
+
+    metrics = sca_workspace.run_and_export_notebook(ws, "fast_part.py", out_dir=out)
+    assert metrics["valid"] is True
+    assert metrics["step_schema"] == "AP242DIS"
+    assert metrics["scadpkg"] is None
+    assert (out / "model.step").is_file()
+    assert (out / "model.stl").is_file()
+    assert (out / "views_4panel.png").is_file()
+    assert (out / "metrics.json").is_file()
+

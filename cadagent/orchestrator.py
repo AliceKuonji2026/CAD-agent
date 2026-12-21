@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import time
 import uuid
 from collections import deque
@@ -445,11 +447,19 @@ class AgentSession:
         self.acceptance = acceptance or []
         self.lock = RLock()
         self._progress_lock = Lock()
+        self._log_lock = Lock()
         self._operation_id: str | None = None
         self._stage: str | None = None
         self._op_started_at: float | None = None
         self._thinking_text: str = ""
         self._stream_chars: int = 0
+        self._steer_queue: deque[dict[str, Any]] = deque()
+        self._steer_history: list[dict[str, Any]] = []
+        self._live_workspace: dict[str, dict[str, Any]] = {}
+        self._live_code_file: str = ""
+        self._live_code_text: str = ""
+        self._live_preview_rev: int = 0
+        self._live_parts: list[dict[str, Any]] = []
         if saved_run is not None and not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", saved_run):
             raise ValueError("无效的会话编号。")
         self.session_id = saved_run or ("s_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6])
@@ -751,10 +761,16 @@ class AgentSession:
             plan = self.plan.model_copy(deep=True)
             plan.params.update(clean)
             resolved_params = {k: float(v) for k, v in plan.params.items()}
+            mapping = GENERIC_BBOX_PARAMS.get(part, {})
+            dynamic_ids = set(clean) | set(mapping)
+            for rc in self._raw_checks:
+                if isinstance(rc.expected, str):
+                    s = rc.expected.strip()
+                    if s.startswith("=") or s.startswith("$"):
+                        dynamic_ids.add(rc.id)
             if self._raw_checks:
                 plan.checks, _ = self._resolve_checks(self._raw_checks, resolved_params)
             else:
-                mapping = GENERIC_BBOX_PARAMS.get(part, {})
                 for check in plan.checks:
                     if check.id in clean:
                         check.expected = clean[check.id]
@@ -763,9 +779,13 @@ class AgentSession:
                         if part == "flange_plate" and check.id in {"bbox_x", "bbox_y"}:
                             val *= 2.0
                         check.expected = val
+            static_dim_ids = {"bbox_x", "bbox_y", "bbox_z", "volume", "surface_area"}
+            plan.checks = [
+                c for c in plan.checks if not (c.id in static_dim_ids and c.id not in dynamic_ids)
+            ]
             self.plan = plan
             self._log_event("modify", {"patch": clean, "note": note})
-            return self._build(self.plan)
+            return self._build(self.plan, skip_visual_review=True)
         if part in GENERIC_PARTS:
             allowed = ALLOWED_PATCHES_BY_PART.get(part, {})
             clean: dict[str, float] = {}
@@ -879,6 +899,10 @@ class AgentSession:
             merged = current.model_dump() if current else {"name": name}
             merged.update(payload)
             merged["name"] = name
+            if merged.get("status") not in {"missing", "suggested", "confirmed", "conflicting"}:
+                merged["status"] = "missing"
+            if merged.get("source") not in {"user", "agent"}:
+                merged["source"] = "agent"
             self.state.slots[name] = Slot(**merged)
         self._compute_ready()
 
@@ -1504,7 +1528,7 @@ class AgentSession:
         return None
 
     # -- build / repair ----------------------------------------------------
-    def _build(self, plan: ModelPlan) -> AgentResponse:
+    def _build(self, plan: ModelPlan, *, skip_visual_review: bool = False) -> AgentResponse:
         self.repair_count = 0
         previous_viewport = self.last_success_viewport
         report: ValidationReport | None = None
@@ -1564,7 +1588,13 @@ class AgentSession:
                     "latency_ms": report.runtime_ms,
                 }
             )
-            if report.passed and run_dir is not None and not isinstance(self.llm, MockLLM) and is_vision_configured(self.settings):
+            if (
+                report.passed
+                and not skip_visual_review
+                and run_dir is not None
+                and not isinstance(self.llm, MockLLM)
+                and is_vision_configured(self.settings)
+            ):
                 self.set_stage("visual_review")
                 review_img = run_dir / "views_4panel.png"
                 if not review_img.exists():
@@ -1601,6 +1631,29 @@ class AgentSession:
                             self.last_validation = report
                 except Exception:
                     pass
+            if report.passed and not skip_visual_review and not isinstance(self.llm, MockLLM):
+                late_notes = self.consume_steering()
+                if late_notes and self.repair_count < self.settings.max_repairs:
+                    self._record_trace(
+                        {
+                            "step": len(self.trace_events) + 1,
+                            "action": "steer_applied",
+                            "detail": "构建完成前采纳用户补充意见: " + " | ".join(late_notes)[:140],
+                            "ok": True,
+                        }
+                    )
+                    self.last_error_log = (
+                        "用户中途补充的改进意见（最高优先级，请立即修改模型）：\n"
+                        + "\n".join(f"- {n}" for n in late_notes)
+                    )
+                    report = ValidationReport(
+                        passed=False,
+                        checks=report.checks,
+                        failures=report.failures,
+                        suggested_fix=self.last_error_log,
+                        runtime_ms=report.runtime_ms,
+                    )
+                    self.last_validation = report
             if report.passed or self.repair_count >= self.settings.max_repairs:
                 break
             self.repair_count += 1
@@ -1729,12 +1782,37 @@ class AgentSession:
 
     @contextmanager
     def track_operation(self, operation_id: str | None, stage: str) -> Iterator[None]:
+        ws_dir = self.session_dir / "workspace"
+        seeded_files: dict[str, dict[str, Any]] = {}
+        if stage == "received":
+            shutil.rmtree(self.session_dir / "live", ignore_errors=True)
+            if ws_dir.exists():
+                try:
+                    for item in list_workspace_files(ws_dir):
+                        p = str(item.get("path") or "")
+                        if p:
+                            seeded_files[p] = {
+                                "path": p,
+                                "kind": str(item.get("kind") or ("assembly" if Path(p).name == "product.py" else "module")),
+                                "size": int(item.get("size") or 0),
+                                "status": "existing",
+                                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                            }
+                except Exception:
+                    pass
         with self._progress_lock:
             self._operation_id = operation_id
             self._stage = stage
             self._op_started_at = time.perf_counter()
             self._thinking_text = ""
             self._stream_chars = 0
+            self._steer_queue.clear()
+            self._steer_history.clear()
+            self._live_workspace = seeded_files
+            self._live_code_file = ""
+            self._live_code_text = ""
+            self._live_preview_rev = 0
+            self._live_parts = []
         try:
             yield
         finally:
@@ -1746,6 +1824,68 @@ class AgentSession:
         with self._progress_lock:
             self._stage = stage
 
+    def queue_steering(self, text: str) -> dict[str, Any]:
+        """Queue mid-run user improvement feedback without waiting on ``self.lock``."""
+        msg = (text or "").strip()
+        if not msg:
+            raise ValueError("empty steering message")
+        entry = {
+            "id": uuid.uuid4().hex[:8],
+            "text": msg,
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "applied": False,
+        }
+        with self._progress_lock:
+            if self._operation_id is None or self._stage is None:
+                raise RuntimeError("当前没有正在执行的建模任务。")
+            self._steer_queue.append(entry)
+            self._steer_history.append(entry)
+            self.trace_events.append(
+                {
+                    "ts": datetime.now().isoformat(timespec="milliseconds"),
+                    "version": self.version,
+                    "step": len(self.trace_events) + 1,
+                    "action": "user_steer",
+                    "detail": msg[:160],
+                    "ok": True,
+                    "latency_ms": 0,
+                }
+            )
+        self._log_event("user_steer", entry)
+        return dict(entry)
+
+    def consume_steering(self) -> list[str]:
+        """Atomically pop all queued user steering messages and mark them applied."""
+        with self._progress_lock:
+            if not self._steer_queue:
+                return []
+            popped = list(self._steer_queue)
+            self._steer_queue.clear()
+            popped_ids = {item["id"] for item in popped}
+            for item in self._steer_history:
+                if item.get("id") in popped_ids:
+                    item["applied"] = True
+            return [str(item["text"]) for item in popped]
+
+    def update_live_workspace(self, event: dict[str, Any]) -> None:
+        """Record live workspace file writes, notebook run states, and incremental GLB updates."""
+        with self._progress_lock:
+            path = str(event.get("path") or "").strip()
+            if path:
+                cur = dict(self._live_workspace.get(path) or {"path": path})
+                for key in ("kind", "size", "status", "volume", "part_count", "error"):
+                    if key in event and event[key] is not None:
+                        cur[key] = event[key]
+                cur["path"] = path
+                cur["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                self._live_workspace[path] = cur
+            if event.get("content") is not None and path:
+                self._live_code_file = path
+                self._live_code_text = str(event["content"])
+            if event.get("live_preview_updated"):
+                self._live_preview_rev += 1
+                self._live_parts = list(event.get("live_parts") or [])
+
     def _on_llm_stream(self, kind: str, chunk: str) -> None:
         with self._progress_lock:
             self._stream_chars += len(chunk)
@@ -1756,6 +1896,13 @@ class AgentSession:
         # The request producing this trace owns the model lock until it returns.
         with self._progress_lock:
             elapsed_ms = int((time.perf_counter() - self._op_started_at) * 1000) if self._op_started_at else 0
+            live_files = sorted(
+                (dict(v) for v in self._live_workspace.values()),
+                key=lambda item: (
+                    1 if (item.get("kind") == "assembly" or Path(str(item.get("path", ""))).name == "product.py") else 0,
+                    str(item.get("path", "")),
+                ),
+            )
             return {
                 "operation_id": self._operation_id,
                 "stage": self._stage,
@@ -1763,6 +1910,12 @@ class AgentSession:
                 "thinking": self._thinking_text[-1200:],
                 "stream_chars": self._stream_chars,
                 "trace": self.trace_events[-50:],
+                "live_workspace_files": live_files,
+                "live_code_file": self._live_code_file,
+                "live_code": self._live_code_text[-16000:],
+                "live_preview_rev": self._live_preview_rev,
+                "live_parts": list(self._live_parts),
+                "steering_messages": [dict(x) for x in self._steer_history],
             }
 
     def _record_trace(self, event: dict[str, Any]) -> None:
@@ -1871,6 +2024,13 @@ class AgentSession:
                 else None
             )
             if isinstance(self.llm, OpenAICompatClient) and is_agents_sdk_available():
+                raw_turns = os.environ.get("CADAGENT_HARNESS_MAX_TURNS", "48").strip()
+                try:
+                    harness_max_turns = max(12, min(80, int(raw_turns)))
+                except ValueError:
+                    harness_max_turns = 48
+                if task == "repair":
+                    harness_max_turns = min(harness_max_turns, 24)
                 return run_openai_agents_harness(
                     settings=self.settings,
                     system_instructions=messages[0]["content"],
@@ -1879,11 +2039,14 @@ class AgentSession:
                     probe_root=self.session_dir / f"probes_v{self.version + 1}",
                     project_root=self.settings.project_root,
                     timeout_s=self.settings.timeout_s,
-                    max_turns=24,
+                    max_turns=harness_max_turns,
                     on_trace=self._record_trace,
                     on_stage=lambda stage: self.set_stage(stage or task),
                     on_stream=self._on_llm_stream,
                     visual_review_fn=visual_fn,
+                    consume_steering_fn=self.consume_steering,
+                    on_live_update=self.update_live_workspace,
+                    live_preview_dir=self.session_dir / "live",
                 )
             pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] = deque()
             tools = HARNESS_TOOL_SCHEMAS if isinstance(self.llm, OpenAICompatClient) else None
@@ -1900,6 +2063,9 @@ class AgentSession:
                 on_stage=lambda stage: self.set_stage(stage or task),
                 require_probe=need_probe,
                 visual_review_fn=visual_fn,
+                consume_steering_fn=self.consume_steering,
+                on_live_update=self.update_live_workspace,
+                live_preview_dir=self.session_dir / "live",
             )
         payload, meta = self._single_json_call(messages, task, text)
         self._record_trace(
@@ -1999,5 +2165,6 @@ class AgentSession:
             "event": event,
             "payload": payload,
         }
-        with self.conversation_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with self._log_lock:
+            with self.conversation_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")

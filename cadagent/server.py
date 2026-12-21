@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import uuid
+from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -23,6 +24,7 @@ from . import providers
 from .config import Settings, load_settings
 from .glb import build_highlighted_glb
 from .llm import LLMError, build_llm, is_vision_configured
+from .motion import bake_motion_sequence, detect_motion_candidates
 from .orchestrator import (
     ALLOWED_PATCHES_BY_PART,
     MOUSE_RANGES,
@@ -31,7 +33,7 @@ from .orchestrator import (
     extract_model_parts,
 )
 from .schemas import AgentResponse, AgentStatus
-from .sca_workspace import list_workspace_files
+from .sca_workspace import _safe_workspace_path, list_workspace_files
 from .studio_versions import StudioSession, context_path, latest_version, select_version
 
 _DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -79,6 +81,10 @@ class ChatRequest(EditRequest):
     operation_id: str | None = Field(default=None, max_length=64)
 
 
+class SteerRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+
 class ResumeRequest(BaseModel):
     run_id: str = Field(pattern=r"^s_\d{8}_\d{6}_[0-9a-f]{6}$")
 
@@ -87,6 +93,14 @@ class ParamsRequest(EditRequest):
     patch: dict[str, float] = Field(default_factory=dict)
     note: str = "Three.js 实时参数调整"
     operation_id: str | None = Field(default=None, max_length=64)
+
+
+class MotionBakeRequest(BaseModel):
+    param: str
+    start: float
+    end: float
+    steps: int = Field(default=24, ge=4, le=48)
+    loop: bool | None = None
 
 
 class ModelConfigRequest(BaseModel):
@@ -179,7 +193,13 @@ def _version_model_url(session: AgentSession, sid: str, ver: int) -> str | None:
     parts_info = metrics.get("parts") or []
     if len(parts_info) > 1 or any(p.get("color") is not None for p in parts_info):
         glb = vdir / "preview.glb"
-        if not glb.exists() and parts_info:
+        needs_build = not glb.exists()
+        if not needs_build:
+            try:
+                needs_build = b"cadagent-smooth-v2" not in glb.read_bytes()[:512]
+            except OSError:
+                needs_build = True
+        if needs_build and parts_info:
             part_stls = []
             for p in parts_info:
                 if not p.get("stl"):
@@ -280,6 +300,10 @@ def _session_snapshot(
         },
         "plan": session.plan.model_dump(mode="json") if session.plan else None,
         "param_specs": param_specs,
+        "motion_candidates": detect_motion_candidates(
+            session.plan.params if session.plan else None,
+            part_count=len([p for p in parts if p.get("id") != "__all__"]),
+        ),
         "parts": parts,
         "workspace_files": list_workspace_files(session.session_dir / "workspace"),
         "model_url": model_url,
@@ -476,6 +500,107 @@ def get_session(session_id: str) -> dict[str, Any]:
         return _session_snapshot(session, session_id)
 
 
+@app.get("/api/history/runs")
+def list_history_runs(limit: int = 100) -> dict[str, Any]:
+    """Scan local runs_dir for non-empty conversation.jsonl sessions so the UI can auto-import them."""
+    runs_dir = ACTIVE_SETTINGS.runs_dir
+    if not runs_dir.is_dir():
+        return {"runs": []}
+    clamped = max(1, min(500, int(limit)))
+    parsed: list[dict[str, Any]] = []
+    for entry in runs_dir.iterdir():
+        if not entry.is_dir() or not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", entry.name):
+            continue
+        item = _parse_run_history(entry)
+        if item is not None:
+            parsed.append(item)
+    parsed.sort(key=lambda r: r.get("updated_at", 0), reverse=True)
+    return {"runs": parsed[:clamped]}
+
+
+def _parse_run_history(run_dir: Path) -> dict[str, Any] | None:
+    conv_file = run_dir / "conversation.jsonl"
+    if not conv_file.is_file():
+        return None
+    messages: list[dict[str, Any]] = []
+    try:
+        lines = conv_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        event = rec.get("event")
+        ts_raw = rec.get("ts")
+        payload = rec.get("payload")
+        if not isinstance(payload, dict) or not isinstance(ts_raw, str):
+            continue
+        try:
+            epoch_ms = int(datetime.fromisoformat(ts_raw).timestamp() * 1000)
+        except ValueError:
+            continue
+        if event == "modify" and isinstance(payload.get("patch"), dict):
+            changes = [
+                f"{k}={v}"
+                for k, v in payload["patch"].items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            if changes:
+                messages.append(
+                    {
+                        "role": "user",
+                        "text": f"调整参数 {'、'.join(changes)}",
+                        "error": False,
+                        "time": epoch_ms,
+                    }
+                )
+            continue
+        if event not in {"user", "agent"}:
+            continue
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        error = payload.get("status") == "failed"
+        if event == "agent":
+            text = re.sub(
+                r"\s*STEP:\s+[^\n]*?model\.step；截图:\s+[^\n]*?viewport\.png",
+                "",
+                text,
+            )
+            questions = [
+                q.get("text") or q.get("prompt")
+                for q in (payload.get("questions") or [])
+                if isinstance(q, dict) and isinstance(q.get("text") or q.get("prompt"), str)
+            ]
+            if questions:
+                text += "\n" + "\n".join(f"• {q}" for q in questions)
+        if messages and messages[-1]["role"] == event and messages[-1]["text"] == text:
+            continue
+        messages.append({"role": event, "text": text, "error": bool(error), "time": epoch_ms})
+    if not messages:
+        return None
+    ver_dirs = [p for p in run_dir.glob("v*") if p.is_dir() and re.fullmatch(r"v\d+", p.name)]
+    has_model = any(
+        (vd / name).is_file() and (vd / name).stat().st_size > 0
+        for vd in ver_dirs
+        for name in ("model.step", "model.stl", "preview.glb")
+    )
+    return {
+        "id": run_dir.name,
+        "messages": messages,
+        "has_model": has_model,
+        "version_count": len(ver_dirs),
+        "updated_at": messages[-1]["time"],
+    }
+
+
 @app.post("/api/session/resume")
 def resume_session(req: ResumeRequest) -> dict[str, Any]:
     with SESSIONS_LOCK:
@@ -525,7 +650,69 @@ async def get_session_progress(session_id: str) -> JSONResponse:
     session = SESSIONS.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="session not found")
-    return JSONResponse(session.read_progress(), headers={"Cache-Control": "no-store"})
+    data = session.read_progress()
+    if data.get("live_preview_rev", 0) > 0 and (session.session_dir / "live" / "live_preview.glb").is_file():
+        data["live_model_url"] = f"/api/session/{session_id}/live/live_preview.glb"
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/session/{session_id}/steer")
+async def steer_session(session_id: str, req: SteerRequest) -> dict[str, Any]:
+    session = SESSIONS.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    try:
+        entry = session.queue_steering(req.message)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail="当前没有正在执行的建模任务，请直接发送新消息。") from exc
+    return {"ok": True, "queued": entry}
+
+
+@app.get("/api/session/{session_id}/workspace/{filepath:path}")
+def get_workspace_file(session_id: str, filepath: str) -> JSONResponse:
+    session = SESSIONS.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    ws_dir = (session.session_dir / "workspace").resolve()
+    try:
+        target = _safe_workspace_path(ws_dir, filepath)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="forbidden workspace path") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="workspace file not found")
+    rel_posix = target.relative_to(ws_dir).as_posix()
+    text = target.read_text(encoding="utf-8", errors="replace")
+    return JSONResponse(
+        {"path": rel_posix, "content": text, "size": target.stat().st_size},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/session/{session_id}/live/{filepath:path}")
+def get_live_preview_file(session_id: str, filepath: str) -> FileResponse:
+    session = SESSIONS.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    base = (session.session_dir / "live").resolve()
+    target = (base / filepath).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="forbidden path") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="live preview file not found")
+    media_map = {
+        ".glb": "model/gltf-binary",
+        ".stl": "model/stl",
+        ".json": "application/json",
+    }
+    return FileResponse(
+        target,
+        media_type=media_map.get(target.suffix.lower()),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/session/{session_id}/chat")
@@ -563,6 +750,64 @@ async def update_params(session_id: str, req: ParamsRequest) -> dict[str, Any]:
             return _session_snapshot(session, session_id, response)
 
     return await anyio.to_thread.run_sync(respond)
+
+
+@app.post("/api/session/{session_id}/motion/bake")
+async def bake_motion(session_id: str, req: MotionBakeRequest) -> dict[str, Any]:
+    if session_id not in SESSIONS:
+        raise HTTPException(status_code=404, detail="session not found")
+    session = SESSIONS[session_id]
+
+    def run_bake() -> dict[str, Any]:
+        with session.lock:
+            if session.plan is None:
+                raise HTTPException(status_code=400, detail="当前会话还没有可驱动的模型。")
+            ver = session.version or latest_version(session)
+            if ver <= 0:
+                raise HTTPException(status_code=400, detail="当前版本没有可驱动的几何产物。")
+            run_dir = session.session_dir / f"v{ver}"
+            if not run_dir.exists():
+                raise HTTPException(status_code=404, detail="未找到当前版本目录。")
+            try:
+                result = bake_motion_sequence(
+                    session.plan,
+                    session.session_dir,
+                    run_dir,
+                    param=req.param,
+                    start=req.start,
+                    end=req.end,
+                    steps=req.steps,
+                    loop=req.loop,
+                    timeout_s=max(session.settings.timeout_s, 120),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if result.get("mode") == "mesh":
+                result["frame_urls"] = [
+                    f"/api/session/{session_id}/motion/{rel}"
+                    for rel in (result.get("frame_files") or [])
+                ]
+            result["version"] = ver
+            return result
+
+    return await anyio.to_thread.run_sync(run_bake)
+
+
+@app.get("/api/session/{session_id}/motion/{rel_path:path}")
+def get_motion_frame(session_id: str, rel_path: str) -> FileResponse:
+    if session_id not in SESSIONS:
+        raise HTTPException(status_code=404, detail="session not found")
+    session = SESSIONS[session_id]
+    ver = session.version or latest_version(session)
+    base = (session.session_dir / f"v{ver}" / "motion").resolve()
+    target = (base / rel_path).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="forbidden path") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="motion frame not found")
+    return FileResponse(target, media_type="model/gltf-binary")
 
 
 @app.get("/api/session/{session_id}/artifact/{ver_dir}/{filepath:path}")

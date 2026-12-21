@@ -62,6 +62,14 @@ def _parse_json_list(raw: str) -> list[Any]:
         return []
 
 
+def _infer_file_kind(path: str, content: str) -> str:
+    if "make_assembly_rassembly" in content or Path(path).name == "product.py":
+        return "assembly"
+    if "make_part_rpart" in content:
+        return "part"
+    return "module"
+
+
 def run_openai_agents_harness(
     *,
     settings: Settings,
@@ -71,11 +79,14 @@ def run_openai_agents_harness(
     probe_root: Path,
     project_root: Path,
     timeout_s: int,
-    max_turns: int = 24,
+    max_turns: int = 48,
     on_trace: Callable[[dict[str, Any]], None] | None = None,
     on_stage: Callable[[str | None], None] | None = None,
     on_stream: Callable[[str, str], None] | None = None,
     visual_review_fn: Callable[[Path, str], dict[str, Any]] | None = None,
+    consume_steering_fn: Callable[[], list[str]] | None = None,
+    on_live_update: Callable[[dict[str, Any]], None] | None = None,
+    live_preview_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the modeling/repair loop via ``openai-agents`` ``Runner.run_streamed``."""
     from agents import (
@@ -89,6 +100,11 @@ def run_openai_agents_harness(
         set_tracing_disabled,
     )
     from openai import AsyncOpenAI
+    try:
+        from agents.exceptions import MaxTurnsExceeded
+    except Exception:
+        class MaxTurnsExceeded(Exception):
+            pass
 
     set_tracing_disabled(True)
     workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -113,6 +129,16 @@ def run_openai_agents_harness(
                 }
             )
 
+    def _drain_steering_suffix() -> str:
+        notes = consume_steering_fn() if consume_steering_fn else []
+        if not notes:
+            return ""
+        _emit_trace("steer_applied", " | ".join(notes)[:160], True, 0)
+        return (
+            "\n\n【用户中途补充的改进意见（最高优先级，请立即采纳并调整对应代码与尺寸后再验证提交）】\n"
+            + "\n".join(f"- {n}" for n in notes)
+        )
+
     @function_tool
     def read_doc(names: list[str]) -> str:
         """Read official SimpleCADAPI API reference docs or Skill pages (Rule R13)."""
@@ -121,7 +147,7 @@ def run_openai_agents_harness(
         t0 = time.perf_counter()
         res = read_full_api_docs([str(x) for x in names])
         _emit_trace("read_doc", ", ".join(str(x) for x in names[:6]), True, int((time.perf_counter() - t0) * 1000))
-        return res
+        return res + _drain_steering_suffix()
 
     @function_tool
     def list_ops(query: str = "") -> str:
@@ -131,7 +157,7 @@ def run_openai_agents_harness(
         t0 = time.perf_counter()
         res = list_catalog_ops(query)
         _emit_trace("list_ops", query or "all", True, int((time.perf_counter() - t0) * 1000))
-        return res
+        return res + _drain_steering_suffix()
 
     @function_tool
     def list_files() -> str:
@@ -141,7 +167,7 @@ def run_openai_agents_harness(
         t0 = time.perf_counter()
         files = list_workspace_files(workspace_dir)
         _emit_trace("list_files", f"{len(files)} files", True, int((time.perf_counter() - t0) * 1000))
-        return json.dumps(files, ensure_ascii=False, indent=2)
+        return json.dumps(files, ensure_ascii=False, indent=2) + _drain_steering_suffix()
 
     @function_tool
     def read_file(path: str) -> str:
@@ -152,10 +178,10 @@ def run_openai_agents_harness(
         try:
             text = read_workspace_file(workspace_dir, path)
             _emit_trace("read_file", path, True, int((time.perf_counter() - t0) * 1000))
-            return text
+            return text + _drain_steering_suffix()
         except Exception as exc:
             _emit_trace("read_file", f"{path}: {exc}", False, int((time.perf_counter() - t0) * 1000))
-            return f"读取文件失败（{path}）：{exc}"
+            return f"读取文件失败（{path}）：{exc}" + _drain_steering_suffix()
 
     @function_tool
     def write_file(path: str, content: str) -> str:
@@ -168,21 +194,34 @@ def run_openai_agents_harness(
             return (
                 f"警告：`{path}` 与上次写入内容完全相同，未产生修改。"
                 "请修改坐标/尺寸后再写，或直接调用 run_notebook / submit_workspace。"
+                + _drain_steering_suffix()
             )
         try:
             res = write_workspace_file(workspace_dir, path, content)
             last_written_files[path] = content
+            if on_live_update:
+                on_live_update(
+                    {
+                        "path": res["path"],
+                        "kind": _infer_file_kind(res["path"], content),
+                        "size": res["bytes"],
+                        "status": "written",
+                        "content": content,
+                    }
+                )
             _emit_trace("write_file", f"{res['path']} ({res['bytes']}B)", True, int((time.perf_counter() - t0) * 1000))
-            return json.dumps(res, ensure_ascii=False)
+            return json.dumps(res, ensure_ascii=False) + _drain_steering_suffix()
         except Exception as exc:
             _emit_trace("write_file", f"{path}: {exc}", False, int((time.perf_counter() - t0) * 1000))
-            return f"写入工作区文件失败（{path}）：{exc}"
+            return f"写入工作区文件失败（{path}）：{exc}" + _drain_steering_suffix()
 
     @function_tool
     def run_notebook(path: str, overrides_json: str = "") -> str:
         """Run a Marimo part or assembly notebook (with cell cache and interference checks)."""
         if on_stage:
             on_stage("run_notebook")
+        if on_live_update:
+            on_live_update({"path": path, "status": "running", "error": ""})
         t0 = time.perf_counter()
         overrides = _parse_json_dict(overrides_json)
         nb_res = run_workspace_notebook(
@@ -192,11 +231,26 @@ def run_openai_agents_harness(
             cache=True,
             timeout_s=max(timeout_s, 90),
             project_root=project_root,
+            live_preview_dir=live_preview_dir,
         )
         ok = nb_res["returncode"] == 0 and nb_res["product_kind"] != "None"
         if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
             if not last_good_notebook or nb_res["product_kind"] == "Assembly" or last_good_notebook[-1][1] != "Assembly":
                 last_good_notebook.append((path, nb_res["product_kind"]))
+        if on_live_update:
+            summary = nb_res.get("summary") or {}
+            on_live_update(
+                {
+                    "path": path,
+                    "kind": nb_res["product_kind"].lower() if nb_res["product_kind"] in {"Part", "Assembly"} else "module",
+                    "status": "passed" if ok else "failed",
+                    "volume": summary.get("volume"),
+                    "part_count": len(summary.get("parts") or []),
+                    "error": "" if ok else nb_res["stderr"][:200],
+                    "live_preview_updated": bool(nb_res.get("live_preview_updated")),
+                    "live_parts": nb_res.get("live_parts") or [],
+                }
+            )
         _emit_trace(
             "run_notebook",
             f"{path} -> {nb_res['product_kind']} rc={nb_res['returncode']} ({nb_res['duration_ms']}ms)",
@@ -209,11 +263,14 @@ def run_openai_agents_harness(
         if ok:
             floating = (nb_res.get("summary") or {}).get("floating_parts") or []
             severe_hits = [p for p in (nb_res.get("interference_pairs") or []) if p.get("severe")]
+            dyn_hits = nb_res.get("dynamic_interference_pairs") or []
             if floating:
                 hint += "\n警告：检测到悬浮孤立部件（floating_parts 非空），请检查定位/配合坐标。"
             if severe_hits:
                 hint += "\n警告：检测到严重实体干涉：" + json.dumps(severe_hits, ensure_ascii=False)
-        return json.dumps(nb_res, ensure_ascii=False, indent=2) + hint
+            if dyn_hits:
+                hint += "\n警告：检测到运动行程中发生碰撞干涉：" + json.dumps(dyn_hits, ensure_ascii=False)
+        return json.dumps(nb_res, ensure_ascii=False, indent=2) + hint + _drain_steering_suffix()
 
     @function_tool
     def render_preview(path: str, overrides_json: str = "") -> str:
@@ -242,6 +299,13 @@ def run_openai_agents_harness(
             pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
             if not last_good_notebook or pkind == "Assembly" or last_good_notebook[-1][1] != "Assembly":
                 last_good_notebook.append((path, pkind))
+        if on_live_update:
+            on_live_update(
+                {
+                    "path": path,
+                    "status": "passed" if (ok and bool(vrev.get("ok", True))) else "failed",
+                }
+            )
         vdetail = f" · 视觉:{'通过' if vrev.get('ok', True) else '不通过'}" if vrev.get("enabled") else ""
         _emit_trace(
             "render_preview",
@@ -258,7 +322,7 @@ def run_openai_agents_harness(
             "visual_review": vrev,
             "stderr": prev_res["stderr"],
         }
-        return json.dumps(payload, ensure_ascii=False, indent=2)
+        return json.dumps(payload, ensure_ascii=False, indent=2) + _drain_steering_suffix()
 
     @function_tool
     def probe(code: str, params_json: str = "{}") -> str:
@@ -284,7 +348,7 @@ def run_openai_agents_harness(
             stderr=res["stderr"][:400],
         )
         hint = _diagnostic_hint_from_stderr(res["stderr"]) if res["returncode"] != 0 else ""
-        return json.dumps(res, ensure_ascii=False, indent=2) + hint
+        return json.dumps(res, ensure_ascii=False, indent=2) + hint + _drain_steering_suffix()
 
     @function_tool
     def submit_workspace(
@@ -299,6 +363,13 @@ def run_openai_agents_harness(
         if on_stage:
             on_stage("submit_workspace")
         t0 = time.perf_counter()
+        notes = consume_steering_fn() if consume_steering_fn else []
+        if notes:
+            _emit_trace("steer_applied", "拦截提交并应用用户中途意见: " + " | ".join(notes)[:140], True, 0)
+            return (
+                "暂缓提交：用户在建模过程中提出了新的改进意见，请先据此修改工作区代码并运行 run_notebook 验证通过后再提交：\n"
+                + "\n".join(f"- {n}" for n in notes)
+            )
         entry_clean = str(entry or "").strip()
         if not entry_clean or not (workspace_dir / entry_clean).is_file():
             avail = [f["path"] for f in list_workspace_files(workspace_dir)]
@@ -341,6 +412,13 @@ def run_openai_agents_harness(
         if on_stage:
             on_stage("submit_model")
         t0 = time.perf_counter()
+        notes = consume_steering_fn() if consume_steering_fn else []
+        if notes:
+            _emit_trace("steer_applied", "拦截提交并应用用户中途意见: " + " | ".join(notes)[:140], True, 0)
+            return (
+                "暂缓提交：用户在建模过程中提出了新的改进意见，请先据此修改模型代码后再重新提交：\n"
+                + "\n".join(f"- {n}" for n in notes)
+            )
         checks = _parse_json_list(checks_json) or [
             {"id": "solid_valid", "kind": "geometry", "expected": True},
             {"id": "volume_positive", "kind": "geometry", "expected": True},
@@ -411,7 +489,36 @@ def run_openai_agents_harness(
         finally:
             await client.close()
 
-    final_text = asyncio.run(_run_async())
+    env_max_turns = os.environ.get("CADAGENT_HARNESS_MAX_TURNS", "").strip()
+    if env_max_turns:
+        try:
+            max_turns = max(12, min(80, int(env_max_turns)))
+        except ValueError:
+            pass
+
+    try:
+        final_text = asyncio.run(_run_async())
+    except MaxTurnsExceeded as exc:
+        _emit_trace("max_turns", f"达到最大轮次上限 ({max_turns})，尝试自动提交已验证工作区", False, 0)
+        final_text = ""
+        if submitted.get("plan") is None and not last_good_notebook:
+            files = list_workspace_files(workspace_dir)
+            candidates = [
+                str(f["path"])
+                for f in files
+                if f.get("kind") == "assembly" or f.get("path") == "product.py"
+            ] + [str(f["path"]) for f in files if str(f.get("path", "")).endswith(".py")]
+            seen: set[str] = set()
+            for cand in candidates:
+                if cand in seen:
+                    continue
+                seen.add(cand)
+                chk = run_workspace_notebook(workspace_dir, cand, timeout_s=min(int(timeout_s or 120), 120))
+                if chk.get("ok"):
+                    last_good_notebook.append((cand, str(chk.get("kind") or "")))
+                    break
+        if submitted.get("plan") is None and not last_good_notebook:
+            raise exc
 
     if submitted.get("plan") is not None:
         return submitted["plan"]

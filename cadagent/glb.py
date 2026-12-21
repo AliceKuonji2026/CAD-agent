@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from pathlib import Path
 from typing import Any
@@ -51,12 +52,58 @@ def read_stl_triangles(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return pos, nrm
 
 
+def _smooth_crease_normals(
+    pos: np.ndarray,
+    face_nrm: np.ndarray,
+    crease_deg: float = 42.0,
+) -> np.ndarray:
+    """Compute crease-angle-aware area-weighted smooth vertex normals from flat STL triangles."""
+    n_corners = len(pos)
+    if n_corners < 3 or n_corners % 3 != 0:
+        return face_nrm
+
+    tris = pos.reshape(-1, 3, 3).astype(np.float64)
+    cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    tri_areas = np.maximum(0.5 * np.linalg.norm(cross, axis=1), 1e-12)
+    weights = np.repeat(tri_areas, 3)
+
+    fn = face_nrm.astype(np.float64)
+    fn_len = np.linalg.norm(fn, axis=1, keepdims=True)
+    fn = np.where(fn_len > 1e-12, fn / np.maximum(fn_len, 1e-12), np.array([0.0, 0.0, 1.0]))
+
+    q = np.round(pos.astype(np.float64) * 1e4).astype(np.int64)
+    _, inv = np.unique(q, axis=0, return_inverse=True)
+    order = np.argsort(inv, kind="mergesort")
+    inv_s = inv[order]
+    breaks = np.flatnonzero(np.diff(inv_s)) + 1
+    starts = np.concatenate(([0], breaks))
+    ends = np.concatenate((breaks, [n_corners]))
+
+    cos_thresh = math.cos(math.radians(crease_deg))
+    out = fn.copy()
+    for s, e in zip(starts, ends):
+        if e - s <= 1:
+            continue
+        idx = order[s:e]
+        g_fn = fn[idx]
+        g_w = weights[idx]
+        dots = g_fn @ g_fn.T
+        mask = dots >= cos_thresh
+        acc = (mask * g_w[None, :]) @ g_fn
+        norms = np.linalg.norm(acc, axis=1, keepdims=True)
+        valid = norms[:, 0] > 1e-12
+        out[idx[valid]] = acc[valid] / norms[valid]
+    return out.astype(np.float32)
+
+
 def build_highlighted_glb(
     part_stls: list[tuple[str, Path, list[float] | None]],
     selected_id: str,
     out_glb: Path,
+    *,
+    translations: dict[str, list[float]] | None = None,
 ) -> Path | None:
-    """Combine per-part STLs into one GLB with real part colors and optional highlight."""
+    """Combine per-part STLs into one GLB with real part colors, optional highlight, and optional node translation."""
     bin_chunks: list[bytes] = []
     buffer_views: list[dict[str, Any]] = []
     accessors: list[dict[str, Any]] = []
@@ -67,8 +114,8 @@ def build_highlighted_glb(
             "name": "default",
             "pbrMetallicRoughness": {
                 "baseColorFactor": [0.72, 0.77, 0.85, 1.0],
-                "metallicFactor": 0.25,
-                "roughnessFactor": 0.45,
+                "metallicFactor": 0.18,
+                "roughnessFactor": 0.35,
             },
         },
         {
@@ -97,6 +144,7 @@ def build_highlighted_glb(
         pos, nrm = read_stl_triangles(stl_path)
         if len(pos) == 0:
             continue
+        nrm = _smooth_crease_normals(pos, nrm)
         pos_bytes = pos.tobytes()
         nrm_bytes = nrm.tobytes()
 
@@ -138,8 +186,8 @@ def build_highlighted_glb(
                         "name": f"part_{pid}",
                         "pbrMetallicRoughness": {
                             "baseColorFactor": [float(color[0]), float(color[1]), float(color[2]), 1.0],
-                            "metallicFactor": 0.25,
-                            "roughnessFactor": 0.4,
+                            "metallicFactor": 0.18,
+                            "roughnessFactor": 0.35,
                         },
                     }
                 )
@@ -158,7 +206,12 @@ def build_highlighted_glb(
                 ],
             }
         )
-        nodes.append({"mesh": len(meshes) - 1, "name": pid})
+        node_obj: dict[str, Any] = {"mesh": len(meshes) - 1, "name": pid}
+        if translations and pid in translations:
+            tr = translations[pid]
+            if isinstance(tr, (list, tuple)) and len(tr) == 3 and any(abs(float(v)) > 1e-6 for v in tr):
+                node_obj["translation"] = [float(tr[0]), float(tr[1]), float(tr[2])]
+        nodes.append(node_obj)
 
     if not nodes:
         return None
@@ -168,7 +221,7 @@ def build_highlighted_glb(
         bin_blob += b"\x00"
 
     gltf = {
-        "asset": {"version": "2.0", "generator": "cadagent"},
+        "asset": {"version": "2.0", "generator": "cadagent-smooth-v2"},
         "scene": 0,
         "scenes": [{"nodes": list(range(len(nodes)))}],
         "nodes": nodes,
@@ -187,5 +240,7 @@ def build_highlighted_glb(
     c0 = struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes
     c1 = struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
     out_glb.parent.mkdir(parents=True, exist_ok=True)
-    out_glb.write_bytes(header + c0 + c1)
+    tmp_glb = out_glb.with_suffix(".glb.tmp")
+    tmp_glb.write_bytes(header + c0 + c1)
+    tmp_glb.replace(out_glb)
     return out_glb

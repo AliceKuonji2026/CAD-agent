@@ -259,6 +259,14 @@ def _diagnostic_hint_from_stderr(err_text: str) -> str:
     return ""
 
 
+def _infer_file_kind(path: str, content: str) -> str:
+    if "make_assembly_rassembly" in content or Path(path).name == "product.py":
+        return "assembly"
+    if "make_part_rpart" in content:
+        return "part"
+    return "module"
+
+
 def run_sca_harness(
     *,
     llm_complete: Callable[[list[dict[str, str]]], tuple[dict[str, Any], dict[str, Any]]],
@@ -271,6 +279,9 @@ def run_sca_harness(
     on_stage: Callable[[str | None], None] | None = None,
     require_probe: bool = False,
     visual_review_fn: Callable[[Path, str], dict[str, Any]] | None = None,
+    consume_steering_fn: Callable[[], list[str]] | None = None,
+    on_live_update: Callable[[dict[str, Any]], None] | None = None,
+    live_preview_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute up to ``MAX_HARNESS_STEPS`` of doc-read / workspace / probe before model submission.
 
@@ -291,6 +302,26 @@ def run_sca_harness(
         if cur_turn >= MAX_HARNESS_STEPS - 2:
             return f"\n【步数预警】当前已是第 {cur_turn}/{MAX_HARNESS_STEPS} 轮，请下一步立即调用 submit_workspace 或 submit_model 提交最终模型！"
         return ""
+
+    def _drain_steering(step_idx: int, model_name: str = "") -> str:
+        notes = consume_steering_fn() if consume_steering_fn else []
+        if not notes:
+            return ""
+        if on_trace:
+            on_trace(
+                {
+                    "step": step_idx,
+                    "action": "steer_applied",
+                    "detail": " | ".join(notes)[:160],
+                    "ok": True,
+                    "latency_ms": 0,
+                    "model": model_name,
+                }
+            )
+        return (
+            "\n\n【用户中途补充的改进意见（最高优先级，请立即采纳并调整对应代码与尺寸后再验证提交）】\n"
+            + "\n".join(f"- {n}" for n in notes)
+        )
 
     llm_turns = 0
     step = 0
@@ -329,6 +360,7 @@ def run_sca_harness(
                     "content": (
                         "以下是请求的 SimpleCADAPI 官方文档（Rule R13），请据此继续探针、编写工作区模块或提交最终模型 JSON：\n\n"
                         + docs_text
+                        + _drain_steering(step, meta.get("model", ""))
                     ),
                 }
             )
@@ -358,6 +390,7 @@ def run_sca_harness(
                         "SimpleCADAPI 实时操作目录（`sca ops`）：\n\n"
                         + ops_text
                         + "\n\n如需详细参数说明请调用 read_doc，或继续 write_file / run_notebook / probe / 提交最终模型。"
+                        + _drain_steering(step, meta.get("model", ""))
                     ),
                 }
             )
@@ -383,6 +416,16 @@ def run_sca_harness(
                 else:
                     res = write_workspace_file(workspace_dir, rel_path, content)
                     last_written_files[rel_path] = content
+                    if on_live_update:
+                        on_live_update(
+                            {
+                                "path": res["path"],
+                                "kind": _infer_file_kind(res["path"], content),
+                                "size": res["bytes"],
+                                "status": "written",
+                                "content": content,
+                            }
+                        )
                     reply = (
                         "工作区文件已写入：\n"
                         + json.dumps(res, ensure_ascii=False, indent=2)
@@ -405,7 +448,7 @@ def run_sca_harness(
                     }
                 )
             messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
-            messages.append({"role": "user", "content": reply + _deadline_note(llm_turns)})
+            messages.append({"role": "user", "content": reply + _deadline_note(llm_turns) + _drain_steering(step, meta.get("model", ""))})
             continue
 
         if action == "read_file":
@@ -435,7 +478,7 @@ def run_sca_harness(
                     }
                 )
             messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
-            messages.append({"role": "user", "content": reply + _deadline_note(llm_turns)})
+            messages.append({"role": "user", "content": reply + _deadline_note(llm_turns) + _drain_steering(step, meta.get("model", ""))})
             continue
 
         if action == "list_files":
@@ -457,7 +500,11 @@ def run_sca_harness(
             messages.append(
                 {
                     "role": "user",
-                    "content": "当前工作区文件列表：\n" + json.dumps(files, ensure_ascii=False, indent=2),
+                    "content": (
+                        "当前工作区文件列表：\n"
+                        + json.dumps(files, ensure_ascii=False, indent=2)
+                        + _drain_steering(step, meta.get("model", ""))
+                    ),
                 }
             )
             continue
@@ -483,6 +530,8 @@ def run_sca_harness(
                     "stderr": "workspace_dir is not configured",
                 }
             else:
+                if on_live_update:
+                    on_live_update({"path": rel_path, "status": "running", "error": ""})
                 nb_res = run_workspace_notebook(
                     workspace_dir,
                     rel_path,
@@ -491,6 +540,7 @@ def run_sca_harness(
                     cache=True,
                     timeout_s=timeout_s,
                     project_root=project_root,
+                    live_preview_dir=live_preview_dir,
                 )
             ok = nb_res["returncode"] == 0 and nb_res["product_kind"] != "None"
             if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
@@ -500,6 +550,20 @@ def run_sca_harness(
                     or last_good_notebook[1] != "Assembly"
                 ):
                     last_good_notebook = (rel_path, nb_res["product_kind"])
+            if on_live_update:
+                summary = nb_res.get("summary") or {}
+                on_live_update(
+                    {
+                        "path": rel_path,
+                        "kind": nb_res["product_kind"].lower() if nb_res["product_kind"] in {"Part", "Assembly"} else "module",
+                        "status": "passed" if ok else "failed",
+                        "volume": summary.get("volume"),
+                        "part_count": len(summary.get("parts") or []),
+                        "error": "" if ok else nb_res["stderr"][:200],
+                        "live_preview_updated": bool(nb_res.get("live_preview_updated")),
+                        "live_parts": nb_res.get("live_parts") or [],
+                    }
+                )
             if on_trace:
                 on_trace(
                     {
@@ -539,6 +603,7 @@ def run_sca_harness(
                         + hint
                         + "\n若所有零件与总成验证通过，请调用 submit_workspace 提交；若有问题请用 write_file 修正对应模块后再 run_notebook。"
                         + _deadline_note(llm_turns)
+                        + _drain_steering(step, meta.get("model", ""))
                     ),
                 }
             )
@@ -582,6 +647,13 @@ def run_sca_harness(
                 pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
                 if last_good_notebook is None or pkind == "Assembly" or last_good_notebook[1] != "Assembly":
                     last_good_notebook = (rel_path, pkind)
+            if on_live_update:
+                on_live_update(
+                    {
+                        "path": rel_path,
+                        "status": "passed" if (ok and bool(vrev.get("ok", True))) else "failed",
+                    }
+                )
             if on_trace:
                 vdetail = f" · 视觉:{'通过' if vrev.get('ok', True) else '不通过'}" if vrev.get("enabled") else ""
                 on_trace(
@@ -634,6 +706,7 @@ def run_sca_harness(
                         + hint
                         + "\n若视觉检查与几何校验均通过，请调用 submit_workspace 提交。"
                         + _deadline_note(llm_turns)
+                        + _drain_steering(step, meta.get("model", ""))
                     ),
                 }
             )
@@ -680,12 +753,23 @@ def run_sca_harness(
                         + diagnostic_hint
                         + "\n请根据探针结果修正或提交最终模型 JSON（不要再重复相同探针）。"
                         + _deadline_note(llm_turns)
+                        + _drain_steering(step, meta.get("model", ""))
                     ),
                 }
             )
             continue
 
         if action == "submit_workspace":
+            steer_msg = _drain_steering(step, meta.get("model", ""))
+            if steer_msg:
+                messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "暂缓提交，请先响应用户中途提出的新增修改意见后再重新验证与提交：" + steer_msg,
+                    }
+                )
+                continue
             entry = str(payload.get("entry") or "").strip()
             if workspace_dir is None or not entry or not (workspace_dir / entry).is_file():
                 avail = [f["path"] for f in list_workspace_files(workspace_dir)] if workspace_dir else []
@@ -796,6 +880,16 @@ def run_sca_harness(
             continue
 
         # submit_model or direct ModelPlan payload
+        steer_msg = _drain_steering(step, meta.get("model", ""))
+        if steer_msg:
+            messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "暂缓提交，请先响应用户中途提出的新增修改意见后再重新提交：" + steer_msg,
+                }
+            )
+            continue
         if action == "submit_model":
             payload = {k: v for k, v in payload.items() if k != "action"}
         if on_trace:

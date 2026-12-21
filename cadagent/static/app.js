@@ -22,6 +22,9 @@ const state = {
   measureMode: false,
   measurePoints: [],
   busy: false,
+  canSteer: false,
+  codeActiveFile: '__model_py__',
+  codeAutoFollow: true,
   config: null,
 };
 
@@ -131,6 +134,21 @@ class CadViewport {
     this.modelBox = new THREE.Box3();
     this.explodeFactor = 0;
     this.explodeMode = 'vertical';
+    this.motion = {
+      seq: null,
+      playing: false,
+      progress: 0,
+      q: 0,
+      speed: 1,
+      dir: 1,
+      lastTs: 0,
+      baseOrigins: null,
+      analytic: null,
+      rigidKeyframes: null,
+      meshFrames: [],
+      activeMeshIdx: -1,
+      onTick: null,
+    };
     this.loadedUrl = null;
     this.loadTicket = 0;
 
@@ -164,11 +182,39 @@ class CadViewport {
   _animate() {
     requestAnimationFrame(() => this._animate());
     if (!this.container.clientWidth) return;
+    if (this.motion.playing && this.motion.seq) {
+      const now = performance.now();
+      const dt = this.motion.lastTs ? Math.min(0.1, (now - this.motion.lastTs) / 1000) : 0;
+      this.motion.lastTs = now;
+      const seq = this.motion.seq;
+      if (seq.mode === 'rigid' && seq.analytic_all && seq.loop) {
+        const span = (seq.end - seq.start) || 360;
+        this.motion.q += dt * (this.motion.speed || 1) * span * 0.25;
+        const p = (((this.motion.q - seq.start) / span) % 1 + 1) % 1;
+        this.motion.progress = p;
+        this.applyMotionAtValue(this.motion.q, p);
+        if (this.motion.onTick) this.motion.onTick(p, this.motion.q);
+      } else {
+        const step = dt * (this.motion.speed || 1) * 0.25;
+        if (seq.loop) {
+          this.motion.progress = (this.motion.progress + step) % 1.0;
+        } else {
+          let p = this.motion.progress + step * this.motion.dir;
+          if (p >= 1.0) { p = 1.0; this.motion.dir = -1; }
+          else if (p <= 0.0) { p = 0.0; this.motion.dir = 1; }
+          this.motion.progress = p;
+        }
+        this.motion.q = seq.start + (seq.end - seq.start) * this.motion.progress;
+        this.applyMotionProgress(this.motion.progress);
+        if (this.motion.onTick) this.motion.onTick(this.motion.progress, this.currentMotionValue());
+      }
+    }
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }
 
   clearModel() {
+    this.clearMotion();
     disposeObject(this.modelRoot);
     this.modelRoot.clear();
     this.partMeshes = [];
@@ -290,7 +336,7 @@ class CadViewport {
 
     const baseColor = mat.color ? mat.color.clone() : new THREE.Color(0xb0bed0);
     const edges = new THREE.LineSegments(
-      new THREE.EdgesGeometry(mesh.geometry, 28),
+      new THREE.EdgesGeometry(mesh.geometry, 38),
       new THREE.LineBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.35 })
     );
     edges.visible = state.wireframe;
@@ -340,6 +386,237 @@ class CadViewport {
     positionExplosion(this.overlayParts, this.explodeMode, percent);
     // Keep the ground plane beneath the lowest visible layer.
     this.grid.position.z = percent ? Math.min(0, this.displayBounds().min.z) : 0;
+  }
+
+  currentMotionValue() {
+    const seq = this.motion.seq;
+    if (!seq || !seq.values?.length) return null;
+    if (seq.mode === 'rigid' && seq.analytic_all && seq.loop) {
+      return this.motion.q;
+    }
+    if (seq.loop) {
+      const span = seq.end - seq.start;
+      return seq.start + span * this.motion.progress;
+    }
+    const vals = seq.values;
+    const f = this.motion.progress * (vals.length - 1);
+    const i = Math.min(vals.length - 1, Math.floor(f));
+    const j = Math.min(vals.length - 1, i + 1);
+    return THREE.MathUtils.lerp(vals[i], vals[j], f - i);
+  }
+
+  _resolvePartMotionEntry(map, pid) {
+    if (!map) return undefined;
+    if (map[pid]) return map[pid];
+    for (const [k, val] of Object.entries(map)) {
+      if (pid.startsWith(k + '_')) return val;
+    }
+    return undefined;
+  }
+
+  async setMotionSequence(seq, onTick = null) {
+    this.clearMotion();
+    if (!seq) return;
+    this.motion.seq = seq;
+    this.motion.onTick = onTick;
+    this.motion.progress = 0;
+    this.motion.q = Number(seq.start) || 0;
+    this.motion.dir = 1;
+    if (seq.mode === 'rigid') {
+      const baseOrigins = {};
+      for (const [cid, arr] of Object.entries(seq.base_origins || {})) {
+        if (Array.isArray(arr) && arr.length === 3) {
+          baseOrigins[cid] = new THREE.Vector3(arr[0], arr[1], arr[2]);
+        }
+      }
+      this.motion.baseOrigins = baseOrigins;
+
+      const analytic = {};
+      for (const [cid, desc] of Object.entries(seq.analytic || {})) {
+        if (!desc) continue;
+        if (desc.type === 'spin') {
+          analytic[cid] = {
+            type: 'spin',
+            pivot: new THREE.Vector3(...desc.pivot),
+            axis: new THREE.Vector3(...desc.axis).normalize(),
+            rate: Number(desc.rate) || 0,
+            q0: Number(desc.q0) || 0,
+          };
+        } else if (desc.type === 'orbit') {
+          analytic[cid] = {
+            type: 'orbit',
+            center: new THREE.Vector3(...desc.center),
+            axis: new THREE.Vector3(...desc.axis).normalize(),
+            r0: new THREE.Vector3(...desc.r0),
+            orbit_rate: Number(desc.orbit_rate) || 0,
+            base_origin: new THREE.Vector3(...desc.base_origin),
+            self_axis: new THREE.Vector3(...desc.self_axis).normalize(),
+            self_rate: Number(desc.self_rate) || 0,
+            q0: Number(desc.q0) || 0,
+          };
+        }
+      }
+      this.motion.analytic = analytic;
+
+      const keyframes = [];
+      const tmpScale = new THREE.Vector3();
+      for (const fr of seq.frames || []) {
+        const parsed = {};
+        const origMap = fr.origins || {};
+        const rotMap = fr.rotations || {};
+        for (const [cid, arr] of Object.entries(fr.transforms || {})) {
+          const m = new THREE.Matrix4().fromArray(arr);
+          const pos = new THREE.Vector3();
+          const quat = new THREE.Quaternion();
+          if (Array.isArray(rotMap[cid]) && rotMap[cid].length === 16) {
+            quat.setFromRotationMatrix(new THREE.Matrix4().fromArray(rotMap[cid]));
+            const o = origMap[cid];
+            const origin = Array.isArray(o) && o.length === 3 ? new THREE.Vector3(o[0], o[1], o[2]) : null;
+            parsed[cid] = { pos, quat, origin };
+          } else {
+            m.decompose(pos, quat, tmpScale);
+            const o = origMap[cid];
+            const origin = Array.isArray(o) && o.length === 3 ? new THREE.Vector3(o[0], o[1], o[2]) : null;
+            parsed[cid] = { pos, quat, origin };
+          }
+        }
+        keyframes.push(parsed);
+      }
+      this.motion.rigidKeyframes = keyframes;
+    } else if (seq.mode === 'mesh') {
+      const groups = [];
+      for (const url of seq.frame_urls || []) {
+        const obj = await this.fetchModel(url);
+        obj.traverse((m) => {
+          if (m.isMesh) {
+            m.material = m.material.clone();
+            m.material.side = THREE.DoubleSide;
+            if (this.clip.enabled) m.material.clippingPlanes = [this.clipPlane];
+          }
+        });
+        obj.visible = false;
+        this.scene.add(obj);
+        groups.push(obj);
+      }
+      this.motion.meshFrames = groups;
+    }
+  }
+
+  applyMotionAtValue(q, uiProgress) {
+    const seq = this.motion.seq;
+    if (!seq) return;
+    if (uiProgress != null) this.motion.progress = Math.max(0, Math.min(1, uiProgress));
+    this.motion.q = Number(q);
+    if (seq.mode !== 'rigid') {
+      this.applyMotionProgress(this.motion.progress);
+      return;
+    }
+    const kfs = this.motion.rigidKeyframes;
+    const n = kfs ? kfs.length : 0;
+    let i = 0, j = 0, alpha = 0;
+    if (n > 0) {
+      const scaled = seq.loop ? this.motion.progress * n : this.motion.progress * (n - 1);
+      i = Math.floor(scaled) % n;
+      j = seq.loop ? (i + 1) % n : Math.min(n - 1, i + 1);
+      alpha = scaled - Math.floor(scaled);
+    }
+    const kfA = n > 0 ? kfs[i] : null;
+    const kfB = n > 0 ? kfs[j] : null;
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const curOrigin = new THREE.Vector3();
+    const rotatedBase = new THREE.Vector3();
+
+    for (const item of this.partMeshes) {
+      const pid = item.partId || '';
+      const desc = this._resolvePartMotionEntry(this.motion.analytic, pid);
+      if (desc) {
+        const dq = this.motion.q - desc.q0;
+        if (desc.type === 'spin') {
+          quat.setFromAxisAngle(desc.axis, desc.rate * dq);
+          rotatedBase.copy(desc.pivot).applyQuaternion(quat);
+          pos.copy(desc.pivot).sub(rotatedBase);
+        } else {
+          if (Math.abs(desc.self_rate) > 1e-9) {
+            quat.setFromAxisAngle(desc.self_axis, desc.self_rate * dq);
+          } else {
+            quat.identity();
+          }
+          curOrigin.copy(desc.r0).applyAxisAngle(desc.axis, desc.orbit_rate * dq).add(desc.center);
+          rotatedBase.copy(desc.base_origin).applyQuaternion(quat);
+          pos.copy(curOrigin).sub(rotatedBase);
+        }
+      } else if (kfA && kfB) {
+        const a = this._resolvePartMotionEntry(kfA, pid);
+        const b = this._resolvePartMotionEntry(kfB, pid);
+        if (!a || !b) continue;
+        quat.slerpQuaternions(a.quat, b.quat, alpha);
+        const baseOrigin = this._resolvePartMotionEntry(this.motion.baseOrigins, pid);
+        if (baseOrigin && a.origin && b.origin) {
+          curOrigin.lerpVectors(a.origin, b.origin, alpha);
+          rotatedBase.copy(baseOrigin).applyQuaternion(quat);
+          pos.copy(curOrigin).sub(rotatedBase);
+        } else {
+          pos.lerpVectors(a.pos, b.pos, alpha);
+        }
+      } else {
+        continue;
+      }
+      item.mesh.matrixAutoUpdate = true;
+      item.mesh.position.copy(pos);
+      item.mesh.quaternion.copy(quat);
+      item.mesh.updateMatrix();
+    }
+  }
+
+  applyMotionProgress(progress) {
+    const seq = this.motion.seq;
+    if (!seq) return;
+    this.motion.progress = Math.max(0, Math.min(1, progress));
+    if (seq.mode === 'rigid') {
+      const span = (Number(seq.end) - Number(seq.start)) || 0;
+      const q = (seq.analytic_all && seq.loop && Math.abs(this.motion.q - seq.start) > Math.abs(span))
+        ? this.motion.q
+        : (Number(seq.start) + span * this.motion.progress);
+      this.applyMotionAtValue(q, this.motion.progress);
+    } else if (seq.mode === 'mesh' && this.motion.meshFrames.length) {
+      const n = this.motion.meshFrames.length;
+      const idx = seq.loop
+        ? Math.floor(this.motion.progress * n) % n
+        : Math.min(n - 1, Math.round(this.motion.progress * (n - 1)));
+      this.modelRoot.visible = false;
+      if (this.motion.activeMeshIdx >= 0 && this.motion.meshFrames[this.motion.activeMeshIdx]) {
+        this.motion.meshFrames[this.motion.activeMeshIdx].visible = false;
+      }
+      if (this.motion.meshFrames[idx]) {
+        this.motion.meshFrames[idx].visible = true;
+        this.motion.activeMeshIdx = idx;
+      }
+    }
+  }
+
+  clearMotion() {
+    this.motion.playing = false;
+    this.motion.progress = 0;
+    this.motion.q = 0;
+    this.motion.dir = 1;
+    this.motion.lastTs = 0;
+    this.motion.baseOrigins = null;
+    this.motion.analytic = null;
+    this.motion.rigidKeyframes = null;
+    this.motion.activeMeshIdx = -1;
+    this.motion.seq = null;
+    for (const item of this.partMeshes) {
+      item.mesh.position.set(0, 0, 0);
+      item.mesh.quaternion.identity();
+      item.mesh.updateMatrix();
+    }
+    for (const grp of this.motion.meshFrames) {
+      this.scene.remove(grp);
+      disposeObject(grp);
+    }
+    this.motion.meshFrames = [];
+    this.modelRoot.visible = true;
   }
 
   displayBounds() {
@@ -492,8 +769,9 @@ const comparison = setupVersionComparison(mainView, container => {
 // ---------------------------------------------------------------------------
 // UI Rendering & API Wiring
 // ---------------------------------------------------------------------------
-function setBusy(message = '', { showPreview = false } = {}) {
+function setBusy(message = '', { showPreview = false, allowSteer = false } = {}) {
   state.busy = Boolean(message);
+  state.canSteer = Boolean(state.busy && allowSteer);
   el('busyText').textContent = message;
   el('busyIndicator').hidden = !state.busy;
   el('statusText').hidden = state.busy;
@@ -501,9 +779,22 @@ function setBusy(message = '', { showPreview = false } = {}) {
   const hint = el('busyHint');
   hint.hidden = !keepPreview;
   hint.textContent = keepPreview ? '正在显示更新前的模型' : '';
-  for (const control of document.querySelectorAll('#sendBtn, #newSessionBtn, #applyModelBtn, #recoveryBar button, #paramsList input')) {
+  for (const control of document.querySelectorAll('#newSessionBtn, #applyModelBtn, #recoveryBar button, #paramsList input')) {
     control.disabled = state.busy;
   }
+  const sendBtn = el('sendBtn');
+  const chatInput = el('chatInput');
+  const inputRow = chatInput?.closest('.chat-input-row');
+  if (sendBtn) {
+    sendBtn.disabled = state.busy && !state.canSteer;
+    sendBtn.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#ico-send"/></svg>${state.canSteer ? '中途反馈' : '发送'}`;
+  }
+  if (chatInput) {
+    chatInput.placeholder = state.canSteer
+      ? '建模进行中：可随时输入中途改进意见（例如“加厚到底座 18mm”、“颜色改成深灰”）…'
+      : '描述想创建的模型，或输入修改意见…';
+  }
+  if (inputRow) inputRow.classList.toggle('steer-mode', state.canSteer);
   updateDownloads();
   comparison.setBusy(state.busy);
   updateParameterActions();
@@ -522,6 +813,8 @@ const progressLabels = {
   run_notebook: '正在运行 Notebook 单元测试（含缓存）…',
   render_preview: '正在渲染预览图并进行视觉自检…',
   submit_workspace: '正在封装产品包与装配体…',
+  user_steer: '已收到中途改进意见…',
+  steer_applied: '正在采纳中途改进意见并调整模型…',
   probe: '正在执行探针试算…',
   modify_params: '正在应用参数…',
   build: '正在生成几何模型…',
@@ -544,6 +837,8 @@ const stepLabels = {
   run_notebook: '运行 Notebook',
   render_preview: '渲染自检',
   submit_workspace: '提交工作区',
+  user_steer: '中途反馈',
+  steer_applied: '采纳反馈',
   probe: '几何探针',
   submit_model: '提交方案',
   build: '内核编译',
@@ -594,6 +889,7 @@ function createProgressCard(initialLabel, baseTraceCount = 0) {
       <summary>THINKING · 思考过程</summary>
       <div class="run-thinking-body">正在连接模型推理…</div>
     </details>
+    <div class="run-steer-list"></div>
     <div class="run-steps"></div>
     <div class="artifact-cards"></div>
   `;
@@ -613,6 +909,7 @@ function updateProgressCard(card, progress) {
   const stageEl = card.querySelector('.run-card-stage');
   const charsEl = card.querySelector('.run-card-chars');
   const thinkBody = card.querySelector('.run-thinking-body');
+  const steerEl = card.querySelector('.run-steer-list');
   const stepsEl = card.querySelector('.run-steps');
   const label = progressLabels[progress.stage];
   if (stageEl && label) stageEl.textContent = label;
@@ -624,6 +921,18 @@ function updateProgressCard(card, progress) {
     if (thinkBody.textContent !== nextText) {
       thinkBody.textContent = nextText;
       thinkBody.scrollTop = thinkBody.scrollHeight;
+    }
+  }
+  if (steerEl) {
+    const msgs = progress.steering_messages || [];
+    const sHtml = msgs.map((m) => `
+      <div class="run-steer-item">
+        <span>中途反馈：${escapeHtml(m.text)}</span>
+        <span class="run-steer-badge ${m.applied ? 'applied' : ''}">${m.applied ? '已采纳' : '待读取'}</span>
+      </div>`).join('');
+    if (steerEl.dataset.key !== sHtml) {
+      steerEl.dataset.key = sHtml;
+      steerEl.innerHTML = sHtml;
     }
   }
   if (stepsEl) {
@@ -689,11 +998,122 @@ function finalizeProgressCard(card, snap, failed, errMsg = '') {
   }
 }
 
+const _liveStatusLabels = {
+  writing: '编写中',
+  written: '已编写',
+  running: '运行中',
+  passed: '已通过',
+  failed: '报错',
+  existing: '已有模块',
+};
+
+async function loadWorkspaceCodeFile(relPath) {
+  if (!state.sessionId || !relPath) return;
+  if (relPath === '__model_py__') {
+    el('codePre').textContent = state.snapshot?.model_py || '# 尚无生成的脚本';
+    return;
+  }
+  const encoded = relPath.split('/').map(encodeURIComponent).join('/');
+  try {
+    const res = await fetch(`/api/session/${state.sessionId}/workspace/${encoded}`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (state.codeActiveFile === relPath && typeof data.content === 'string') {
+      el('codePre').textContent = data.content || '# 文件为空';
+    }
+  } catch {
+    // Keep existing code view if transient fetch fails.
+  }
+}
+
+function renderCodeFileTabs(files, activeFile, { includeModelPy = false } = {}) {
+  const bar = el('codeFileTabs');
+  if (!bar) return;
+  const entries = [];
+  if (includeModelPy) entries.push({ path: '__model_py__', label: 'model.py', status: 'passed' });
+  for (const f of files || []) {
+    if (f?.path) entries.push({ path: f.path, label: f.path, status: f.status || '' });
+  }
+  bar.hidden = entries.length === 0;
+  if (!entries.length) {
+    bar.replaceChildren();
+    return;
+  }
+  const sig = JSON.stringify([entries.map((e) => [e.path, e.status]), activeFile]);
+  if (bar.dataset.sig === sig) return;
+  bar.dataset.sig = sig;
+  bar.replaceChildren();
+  for (const entry of entries) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'code-file-tab' + (entry.path === activeFile ? ' active' : '');
+    btn.role = 'tab';
+    btn.setAttribute('aria-selected', String(entry.path === activeFile));
+    if (entry.status) {
+      const dot = document.createElement('span');
+      dot.className = `code-file-dot ${entry.status}`;
+      btn.appendChild(dot);
+    }
+    btn.appendChild(document.createTextNode(entry.label));
+    btn.onclick = () => {
+      state.codeAutoFollow = false;
+      state.codeActiveFile = entry.path;
+      renderCodeFileTabs(files, entry.path, { includeModelPy });
+      loadWorkspaceCodeFile(entry.path);
+    };
+    bar.appendChild(btn);
+  }
+}
+
+function renderLivePartsPanel(progress) {
+  const files = progress?.live_workspace_files || [];
+  if (!files.length) return;
+  const box = el('partsList');
+  const passedCount = files.filter((f) => f.status === 'passed').length;
+  const livePartsCount = (progress.live_parts || []).length;
+  const sig = JSON.stringify([files, livePartsCount]);
+  if (box.dataset.liveSig === sig) return;
+  box.dataset.liveSig = sig;
+  box.replaceChildren();
+
+  const banner = document.createElement('div');
+  banner.className = 'live-parts-banner';
+  banner.innerHTML = `<span>实时模块构建 · ${passedCount}/${files.length} 通过</span><small>${livePartsCount ? `${livePartsCount} 个 3D 部件` : '点击行查代码'}</small>`;
+  box.appendChild(banner);
+
+  for (const f of files) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'live-part-row';
+    const kindTag = (f.kind || 'module').toLowerCase();
+    const st = f.status || 'written';
+    const meta = [f.size ? `${f.size} B` : '', f.volume ? `V=${Number(f.volume).toFixed(0)} mm³` : ''].filter(Boolean).join(' · ');
+    row.innerHTML = `
+      <span class="live-part-main">
+        <span class="live-kind-tag ${kindTag === 'assembly' ? 'assembly' : 'part'}">${escapeHtml(kindTag)}</span>
+        <span class="live-part-name" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+      </span>
+      ${meta ? `<small style="color:var(--muted);font:11px var(--mono);">${escapeHtml(meta)}</small>` : ''}
+      <span class="live-status-pill ${escapeHtml(st)}">${escapeHtml(_liveStatusLabels[st] || st)}</span>
+    `;
+    row.onclick = () => {
+      document.querySelector('.tab-btn[data-tab="code"]')?.click();
+      state.codeAutoFollow = false;
+      state.codeActiveFile = f.path;
+      renderCodeFileTabs(files, f.path, { includeModelPy: false });
+      loadWorkspaceCodeFile(f.path);
+    };
+    box.appendChild(row);
+  }
+}
+
 async function requestModel(action, body, { card = null } = {}) {
   const url = `/api/session/${state.sessionId}`;
   const operationId = crypto.randomUUID();
   const controller = new AbortController();
   let timer;
+  let lastLiveRev = 0;
+  let lastLiveCodeSig = '';
   const poll = async () => {
     try {
       const res = await fetch(`${url}/progress`, { signal: controller.signal, cache: 'no-store' });
@@ -704,6 +1124,30 @@ async function requestModel(action, body, { card = null } = {}) {
           if (label && el('busyText').textContent !== label) el('busyText').textContent = label;
           renderTrace(progress.trace);
           if (card) updateProgressCard(card, progress);
+          if (action === 'chat') {
+            renderLivePartsPanel(progress);
+            const wsFiles = progress.live_workspace_files || [];
+            if (state.codeAutoFollow && progress.live_code_file) {
+              state.codeActiveFile = progress.live_code_file;
+              const cSig = `${progress.live_code_file}:${(progress.live_code || '').length}`;
+              if (cSig !== lastLiveCodeSig && progress.live_code) {
+                lastLiveCodeSig = cSig;
+                el('codePre').textContent = progress.live_code;
+              }
+            }
+            renderCodeFileTabs(wsFiles, state.codeActiveFile, { includeModelPy: false });
+            if (progress.live_model_url && progress.live_preview_rev > lastLiveRev) {
+              lastLiveRev = progress.live_preview_rev;
+              const revUrl = `${progress.live_model_url}?rev=${lastLiveRev}`;
+              const partCnt = (progress.live_parts || []).length;
+              mainView.loadUrl(revUrl, lastLiveRev === 1).then(() => {
+                if (controller.signal.aborted) return;
+                el('emptyOverlay').classList.add('hidden');
+                el('mainLabel').style.display = 'block';
+                el('mainLabel').textContent = `实时预览 · 已生成 ${partCnt || 1} 个部件`;
+              }).catch(() => {});
+            }
+          }
         }
       }
     } catch {
@@ -745,14 +1189,22 @@ function renderTrace(trace = []) {
   if (state.busy && nearBottom) traceList.scrollTop = traceList.scrollHeight;
 }
 
-function appendChat(role, text, isErr = false, { record = true } = {}) {
+function appendChat(role, text, isErr = false, { record = true, badge = '' } = {}) {
   const box = el('chatMessages');
   const div = document.createElement('div');
-  div.className = `msg ${role}${isErr ? ' err' : ''}`;
-  div.textContent = text;
+  div.className = `msg ${role}${isErr ? ' err' : ''}${badge ? ' steer' : ''}`;
+  if (badge) {
+    const tag = document.createElement('span');
+    tag.className = 'steer-tag';
+    tag.textContent = badge;
+    div.appendChild(tag);
+    div.appendChild(document.createTextNode(text));
+  } else {
+    div.textContent = text;
+  }
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
-  if (record) saveChatMessage(state.snapshot?.run_id || state.sessionId, role, text, isErr);
+  if (record) saveChatMessage(state.snapshot?.run_id || state.sessionId, role, badge ? `[${badge}] ${text}` : text, isErr);
 }
 
 function replyText(snap) {
@@ -835,9 +1287,14 @@ function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) 
   }
 
   // Code
+  const pyFiles = (snap.workspace_files || []).filter((f) => String(f.path || '').endsWith('.py'));
+  state.codeAutoFollow = false;
+  state.codeActiveFile = '__model_py__';
+  renderCodeFileTabs(pyFiles, '__model_py__', { includeModelPy: true });
   el('codePre').textContent = snap.model_py || '# 尚无生成的脚本';
 
   // Parts Table
+  delete el('partsList').dataset.liveSig;
   renderPartsTable(snap.parts || []);
   renderParamSliders();
 
@@ -851,6 +1308,7 @@ function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) 
       if (state.snapshot !== snap) return;
       if (mainView.partMeshes.length < 2 && mainView.explodeFactor) updateExplosion(0);
       showExplosionControls();
+      showMotionControls(snap);
       el('emptyOverlay').classList.add('hidden');
       el('mainLabel').style.display = 'block';
       const current = snap.versions?.find(item => item.version === snap.version);
@@ -884,6 +1342,7 @@ function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) 
   } else {
     mainView.loadUrl(null);
     showExplosionControls();
+    showMotionControls(null);
     el('clearMeasureBtn').click();
     el('viewportStatus').textContent = '暂无模型';
     el('emptyOverlay').classList.remove('hidden');
@@ -1190,10 +1649,34 @@ async function applyParameterDrafts() {
   }
 }
 
+async function sendSteering(msg) {
+  if (!msg || !state.sessionId) return;
+  el('chatInput').value = '';
+  try {
+    const res = await fetch(`/api/session/${state.sessionId}/steer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: msg }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || '中途反馈发送失败');
+    appendChat('user', msg, false, { badge: '中途意见' });
+    el('busyText').textContent = '已发送中途改进意见，Agent 将在当前步骤后采纳…';
+  } catch (err) {
+    appendChat('agent', `中途反馈未送达：${err.message}`, true, { record: false });
+  }
+}
+
 async function sendChat(text) {
   const msg = (text || '').trim();
-  if (!msg || state.busy) return;
-  setBusy('正在建模…', { showPreview: true });
+  if (!msg) return;
+  if (state.busy) {
+    if (state.canSteer) return sendSteering(msg);
+    return;
+  }
+  state.codeActiveFile = null;
+  state.codeAutoFollow = true;
+  setBusy('正在建模…', { showPreview: true, allowSteer: true });
   let card = null;
   try {
     if (!state.sessionId) await initSession();
@@ -1586,6 +2069,153 @@ for (const button of directionButtons) {
 }
 intensity.oninput = () => updateExplosion(Number(intensity.value));
 el('collapseAssembly').onclick = () => updateExplosion(0);
+
+// ---- Mechanism Motion Simulation Controls ----
+const motionState = { key: null, unit: '', baking: false };
+
+function showMotionControls(snap) {
+  const sel = el('motionParam');
+  const startIn = el('motionStart');
+  const endIn = el('motionEnd');
+  const playBtn = el('motionPlayBtn');
+  const scrub = el('motionScrub');
+  const speedSel = el('motionSpeed');
+  const resetBtn = el('motionResetBtn');
+  const valOut = el('motionValue');
+  const cands = (snap && snap.status === 'model_ready' && snap.motion_candidates) ? snap.motion_candidates : [];
+  const hasModel = Boolean(snap && snap.model_url && cands.length);
+  const bar = el('motionBar');
+  if (bar) bar.hidden = !hasModel;
+  if (!hasModel) {
+    sel.innerHTML = '';
+    sel.disabled = startIn.disabled = endIn.disabled = playBtn.disabled = scrub.disabled = speedSel.disabled = resetBtn.disabled = true;
+    playBtn.textContent = '播放';
+    valOut.textContent = '—';
+    motionState.key = null;
+    return;
+  }
+  const prevParam = sel.value;
+  sel.innerHTML = cands.map(c => `<option value="${escapeHtml(c.param)}">${escapeHtml(c.param)}${c.unit ? ' (' + escapeHtml(c.unit) + ')' : ''}</option>`).join('');
+  const chosen = cands.find(c => c.param === prevParam) || cands[0];
+  sel.value = chosen.param;
+  if (prevParam !== chosen.param || !startIn.value) {
+    startIn.value = String(chosen.default_start);
+    endIn.value = String(chosen.default_end);
+  }
+  motionState.unit = chosen.unit || '';
+  sel.disabled = startIn.disabled = endIn.disabled = playBtn.disabled = speedSel.disabled = false;
+  scrub.disabled = !mainView.motion.seq;
+  resetBtn.disabled = !mainView.motion.seq && !mainView.motion.playing;
+  playBtn.textContent = mainView.motion.playing ? '暂停' : '播放';
+  if (!mainView.motion.seq) valOut.textContent = `${chosen.current}${motionState.unit}`;
+}
+
+el('motionParam').onchange = () => {
+  const cands = state.snapshot?.motion_candidates || [];
+  const chosen = cands.find(c => c.param === el('motionParam').value);
+  if (chosen) {
+    el('motionStart').value = String(chosen.default_start);
+    el('motionEnd').value = String(chosen.default_end);
+    motionState.unit = chosen.unit || '';
+    el('motionValue').textContent = `${chosen.current}${motionState.unit}`;
+  }
+  mainView.clearMotion();
+  motionState.key = null;
+  el('motionPlayBtn').textContent = '播放';
+  el('motionScrub').value = '0';
+  el('motionScrub').disabled = true;
+  el('motionResetBtn').disabled = true;
+};
+
+function _motionCacheKey() {
+  const ver = state.snapshot?.version || 0;
+  return `${state.sessionId}:v${ver}:${el('motionParam').value}:${el('motionStart').value}:${el('motionEnd').value}`;
+}
+
+function _onMotionTick(progress, val) {
+  el('motionScrub').value = String(Math.round(progress * 1000));
+  if (val != null) el('motionValue').textContent = `${Number(val).toFixed(1)}${motionState.unit}`;
+}
+
+el('motionPlayBtn').onclick = async () => {
+  if (motionState.baking || !state.sessionId) return;
+  const playBtn = el('motionPlayBtn');
+  if (mainView.motion.playing) {
+    mainView.motion.playing = false;
+    playBtn.textContent = '播放';
+    return;
+  }
+  const key = _motionCacheKey();
+  if (mainView.motion.seq && motionState.key === key) {
+    if (mainView.explodeFactor) updateExplosion(0);
+    mainView.motion.speed = Number(el('motionSpeed').value) || 1;
+    mainView.motion.lastTs = performance.now();
+    mainView.motion.playing = true;
+    playBtn.textContent = '暂停';
+    el('motionResetBtn').disabled = false;
+    return;
+  }
+  motionState.baking = true;
+  playBtn.disabled = true;
+  playBtn.textContent = '计算运动…';
+  try {
+    if (mainView.explodeFactor) updateExplosion(0);
+    const res = await fetch(`/api/session/${state.sessionId}/motion/bake`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        param: el('motionParam').value,
+        start: Number(el('motionStart').value),
+        end: Number(el('motionEnd').value),
+        steps: 18,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || '运动求解失败');
+    await mainView.setMotionSequence(data, _onMotionTick);
+    motionState.key = key;
+    mainView.motion.speed = Number(el('motionSpeed').value) || 1;
+    mainView.motion.lastTs = performance.now();
+    mainView.motion.playing = true;
+    el('motionScrub').disabled = false;
+    el('motionResetBtn').disabled = false;
+    playBtn.textContent = '暂停';
+  } catch (err) {
+    console.error('[motion/bake]', err);
+    el('statusText').textContent = err.message || '运动求解失败';
+    playBtn.textContent = '播放';
+  } finally {
+    motionState.baking = false;
+    playBtn.disabled = false;
+  }
+};
+
+el('motionScrub').oninput = () => {
+  if (!mainView.motion.seq) return;
+  mainView.motion.playing = false;
+  el('motionPlayBtn').textContent = '播放';
+  const seq = mainView.motion.seq;
+  const p = Number(el('motionScrub').value) / 1000;
+  const q = Number(seq.start) + (Number(seq.end) - Number(seq.start)) * p;
+  mainView.applyMotionAtValue(q, p);
+  el('motionValue').textContent = `${Number(q).toFixed(1)}${motionState.unit}`;
+};
+
+el('motionSpeed').onchange = () => {
+  mainView.motion.speed = Number(el('motionSpeed').value) || 1;
+};
+
+el('motionResetBtn').onclick = () => {
+  mainView.clearMotion();
+  motionState.key = null;
+  el('motionPlayBtn').textContent = '播放';
+  el('motionScrub').value = '0';
+  el('motionScrub').disabled = true;
+  el('motionResetBtn').disabled = true;
+  const cands = state.snapshot?.motion_candidates || [];
+  const chosen = cands.find(c => c.param === el('motionParam').value);
+  el('motionValue').textContent = chosen ? `${chosen.current}${motionState.unit}` : '—';
+};
 
 el('showGrid').onchange = () => {
   for (const view of comparison.allViews()) view.grid.visible = el('showGrid').checked;

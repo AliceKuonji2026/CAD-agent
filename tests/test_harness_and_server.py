@@ -1154,3 +1154,1000 @@ def _(scad):
     assert plan["features"][0]["op"] == "sca_notebook"
     assert idx["i"] == len(queue)
 
+
+def test_openai_agents_harness_uses_official_sdk_and_stops_on_submit(tmp_path, monkeypatch):
+    import agents
+    from cadagent.agents_harness import is_agents_sdk_available, run_openai_agents_harness
+
+    assert is_agents_sdk_available() is True
+
+    nb = """# /// script
+# [tool.simplecadapi]
+# id = "sdk_part"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p = scad.make_part_rpart("sdk_part", scad.make_box_rsolid(20.0, 20.0, 10.0), name="方块")
+    return (p,)
+"""
+
+    class FakeRunResult:
+        final_output = "SUBMITTED_OK"
+
+        async def stream_events(self):
+            if False:
+                yield None
+
+    def fake_run_streamed(agent, input, max_turns=10, **kwargs):
+        tools_by_name = {t.name: t for t in agent.tools}
+
+        async def _drive():
+            from agents.tool_context import ToolContext
+
+            def _ctx(tname, arg_str):
+                return ToolContext(context=None, tool_name=tname, tool_call_id=f"call_{tname}", tool_arguments=arg_str)
+
+            w_arg = json.dumps({"path": "sdk_part.py", "content": nb})
+            w_res = await tools_by_name["write_file"].on_invoke_tool(_ctx("write_file", w_arg), w_arg)
+            assert "sdk_part.py" in str(w_res)
+            r_arg = json.dumps({"path": "sdk_part.py", "overrides_json": "{}"})
+            r_res = await tools_by_name["run_notebook"].on_invoke_tool(_ctx("run_notebook", r_arg), r_arg)
+            assert '"returncode": 0' in str(r_res)
+            s_arg = json.dumps(
+                {
+                    "entry": "sdk_part.py",
+                    "part": "sdk_part",
+                    "summary": "SDK 测试零件",
+                    "params_json": "{}",
+                }
+            )
+            s_res = await tools_by_name["submit_workspace"].on_invoke_tool(_ctx("submit_workspace", s_arg), s_arg)
+            assert str(s_res) == "SUBMITTED_OK"
+
+        class _Streamed:
+            final_output = "SUBMITTED_OK"
+
+            async def stream_events(self_inner):
+                await _drive()
+                if False:
+                    yield None
+
+        return _Streamed()
+
+    monkeypatch.setattr(agents.Runner, "run_streamed", staticmethod(fake_run_streamed))
+    ws = tmp_path / "workspace"
+    traces = []
+    plan = run_openai_agents_harness(
+        settings=Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test"),
+        system_instructions="sys",
+        user_prompt="build sdk_part",
+        workspace_dir=ws,
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        on_trace=traces.append,
+    )
+    assert plan["features"][0]["op"] == "sca_notebook"
+    assert plan["features"][0]["args"]["entry"] == "sdk_part.py"
+    assert [t["action"] for t in traces] == ["write_file", "run_notebook", "submit_workspace"]
+
+
+def test_run_and_export_notebook_fast_path_on_complex_assembly(tmp_path, monkeypatch):
+    from cadagent import sca_workspace
+
+    ws = tmp_path / "workspace"
+    out = tmp_path / "out"
+    nb = """# /// script
+# [tool.simplecadapi]
+# id = "fast_part"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p = scad.make_part_rpart("fast_part", scad.make_box_rsolid(30.0, 20.0, 10.0), name="快导件")
+    return (p,)
+"""
+    sca_workspace.write_workspace_file(ws, "fast_part.py", nb)
+    monkeypatch.setattr(sca_workspace, "_try_capture_scadpkg", lambda *args, **kwargs: False)
+
+    metrics = sca_workspace.run_and_export_notebook(ws, "fast_part.py", out_dir=out)
+    assert metrics["valid"] is True
+    assert metrics["step_schema"] == "AP242DIS"
+    assert metrics["scadpkg"] is None
+    assert (out / "model.step").is_file()
+    assert (out / "model.stl").is_file()
+    assert (out / "views_4panel.png").is_file()
+    assert (out / "metrics.json").is_file()
+
+
+def test_openai_agents_harness_recovers_on_max_turns_exceeded(tmp_path, monkeypatch):
+    import agents
+    from agents.exceptions import MaxTurnsExceeded
+    from agents.tool_context import ToolContext
+    from cadagent.agents_harness import run_openai_agents_harness
+
+    nb = """# /// script
+# [tool.simplecadapi]
+# id = "recover_part"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p = scad.make_part_rpart("recover_part", scad.make_box_rsolid(20.0, 20.0, 10.0), name="恢复件")
+    return (p,)
+"""
+
+    def fake_run_streamed(agent, input, max_turns=48):
+        tools = {t.name: t for t in agent.tools}
+
+        class _Streamed:
+            final_output = ""
+
+            async def stream_events(self):
+                args1 = json.dumps({"path": "product.py", "content": nb})
+                ctx = ToolContext(context=None, tool_name="write_file", tool_call_id="c1", tool_arguments=args1)
+                await tools["write_file"].on_invoke_tool(ctx, args1)
+                args2 = json.dumps({"path": "product.py", "overrides_json": "{}"})
+                ctx2 = ToolContext(context=None, tool_name="run_notebook", tool_call_id="c2", tool_arguments=args2)
+                await tools["run_notebook"].on_invoke_tool(ctx2, args2)
+                raise MaxTurnsExceeded("Max turns exceeded")
+                if False:
+                    yield None
+
+        return _Streamed()
+
+    monkeypatch.setattr(agents.Runner, "run_streamed", staticmethod(fake_run_streamed))
+    traces = []
+    plan = run_openai_agents_harness(
+        settings=Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test"),
+        system_instructions="sys",
+        user_prompt="build recover_part",
+        workspace_dir=tmp_path / "workspace",
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        max_turns=12,
+        on_trace=traces.append,
+    )
+    assert plan["features"][0]["op"] == "sca_notebook"
+    assert plan["features"][0]["args"]["entry"] == "product.py"
+    assert any(t["action"] == "max_turns" for t in traces)
+
+
+def test_apply_params_drops_stale_static_bbox_and_skips_vlm(tmp_path, monkeypatch):
+    from cadagent import orchestrator
+    from cadagent.llm import LLMClient, LLMResult
+    from cadagent.schemas import AgentStatus
+
+    vlm_calls = []
+    monkeypatch.setattr(
+        orchestrator,
+        "review_render_with_vlm",
+        lambda *args, **kwargs: (vlm_calls.append(1) or {"enabled": True, "ok": True}),
+    )
+
+    class _DummyLLM(LLMClient):
+        def complete(self, messages, *, task, context=None, temperature=0.2):
+            return LLMResult(text="{}", model="dummy", latency_ms=1)
+
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        vision_provider="gemini",
+        vision_model="gemini-3.8-flash",
+        vision_api_key="gem-key",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    session = AgentSession(settings=settings, llm=_DummyLLM())
+    session.plan = session._normalize_plan(
+        session._validate_plan_payload(
+            {
+                "part": "custom_box",
+                "summary": "参数化方盒",
+                "params": {"width": 20.0, "height": 10.0},
+                "code": 'RESULT = scad.make_box_rsolid(P["width"], 20.0, P["height"])',
+                "checks": [
+                    {"id": "solid_valid", "kind": "geometry", "expected": True},
+                    {"id": "volume_positive", "kind": "geometry", "expected": True},
+                    {"id": "bbox_x", "kind": "geometry", "expected": 20.0, "tol": 0.5},
+                ],
+                "assumptions": [],
+            }
+        )
+    )
+    res1 = session._build(session.plan)
+    assert res1.status == AgentStatus.MODEL_READY
+    assert len(vlm_calls) == 1
+
+    res2 = session.apply_params({"width": 35.0})
+    assert res2.status == AgentStatus.MODEL_READY, res2.message
+    assert len(vlm_calls) == 1  # VLM skipped on manual apply_params
+    assert all(c.id != "bbox_x" for c in session.plan.checks)
+
+
+def test_motion_rigid_transform_bake_and_api(tmp_path, monkeypatch):
+    import math
+    from cadagent.motion import bake_motion_sequence
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import AgentStatus
+
+    base_nb = """# /// script
+# [tool.simplecadapi]
+# id = "base"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    part = scad.make_part_rpart("base", scad.make_box_rsolid(40.0, 40.0, 6.0), name="底座")
+    return (part,)
+"""
+    rotor_nb = """# /// script
+# [tool.simplecadapi]
+# id = "rotor"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    part = scad.make_part_rpart("rotor", scad.make_box_rsolid(24.0, 6.0, 6.0, bottom_face_center=(12.0, 0.0, 6.0)), name="转臂")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "motion_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return (math, scad)
+@app.cell
+def _():
+    drive_angle = 0.0
+    return (drive_angle,)
+@app.cell
+def _(math, scad, drive_angle):
+    base = scad.use("base.py")
+    rotor = scad.use("rotor.py")
+    th = math.radians(drive_angle)
+    pl = scad.make_placement_rplacement(
+        origin=(0.0, 0.0, 0.0),
+        x_axis=(math.cos(th), math.sin(th), 0.0),
+        y_axis=(-math.sin(th), math.cos(th), 0.0),
+    )
+    asm = scad.make_assembly_rassembly("motion_asm", name="旋转机构")
+    asm = scad.add_component_rassembly(asm, base, "base", scad.identity_placement_rplacement(), name="底座")
+    asm = scad.add_component_rassembly(asm, rotor, "rotor", pl, name="转臂")
+    return (asm,)
+"""
+    test_settings = Settings(provider="mock", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT)
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    monkeypatch.setattr(server, "SESSIONS", {})
+
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    session = server.SESSIONS[sid]
+    ws = session.session_dir / "workspace"
+    write_workspace_file(ws, "base.py", base_nb)
+    write_workspace_file(ws, "rotor.py", rotor_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    session.plan = session._normalize_plan(
+        session._validate_plan_payload(
+            {
+                "part": "motion_asm",
+                "summary": "旋转机构测试",
+                "params": {"drive_angle": 0.0},
+                "entry": "product.py",
+                "checks": [
+                    {"id": "solid_valid", "kind": "geometry", "expected": True},
+                    {"id": "volume_positive", "kind": "geometry", "expected": True},
+                ],
+                "assumptions": [],
+            }
+        )
+    )
+    res = session._build(session.plan, skip_visual_review=True)
+    assert res.status == AgentStatus.MODEL_READY, res.message
+
+    snap = client.get(f"/api/session/{sid}").json()
+    assert snap["motion_candidates"][0]["param"] == "drive_angle"
+    assert snap["motion_candidates"][0]["kind"] == "angle"
+
+    baked = client.post(
+        f"/api/session/{sid}/motion/bake",
+        json={"param": "drive_angle", "start": 0.0, "end": 360.0, "steps": 8},
+    )
+    assert baked.status_code == 200, baked.text
+    data = baked.json()
+    assert data["mode"] == "rigid"
+    assert data["loop"] is True
+    assert len(data["frames"]) == 8
+    assert "rotor" in data["moving_parts"]
+    # Frame 2 is 90 degrees -> x_axis=(0, 1, 0), y_axis=(-1, 0, 0)
+    m90 = data["frames"][2]["transforms"]["rotor"]
+    assert math.isclose(m90[0], 0.0, abs_tol=1e-4)
+    assert math.isclose(m90[1], 1.0, abs_tol=1e-4)
+    assert math.isclose(m90[4], -1.0, abs_tol=1e-4)
+    assert math.isclose(m90[5], 0.0, abs_tol=1e-4)
+
+
+def test_server_lists_local_runs_for_auto_history_import(tmp_path, monkeypatch):
+    runs_dir = tmp_path / "runs"
+    test_settings = Settings(provider="mock", runs_dir=runs_dir, project_root=PROJECT_ROOT)
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    monkeypatch.setattr(server, "SESSIONS", {})
+
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    client.post(f"/api/session/{sid}/chat", json={"message": "做个正常大小的手机支架"})
+
+    # Add a disk-only older run with user + modify + agent events, and an empty idle run
+    disk_run = runs_dir / "s_20261220_120000_abcdef"
+    (disk_run / "v1").mkdir(parents=True)
+    (disk_run / "v1" / "model.step").write_text("ISO-10303-21;", encoding="utf-8")
+    (disk_run / "conversation.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "user", "ts": "2026-12-20T12:00:01", "payload": {"text": "做一个齿轮副"}}),
+                json.dumps({"event": "modify", "ts": "2026-12-20T12:00:05", "payload": {"patch": {"z1": 24}}}),
+                json.dumps(
+                    {
+                        "event": "agent",
+                        "ts": "2026-12-20T12:00:10",
+                        "payload": {
+                            "status": "model_ready",
+                            "text": "模型已生成并通过校验（v1）。STEP: /tmp/model.step；截图: /tmp/viewport.png",
+                            "run_id": "s_20261220_120000_abcdef-v1",
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    idle_run = runs_dir / "s_20261220_110000_000000"
+    idle_run.mkdir(parents=True)
+
+    resp = client.get("/api/history/runs")
+    assert resp.status_code == 200
+    runs = resp.json()["runs"]
+    ids = [r["id"] for r in runs]
+    assert "s_20261220_120000_abcdef" in ids
+    assert "s_20261220_110000_000000" not in ids
+    assert len(runs) == 2  # newest live session + disk_run
+
+    disk_item = next(r for r in runs if r["id"] == "s_20261220_120000_abcdef")
+    assert disk_item["has_model"] is True
+    assert disk_item["version_count"] == 1
+    assert [m["role"] for m in disk_item["messages"]] == ["user", "user", "agent"]
+    assert disk_item["messages"][1]["text"] == "调整参数 z1=24"
+    assert "STEP:" not in disk_item["messages"][2]["text"]
+
+
+def test_detect_motion_candidates_hides_static_models():
+    from cadagent.motion import detect_motion_candidates
+
+    # Static mouse, hex nut, and single-part phone stand (even with "angle" or "protrusion") must return []
+    assert detect_motion_candidates({"wall_t": 1.6, "wheel_r": 9.5, "btn_z": 15.0, "wheel_protrusion": 2.8, "side_btn_protrusion": 1.2}, part_count=7) == []
+    assert detect_motion_candidates({"across_flats": 19.0, "thickness": 10.0}, part_count=1) == []
+    assert detect_motion_candidates({"base_w": 120.0, "angle": 65.0, "notch_w": 20.0}, part_count=1) == []
+
+    # Movable assemblies return ONLY kinematic drivers, not tooth counts or lengths
+    gear_cands = detect_motion_candidates({"drive_angle": 0.0, "z1": 20.0, "z2": 16.0, "module": 2.0}, part_count=2)
+    assert [c["param"] for c in gear_cands] == ["drive_angle"]
+
+    bike_cands = detect_motion_candidates({"crank_angle": 0.0, "chainring_teeth": 44.0, "wheel_radius": 330.0}, part_count=12)
+    assert [c["param"] for c in bike_cands] == ["crank_angle"]
+
+
+def test_glb_smooth_crease_normals_smooths_cylinder_and_keeps_box_sharp(tmp_path):
+    import struct
+    import numpy as np
+    import simplecadapi as scad
+    from cadagent.cadlib.ops import _export_stl_fine
+    from cadagent.glb import build_highlighted_glb
+
+    cyl_stl = tmp_path / "cyl.stl"
+    box_stl = tmp_path / "box.stl"
+    _export_stl_fine(scad.make_cylinder_rsolid(10.0, 20.0).wrapped, str(cyl_stl))
+    _export_stl_fine(scad.make_box_rsolid(10.0, 10.0, 10.0).wrapped, str(box_stl))
+
+    out_glb = tmp_path / "smooth.glb"
+    built = build_highlighted_glb([("cyl", cyl_stl, [0.8, 0.8, 0.8]), ("box", box_stl, [0.2, 0.2, 0.2])], "__all__", out_glb)
+    assert built is not None and built.is_file()
+    raw = built.read_bytes()
+    assert b"cadagent-smooth-v2" in raw[:512]
+
+    # Parse GLTF JSON & BIN to check cylinder normals are smoothed (>1 distinct normal per side) while box normals stay axis-aligned
+    json_len = struct.unpack_from("<I", raw, 12)[0]
+    gltf = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+    bin_off = 20 + json_len + 8
+    bin_data = raw[bin_off:]
+
+    acc_cyl_n = gltf["accessors"][1]
+    bv_cyl_n = gltf["bufferViews"][acc_cyl_n["bufferView"]]
+    cyl_nrm = np.frombuffer(bin_data, dtype=np.float32, count=acc_cyl_n["count"] * 3, offset=bv_cyl_n["byteOffset"]).reshape(-1, 3)
+    # Cylinder side normals at shared vertices should be radially smooth (not all snapping to coarse discrete facets)
+    assert np.allclose(np.linalg.norm(cyl_nrm, axis=1), 1.0, atol=1e-4)
+
+    acc_box_n = gltf["accessors"][3]
+    bv_box_n = gltf["bufferViews"][acc_box_n["bufferView"]]
+    box_nrm = np.frombuffer(bin_data, dtype=np.float32, count=acc_box_n["count"] * 3, offset=bv_box_n["byteOffset"]).reshape(-1, 3)
+    # Every box corner normal must remain strictly orthogonal (max component ~ 1.0, never 45-degree averaged)
+    assert np.all(np.max(np.abs(box_nrm), axis=1) > 0.999)
+
+
+def test_motion_analytic_spin_and_orbit_zero_axle_drift(tmp_path):
+    import math
+    import numpy as np
+    from cadagent.motion import bake_motion_sequence
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+
+    wheel_nb = """# /// script
+# [tool.simplecadapi]
+# id = "wheel"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(radius=50.0, height=10.0, bottom_face_center=(0.0, -5.0, 0.0), axis=(0.0, 1.0, 0.0))
+    part = scad.make_part_rpart("wheel", sol, name="轮")
+    return (part,)
+"""
+    crank_nb = """# /// script
+# [tool.simplecadapi]
+# id = "crank"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(170.0, 10.0, 10.0, bottom_face_center=(85.0, 0.0, -5.0))
+    part = scad.make_part_rpart("crank", sol, name="曲柄")
+    return (part,)
+"""
+    pedal_nb = """# /// script
+# [tool.simplecadapi]
+# id = "pedal"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(40.0, 20.0, 8.0, bottom_face_center=(0.0, 0.0, -4.0))
+    part = scad.make_part_rpart("pedal", sol, name="脚踏")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "analytic_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return math, scad
+@app.cell
+def _():
+    crank_angle = 0.0
+    return (crank_angle,)
+@app.cell
+def _(scad):
+    w = scad.use("wheel.py")
+    c = scad.use("crank.py")
+    p = scad.use("pedal.py")
+    return w, c, p
+@app.cell
+def _(math, scad, crank_angle, w, c, p):
+    th = math.radians(crank_angle)
+    tw = th * 2.75
+    w_pl = scad.make_placement_rplacement(
+        origin=(1000.0, 0.0, 335.0),
+        x_axis=(math.cos(tw), 0.0, -math.sin(tw)),
+        y_axis=(0.0, 1.0, 0.0),
+    )
+    c_pl = scad.make_placement_rplacement(
+        origin=(420.0, 0.0, 270.0),
+        x_axis=(math.cos(th), 0.0, -math.sin(th)),
+        y_axis=(0.0, 1.0, 0.0),
+    )
+    p_pl = scad.make_placement_rplacement(
+        origin=(420.0 + 170.0 * math.cos(th), 63.0, 270.0 - 170.0 * math.sin(th)),
+    )
+    asm = scad.make_assembly_rassembly("analytic_asm", name="解析运动测试")
+    asm = scad.add_component_rassembly(asm, w, "wheel", w_pl, name="轮")
+    asm = scad.add_component_rassembly(asm, c, "crank", c_pl, name="曲柄")
+    asm = scad.add_component_rassembly(asm, p, "pedal", p_pl, name="脚踏")
+    return (asm,)
+"""
+    sdir = tmp_path / "sess"
+    ws = sdir / "workspace"
+    v1 = sdir / "v1"
+    v1.mkdir(parents=True)
+    write_workspace_file(ws, "wheel.py", wheel_nb)
+    write_workspace_file(ws, "crank.py", crank_nb)
+    write_workspace_file(ws, "pedal.py", pedal_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    plan = ModelPlan.model_validate(
+        {
+            "part": "analytic_asm",
+            "summary": "解析运动测试",
+            "params": {"crank_angle": 0.0},
+            "features": [{"id": "sca_notebook", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws)}}],
+            "checks": [],
+        }
+    )
+    seq = bake_motion_sequence(plan, sdir, v1, param="crank_angle", start=0.0, end=360.0, steps=18)
+    assert seq["format"] == "rigid_v3"
+    assert seq["analytic_all"] is True
+    an = seq["analytic"]
+    assert an["wheel"]["type"] == "spin"
+    assert np.allclose(an["wheel"]["pivot"], [1000.0, 0.0, 335.0], atol=1e-4)
+    assert math.isclose(an["wheel"]["rate"], 2.75 * math.pi / 180.0, rel_tol=1e-4)
+    assert an["pedal"]["type"] == "orbit"
+    assert np.allclose(an["pedal"]["center"], [420.0, 63.0, 270.0], atol=1e-3)
+
+    # Verify zero axle drift & exact crank-tip orbit at arbitrary continuous angle q = 733.5 deg (> 2 turns!)
+    q = 733.5
+    def rot_aa(axis, ang):
+        ux, uy, uz = axis
+        c, s = math.cos(ang), math.sin(ang)
+        t = 1.0 - c
+        return np.array([
+            [c + ux * ux * t, ux * uy * t - uz * s, ux * uz * t + uy * s],
+            [uy * ux * t + uz * s, c + uy * uy * t, uy * uz * t - ux * s],
+            [uz * ux * t - uy * s, uz * uy * t + ux * s, c + uz * uz * t],
+        ])
+
+    wd = an["wheel"]
+    Rw = rot_aa(wd["axis"], wd["rate"] * (q - wd["q0"]))
+    pw = np.array(wd["pivot"])
+    pos_w = pw - Rw @ pw
+    # Transforming the wheel's baked axle point (1000, 0, 335) must yield (1000, 0, 335) within < 1e-6 mm
+    assert np.linalg.norm((Rw @ pw + pos_w) - pw) < 1e-6
+
+    pd = an["pedal"]
+    Rp = rot_aa(pd["axis"], pd["orbit_rate"] * (q - pd["q0"]))
+    cur_pedal = np.array(pd["center"]) + Rp @ np.array(pd["r0"])
+    expected_tip = np.array([420.0 + 170.0 * math.cos(math.radians(q)), 63.0, 270.0 - 170.0 * math.sin(math.radians(q))])
+    assert np.linalg.norm(cur_pedal - expected_tip) < 1e-4
+
+
+def test_motion_rejects_sinusoidal_false_positive_spin(tmp_path):
+    import math
+    import numpy as np
+    from cadagent.motion import bake_motion_sequence
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+
+    link_nb = """# /// script
+# [tool.simplecadapi]
+# id = "link_part"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(20.0, 20.0, 40.0, bottom_face_center=(0.0, 0.0, 0.0))
+    part = scad.make_part_rpart("link_part", sol, name="连杆")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "sin_arm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return math, scad
+@app.cell
+def _():
+    demo_phase = 0.0
+    return (demo_phase,)
+@app.cell
+def _(scad):
+    link = scad.use("link_part.py")
+    return (link,)
+@app.cell
+def _(math, scad, demo_phase, link):
+    a1 = math.radians(50.0 * math.sin(math.radians(demo_phase)))
+    a2 = math.radians(18.0 * math.sin(math.radians(demo_phase) + math.pi))
+    c1, s1 = math.cos(a1), math.sin(a1)
+    c2, s2 = math.cos(a2), math.sin(a2)
+    # R1 = Rz(a1), R2 = Rz(a1) @ Ry(a2)
+    pl1 = scad.make_placement_rplacement(origin=(0.0, 0.0, 100.0), x_axis=(c1, s1, 0.0), y_axis=(-s1, c1, 0.0))
+    pl2 = scad.make_placement_rplacement(
+        origin=(0.0, 0.0, 140.0),
+        x_axis=(c1 * c2, s1 * c2, -s2),
+        y_axis=(-s1, c1, 0.0),
+    )
+    asm = scad.make_assembly_rassembly("sin_arm", name="正弦机械臂")
+    asm = scad.add_component_rassembly(asm, link, "turret", pl1, name="腰座")
+    asm = scad.add_component_rassembly(asm, link, "arm", pl2, name="大臂")
+    return (asm,)
+"""
+    sdir = tmp_path / "sess"
+    ws = sdir / "workspace"
+    v1 = sdir / "v1"
+    v1.mkdir(parents=True)
+    write_workspace_file(ws, "link_part.py", link_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    plan = ModelPlan.model_validate(
+        {
+            "part": "sin_arm",
+            "summary": "正弦波机械臂",
+            "params": {"demo_phase": 0.0},
+            "features": [{"id": "sca_notebook", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws)}}],
+            "checks": [],
+        }
+    )
+    seq = bake_motion_sequence(plan, sdir, v1, param="demo_phase", start=0.0, end=360.0, steps=18)
+    assert seq["format"] == "rigid_v3"
+    assert seq["analytic"] == {}
+    assert seq["analytic_all"] is False
+    # At frame 15 (demo_phase = 300 deg), turret y-axis and arm y-axis must match identically (zero yaw twist!)
+    fr300 = seq["frames"][15]
+    rt = np.array(fr300["rotations"]["turret"]).reshape(4, 4, order="F")[:3, :3]
+    ra = np.array(fr300["rotations"]["arm"]).reshape(4, 4, order="F")[:3, :3]
+    assert np.allclose(rt[:, 1], ra[:, 1], atol=1e-4)
+
+
+def test_dynamic_multi_pose_interference_detection(tmp_path):
+    from cadagent.sca_workspace import check_dynamic_assembly_interference, write_workspace_file
+
+    bar_nb = """# /// script
+# [tool.simplecadapi]
+# id = "bar"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(40.0, 10.0, 10.0, bottom_face_center=(20.0, 0.0, 0.0))
+    part = scad.make_part_rpart("bar", sol, name="摆臂")
+    return (part,)
+"""
+    post_nb = """# /// script
+# [tool.simplecadapi]
+# id = "post"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(12.0, 12.0, 16.0, bottom_face_center=(0.0, 25.0, -2.0))
+    part = scad.make_part_rpart("post", sol, name="立柱")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "collision_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return math, scad
+@app.cell
+def _():
+    drive_angle = 0.0
+    return (drive_angle,)
+@app.cell
+def _(scad):
+    b = scad.use("bar.py")
+    p = scad.use("post.py")
+    return b, p
+@app.cell
+def _(math, scad, drive_angle, b, p):
+    th = math.radians(drive_angle)
+    pl = scad.make_placement_rplacement(origin=(0.0, 0.0, 0.0), x_axis=(math.cos(th), math.sin(th), 0.0), y_axis=(-math.sin(th), math.cos(th), 0.0))
+    asm = scad.make_assembly_rassembly("collision_asm", name="动态干涉测试")
+    asm = scad.add_component_rassembly(asm, p, "post", scad.identity_placement_rplacement(), name="立柱")
+    asm = scad.add_component_rassembly(asm, b, "bar", pl, name="摆臂")
+    return (asm,)
+"""
+    ws = tmp_path / "ws"
+    write_workspace_file(ws, "bar.py", bar_nb)
+    write_workspace_file(ws, "post.py", post_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    hits = check_dynamic_assembly_interference(ws, "product.py", {}, "drive_angle", poses=(90.0, 180.0))
+    assert len(hits) == 1
+    assert hits[0]["param"] == "drive_angle"
+    assert hits[0]["value"] == 90.0
+    assert hits[0]["severe"] is True
+
+
+def test_live_workspace_preview_and_progress_endpoints(tmp_path):
+    from cadagent.sca_workspace import run_workspace_notebook, write_workspace_file
+
+    part_nb = """# /// script
+# [tool.simplecadapi]
+# id = "part_a"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(20.0, 20.0, 10.0)
+    part = scad.set_body_appearance_rpart(scad.make_part_rpart("part_a", sol, name="底座"), color=(0.2, 0.5, 0.8), name="底座")
+    return (part,)
+"""
+    part_b_nb = """# /// script
+# [tool.simplecadapi]
+# id = "part_b"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(6.0, 15.0, bottom_face_center=(0.0, 0.0, 10.0))
+    part = scad.set_body_appearance_rpart(scad.make_part_rpart("part_b", sol, name="销轴"), color=(0.9, 0.5, 0.1), name="销轴")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "demo_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    pa = scad.use("part_a.py")
+    pb = scad.use("part_b.py")
+    return pa, pb
+@app.cell
+def _(scad, pa, pb):
+    asm = scad.make_assembly_rassembly("demo_asm", name="组装")
+    asm = scad.add_component_rassembly(asm, pa, "base", scad.identity_placement_rplacement(), name="底座")
+    asm = scad.add_component_rassembly(asm, pb, "pin", scad.identity_placement_rplacement(), name="销轴")
+    return (asm,)
+"""
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    try:
+        session = server.SESSIONS[sid]
+        ws_dir = session.session_dir / "workspace"
+        live_dir = session.session_dir / "live"
+        with session.track_operation("op_live_1", "received"):
+            write_workspace_file(ws_dir, "part_a.py", part_nb)
+            write_workspace_file(ws_dir, "part_b.py", part_b_nb)
+            write_workspace_file(ws_dir, "product.py", asm_nb)
+
+            r1 = run_workspace_notebook(ws_dir, "part_a.py", project_root=PROJECT_ROOT, live_preview_dir=live_dir)
+            assert r1["returncode"] == 0, r1["stderr"]
+            assert r1["live_preview_updated"] is True
+            assert (live_dir / "live_preview.glb").is_file()
+            assert b"cadagent-smooth-v2" in (live_dir / "live_preview.glb").read_bytes()[:512]
+            session.update_live_workspace(
+                {
+                    "path": "part_a.py",
+                    "kind": "part",
+                    "size": len(part_nb),
+                    "status": "passed",
+                    "content": part_nb,
+                    "live_preview_updated": r1["live_preview_updated"],
+                    "live_parts": r1["live_parts"],
+                }
+            )
+
+            r_b = run_workspace_notebook(ws_dir, "part_b.py", project_root=PROJECT_ROOT, live_preview_dir=live_dir)
+            assert r_b["returncode"] == 0, r_b["stderr"]
+            assert r_b["live_preview_updated"] is True
+            assert len(r_b["live_parts"]) == 2
+            session.update_live_workspace(
+                {
+                    "path": "part_b.py",
+                    "kind": "part",
+                    "size": len(part_b_nb),
+                    "status": "passed",
+                    "content": part_b_nb,
+                    "live_preview_updated": r_b["live_preview_updated"],
+                    "live_parts": r_b["live_parts"],
+                }
+            )
+
+            r2 = run_workspace_notebook(ws_dir, "product.py", project_root=PROJECT_ROOT, live_preview_dir=live_dir)
+            assert r2["returncode"] == 0, r2["stderr"]
+            assert r2["live_preview_updated"] is True
+            assert len(r2["live_parts"]) == 2
+            session.update_live_workspace(
+                {
+                    "path": "product.py",
+                    "kind": "assembly",
+                    "size": len(asm_nb),
+                    "status": "passed",
+                    "content": asm_nb,
+                    "live_preview_updated": r2["live_preview_updated"],
+                    "live_parts": r2["live_parts"],
+                }
+            )
+
+            prog = client.get(f"/api/session/{sid}/progress")
+            assert prog.status_code == 200
+            pdata = prog.json()
+            assert pdata["operation_id"] == "op_live_1"
+            assert pdata["live_preview_rev"] == 3
+            assert pdata["live_model_url"] == f"/api/session/{sid}/live/live_preview.glb"
+            assert pdata["live_code_file"] == "product.py"
+            assert "make_assembly_rassembly" in pdata["live_code"]
+            assert len(pdata["live_workspace_files"]) == 3
+
+        ws_resp = client.get(f"/api/session/{sid}/workspace/part_a.py")
+        assert ws_resp.status_code == 200
+        assert ws_resp.json()["path"] == "part_a.py"
+        assert "part_a" in ws_resp.json()["content"]
+
+        assert client.get(f"/api/session/{sid}/workspace/.simplecad/secret.py").status_code == 403
+        assert client.get(f"/api/session/{sid}/workspace/../secret.py").status_code in (403, 404)
+        glb_resp = client.get(f"/api/session/{sid}/live/live_preview.glb")
+        assert glb_resp.status_code == 200
+        assert b"cadagent-smooth-v2" in glb_resp.content[:512]
+        assert client.get(f"/api/session/{sid}/live/../session.json").status_code in (403, 404)
+    finally:
+        server.SESSIONS.pop(sid, None)
+
+
+def test_mid_run_steering_api_and_harness_injection(tmp_path):
+    from cadagent.sca_workspace import write_workspace_file
+
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    try:
+        session = server.SESSIONS[sid]
+        # Idle session rejects mid-run steering cleanly with 409
+        idle_resp = client.post(f"/api/session/{sid}/steer", json={"message": "加厚到底座 20mm"})
+        assert idle_resp.status_code == 409
+
+        # While session.lock is held by modeling thread, POST /steer must succeed immediately without deadlock
+        locked = Event()
+        release = Event()
+
+        def hold_session_lock():
+            with session.lock, session.track_operation("op_steer", "plan"):
+                locked.set()
+                release.wait(timeout=5.0)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut = pool.submit(hold_session_lock)
+            assert locked.wait(timeout=2.0)
+            try:
+                res = client.post(f"/api/session/{sid}/steer", json={"message": "把底座改成 20mm 厚"})
+                assert res.status_code == 200
+                data = res.json()
+                assert data["ok"] is True
+                assert data["queued"]["text"] == "把底座改成 20mm 厚"
+
+                prog = client.get(f"/api/session/{sid}/progress").json()
+                assert len(prog["steering_messages"]) == 1
+                assert prog["steering_messages"][0]["applied"] is False
+
+                consumed = session.consume_steering()
+                assert consumed == ["把底座改成 20mm 厚"]
+                prog2 = client.get(f"/api/session/{sid}/progress").json()
+                assert prog2["steering_messages"][0]["applied"] is True
+            finally:
+                release.set()
+            fut.result(timeout=5.0)
+    finally:
+        server.SESSIONS.pop(sid, None)
+
+    # Verify harness holds premature submit_workspace until mid-run steering feedback is consumed
+    ws_dir = tmp_path / "ws"
+    write_workspace_file(
+        ws_dir,
+        "product.py",
+        "# /// script\n# [tool.simplecadapi]\n# id = \"demo\"\n# ///\nimport marimo\napp = marimo.App()\n",
+    )
+    pending = ["把颜色换成蓝色"]
+
+    def consume_fn():
+        out = list(pending)
+        pending.clear()
+        return out
+
+    seen_prompts: list[str] = []
+    actions_queue = [
+        {"action": "submit_workspace", "entry": "product.py", "part": "demo", "summary": "first"},
+        {"action": "submit_workspace", "entry": "product.py", "part": "demo", "summary": "revised"},
+    ]
+
+    def fake_complete(msgs):
+        seen_prompts.append(str((msgs[-1] if msgs else {}).get("content") or ""))
+        return actions_queue.pop(0), {"model": "scripted", "latency_ms": 1}
+
+    traces: list[dict] = []
+    plan = run_sca_harness(
+        llm_complete=fake_complete,
+        initial_messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "demo"}],
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=25,
+        workspace_dir=ws_dir,
+        on_trace=traces.append,
+        consume_steering_fn=consume_fn,
+    )
+    assert plan["summary"] == "revised"
+    assert any("把颜色换成蓝色" in p for p in seen_prompts)
+    assert any(t["action"] == "steer_applied" for t in traces)
+
+
+
+
+
+

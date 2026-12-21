@@ -33,6 +33,7 @@ from simplecadapi.runtime import run_notebook
 from simplecadapi.runtime.workspace import describe_notebook, scan_workspace
 
 from .cadlib import ops
+from .glb import build_highlighted_glb
 from .sandbox import check_source
 
 _JSON_START = "__SCA_NB_JSON_START__"
@@ -285,11 +286,12 @@ def list_workspace_files(workspace_dir: Path) -> list[dict[str, Any]]:
 
 
 def check_assembly_interference(
-    entries: list[dict[str, Any]], *, max_pairs: int = 40
+    entries: list[dict[str, Any]], *, max_pairs: int = 40, time_budget_s: float = 6.0
 ) -> list[dict[str, Any]]:
     """Pairwise solid-solid volume interference check via ``scad.intersect_rsolid``."""
     if len(entries) < 2:
         return []
+    started = time.perf_counter()
     inspected: list[tuple[dict[str, Any], list[float], float]] = []
     for entry in entries:
         sol = entry.get("solid")
@@ -307,7 +309,7 @@ def check_assembly_interference(
     for i in range(n):
         ea, ba, va = inspected[i]
         for j in range(i + 1, n):
-            if checked >= max_pairs:
+            if checked >= max_pairs or (time.perf_counter() - started) > time_budget_s:
                 return pairs
             eb, bb, vb = inspected[j]
             # Fast AABB overlap rejection
@@ -342,6 +344,51 @@ def check_assembly_interference(
     return pairs
 
 
+def check_dynamic_assembly_interference(
+    workspace_dir: Path,
+    entry: str,
+    base_overrides: dict[str, Any] | None,
+    drive_param: str,
+    *,
+    poses: tuple[float, ...] = (90.0, 180.0, 270.0),
+    time_budget_s: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Sweep key motion poses within a strict time budget to catch mid-stroke collisions."""
+    entry_path = Path(workspace_dir).resolve() / entry
+    if not entry_path.is_file():
+        return []
+    started = time.perf_counter()
+    defaults, _ = describe_notebook_params(entry_path)
+    base_val = float((base_overrides or {}).get(drive_param, defaults.get(drive_param, 0.0)) or 0.0)
+    dynamic_hits: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for offset in poses:
+        if (time.perf_counter() - started) > time_budget_s:
+            break
+        val = float(base_val + offset)
+        ov_raw = dict(base_overrides or {})
+        ov_raw[drive_param] = val
+        eff = _expand_overrides_for_notebook(entry_path, ov_raw)
+        try:
+            run = run_notebook(entry_path, overrides=eff or None, cache=True)
+            if run.product is None:
+                continue
+            _, entries, _, _ = ops._normalize_export_target(run.product)
+            rem = max(0.5, min(2.5, time_budget_s - (time.perf_counter() - started)))
+            hits = check_assembly_interference(entries, time_budget_s=rem)
+            for h in hits:
+                if not h.get("severe"):
+                    continue
+                pair_key = (min(h["a"], h["b"]), max(h["a"], h["b"]))
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                dynamic_hits.append({"param": drive_param, "value": val, **h})
+        except Exception:
+            continue
+    return dynamic_hits
+
+
 def _summarize_notebook_cells(cells: Any) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for cell in cells or []:
@@ -356,12 +403,141 @@ def _summarize_notebook_cells(cells: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _safe_slug(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "")).strip("_") or "part"
+
+
+def _boxes_overlap_xy(a: list[float], b: list[float], margin: float = 1.0) -> bool:
+    if len(a) != 6 or len(b) != 6:
+        return False
+    return (
+        a[0] <= b[3] + margin
+        and b[0] <= a[3] + margin
+        and a[1] <= b[4] + margin
+        and b[1] <= a[4] + margin
+        and a[2] <= b[5] + margin
+        and b[2] <= a[5] + margin
+    )
+
+
+def _update_live_preview(
+    live_preview_dir: Path,
+    entry_name: str,
+    product_kind: str,
+    entries: list[dict[str, Any]],
+    parts_info: list[dict[str, Any]],
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Export intermediate Part/Assembly STLs and rebuild ``live_preview.glb`` incrementally."""
+    try:
+        live_preview_dir.mkdir(parents=True, exist_ok=True)
+        parts_dir = live_preview_dir / "parts"
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = live_preview_dir / "manifest.json"
+        manifest: dict[str, Any] = {
+            "mode": "parts",
+            "parts": {},
+            "assembly_entry": "",
+            "assembly_parts": [],
+        }
+        if manifest_path.is_file():
+            try:
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    manifest.update(loaded)
+            except Exception:
+                pass
+        if not isinstance(manifest.get("parts"), dict):
+            manifest["parts"] = {}
+
+        entry_slug = _safe_slug(Path(entry_name).stem)
+        exported_recs: list[dict[str, Any]] = []
+        for idx, (ent, pinfo) in enumerate(zip(entries, parts_info)):
+            safe_id = _safe_slug(str(ent.get("id") or f"part_{idx + 1}"))
+            prefix = "asm" if product_kind == "Assembly" else entry_slug
+            rel_stl = f"parts/{prefix}_{idx}_{safe_id}.stl"
+            stl_path = live_preview_dir / rel_stl
+            ops._export_stl_fine(ent["solid"].wrapped, str(stl_path))
+            exported_recs.append(
+                {
+                    "id": str(ent.get("id") or f"part_{idx + 1}"),
+                    "name": str(ent.get("name") or ent.get("id") or f"part_{idx + 1}"),
+                    "stl": rel_stl,
+                    "color": ent.get("color"),
+                    "volume": pinfo.get("volume"),
+                    "bbox": pinfo.get("bbox"),
+                    "entry": entry_name,
+                }
+            )
+
+        out_glb = live_preview_dir / "live_preview.glb"
+        if product_kind == "Assembly":
+            manifest["mode"] = "assembly"
+            manifest["assembly_entry"] = entry_name
+            manifest["assembly_parts"] = exported_recs
+            part_stls = [
+                (r["id"], live_preview_dir / r["stl"], r.get("color"))
+                for r in exported_recs
+                if (live_preview_dir / r["stl"]).is_file()
+            ]
+            built = build_highlighted_glb(part_stls, "__all__", out_glb) if part_stls else None
+            tmp_m = manifest_path.with_suffix(".json.tmp")
+            tmp_m.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_m.replace(manifest_path)
+            return bool(built), exported_recs
+
+        manifest["parts"][entry_name] = exported_recs
+        if manifest.get("mode") == "assembly" and out_glb.is_file():
+            tmp_m = manifest_path.with_suffix(".json.tmp")
+            tmp_m.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_m.replace(manifest_path)
+            return False, list(manifest.get("assembly_parts") or [])
+
+        manifest["mode"] = "parts"
+        all_recs: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        placed_boxes: list[list[float]] = []
+        translations: dict[str, list[float]] = {}
+        part_stls = []
+        for mod_name in sorted(manifest["parts"].keys()):
+            for rec in manifest["parts"][mod_name] or []:
+                stl_file = live_preview_dir / str(rec.get("stl") or "")
+                if not stl_file.is_file():
+                    continue
+                raw_id = str(rec.get("id") or "part")
+                uid = raw_id if raw_id not in seen_ids else f"{rec.get('entry', mod_name)}::{raw_id}"
+                seen_ids.add(uid)
+                bb = rec.get("bbox")
+                if isinstance(bb, list) and len(bb) == 6:
+                    dx = 0.0
+                    cur = [float(v) for v in bb]
+                    if any(_boxes_overlap_xy(cur, prev) for prev in placed_boxes):
+                        max_x = max(b[3] for b in placed_boxes)
+                        gap = max(15.0, 0.15 * max(1.0, cur[3] - cur[0]))
+                        dx = (max_x + gap) - cur[0]
+                        cur = [cur[0] + dx, cur[1], cur[2], cur[3] + dx, cur[4], cur[5]]
+                    placed_boxes.append(cur)
+                    if abs(dx) > 1e-6:
+                        translations[uid] = [round(dx, 3), 0.0, 0.0]
+                rec_copy = {**rec, "uid": uid}
+                all_recs.append(rec_copy)
+                part_stls.append((uid, stl_file, rec.get("color")))
+
+        built = build_highlighted_glb(part_stls, "__all__", out_glb, translations=translations) if part_stls else None
+        tmp_m = manifest_path.with_suffix(".json.tmp")
+        tmp_m.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_m.replace(manifest_path)
+        return bool(built), all_recs
+    except Exception:
+        return False, []
+
+
 def _execute_notebook_probe_inproc(
     entry_path: Path,
     *,
     overrides: dict[str, Any] | None = None,
     through: int | None = None,
     cache: bool = True,
+    live_preview_dir: Path | None = None,
 ) -> dict[str, Any]:
     defaults, _ = describe_notebook_params(entry_path)
     eff_overrides = _expand_overrides_for_notebook(entry_path, overrides)
@@ -377,6 +553,9 @@ def _execute_notebook_probe_inproc(
 
     summary: dict[str, Any] = {}
     interference_pairs: list[dict[str, Any]] = []
+    dynamic_interference_pairs: list[dict[str, Any]] = []
+    live_preview_updated = False
+    live_parts: list[dict[str, Any]] = []
     if product is not None:
         solids, entries, constraint_solved, constraint_residuals = ops._normalize_export_target(
             product
@@ -404,8 +583,36 @@ def _execute_notebook_probe_inproc(
                     "valid": bool(insp.valid),
                 }
             )
+        if live_preview_dir is not None and through is None and entries:
+            live_preview_updated, live_parts = _update_live_preview(
+                live_preview_dir,
+                entry_path.name,
+                product_kind,
+                entries,
+                parts_info,
+            )
         diag = ops._assembly_spatial_diagnostics(parts_info)
         interference_pairs = check_assembly_interference(entries)
+        if (
+            product_kind == "Assembly"
+            and through is None
+            and not any(p.get("severe") for p in interference_pairs)
+            and defaults
+        ):
+            try:
+                from .motion import detect_motion_candidates
+
+                cands = detect_motion_candidates(defaults, part_count=len(entries))
+                if cands:
+                    dynamic_interference_pairs = check_dynamic_assembly_interference(
+                        entry_path.parent,
+                        entry_path.name,
+                        eff_overrides,
+                        cands[0]["param"],
+                        time_budget_s=6.0,
+                    )
+            except Exception:
+                pass
         summary = {
             "valid": all_valid,
             "solid_count": len(solids),
@@ -424,6 +631,9 @@ def _execute_notebook_probe_inproc(
         "params": defaults,
         "summary": summary,
         "interference_pairs": interference_pairs,
+        "dynamic_interference_pairs": dynamic_interference_pairs,
+        "live_preview_updated": live_preview_updated,
+        "live_parts": live_parts,
     }
 
 
@@ -436,6 +646,7 @@ def run_workspace_notebook(
     cache: bool = True,
     timeout_s: int = 60,
     project_root: Path | None = None,
+    live_preview_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run a Marimo notebook inside an isolated subprocess with cell caching."""
     ws_root = workspace_dir.resolve()
@@ -450,16 +661,21 @@ def run_workspace_notebook(
             "params": {},
             "summary": {},
             "interference_pairs": [],
+            "live_preview_updated": False,
+            "live_parts": [],
             "stdout": "",
             "stderr": f"notebook not found: {entry_rel}",
         }
 
     root = (project_root or Path(__file__).resolve().parents[1]).resolve()
+    live_arg = repr(str(live_preview_dir.resolve())) if live_preview_dir is not None else "None"
     driver = (
         "import json; from pathlib import Path; "
         "from cadagent.sca_workspace import _execute_notebook_probe_inproc, _JSON_START, _JSON_END; "
+        f"_lp = ({live_arg}); "
         f"res = _execute_notebook_probe_inproc(Path({str(entry_path)!r}), "
-        f"overrides={dict(overrides or {})!r}, through={through!r}, cache={bool(cache)!r}); "
+        f"overrides={dict(overrides or {})!r}, through={through!r}, cache={bool(cache)!r}, "
+        "live_preview_dir=(Path(_lp) if _lp else None)); "
         "print(_JSON_START); print(json.dumps(res, ensure_ascii=False)); print(_JSON_END)"
     )
 
@@ -518,6 +734,9 @@ def run_workspace_notebook(
         "params": parsed.get("params", {}),
         "summary": parsed.get("summary", {}),
         "interference_pairs": parsed.get("interference_pairs", []),
+        "dynamic_interference_pairs": parsed.get("dynamic_interference_pairs", []),
+        "live_preview_updated": bool(parsed.get("live_preview_updated", False)),
+        "live_parts": parsed.get("live_parts", []),
         "stdout": stdout_clean[-2000:],
         "stderr": stderr.strip()[-2000:],
     }
@@ -536,51 +755,32 @@ def _render_notebook_preview_inproc(
     if run.product is None:
         raise ValueError(f"notebook {entry_path.name} produced no product")
 
-    pkg_path = preview_dir / "preview.scadpkg"
-    step_path = preview_dir / "preview.step"
-    views_path = preview_dir / "preview_4panel.png"
-    vp_path = preview_dir / "preview_viewport.png"
-
-    scad.capture(run.definition, pkg_path)
-    export_product_package_to_step(pkg_path, step_path)
+    metrics = ops.export_model(run.product, preview_dir)
+    image_path = str(metrics.get("views_4panel") or "")
+    if not image_path or not Path(image_path).is_file():
+        vp = preview_dir / "viewport.png"
+        if vp.is_file() and vp.stat().st_size > 0:
+            image_path = str(vp)
 
     solids, entries, _, _ = ops._normalize_export_target(run.product)
-    image_path = ""
-    try:
-        render_step_views_rpath(str(step_path), str(views_path), dpi=140)
-        if views_path.is_file() and views_path.stat().st_size > 0:
-            image_path = str(views_path)
-    except Exception:
-        pass
-    if not image_path:
-        scad.render_screenshot_rpath(
-            solids[0] if len(solids) == 1 else solids,
-            str(vp_path),
-            image_size=(1100, 760),
-        )
-        if vp_path.is_file() and vp_path.stat().st_size > 0:
-            image_path = str(vp_path)
-
-    parts_info: list[dict[str, Any]] = []
-    for ent in entries:
-        insp = inspect_shape_rbrepinspection(ent["solid"].wrapped)
-        parts_info.append(
-            {
-                "id": ent["id"],
-                "name": ent["name"],
-                "volume": round(float(insp.volume), 2),
-                "bbox": [round(float(v), 3) for v in insp.bounding_box],
-            }
-        )
-    diag = ops._assembly_spatial_diagnostics(parts_info)
-    interference_pairs = check_assembly_interference(entries)
+    diag = metrics.get("assembly_diagnostics") or {}
+    parts_summary = [
+        {
+            "id": p.get("id"),
+            "name": p.get("name"),
+            "volume": round(float(p.get("volume", 0.0)), 2),
+            "bbox": p.get("bbox"),
+        }
+        for p in (metrics.get("parts") or [])
+    ]
+    interference_pairs = check_assembly_interference(entries, time_budget_s=6.0)
     return {
         "entry": entry_path.name,
         "product_kind": type(run.product).__name__,
         "image_path": image_path,
         "summary": {
             "solid_count": len(solids),
-            "parts": parts_info,
+            "parts": parts_summary,
             "floating_parts": diag.get("floating_parts", []),
         },
         "interference_pairs": interference_pairs,
@@ -678,6 +878,51 @@ def render_workspace_preview(
     }
 
 
+def _try_capture_scadpkg(
+    ws_root: Path,
+    entry_path: Path,
+    pkg_path: Path,
+    overrides: dict[str, Any],
+    *,
+    timeout_s: int = 25,
+) -> bool:
+    """Best-effort bounded ``scad.capture(..., include_scene=False)`` in a subprocess."""
+    root = Path(__file__).resolve().parents[1].resolve()
+    driver = (
+        "from pathlib import Path; import simplecadapi as scad; "
+        "from simplecadapi.runtime import run_notebook; "
+        f"r = run_notebook(Path({str(entry_path)!r}), overrides={overrides or None!r}, cache=True); "
+        f"scad.capture(r.definition, Path({str(pkg_path)!r}), include_scene=False)"
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": os.pathsep.join([str(root), str(ws_root)]),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONWARNINGS": "ignore::RuntimeWarning",
+        "PYTHONHASHSEED": "0",
+        "MPLBACKEND": "Agg",
+        "HOME": os.environ.get("HOME", ""),
+    }
+    if os.name == "nt":
+        for key in ("TEMP", "TMP", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-s", "-c", driver],
+            cwd=ws_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        return proc.returncode == 0 and pkg_path.is_file() and pkg_path.stat().st_size > 0
+    except Exception:
+        return False
+
+
 def run_and_export_notebook(
     workspace_dir: str | Path,
     entry_rel: str,
@@ -686,7 +931,7 @@ def run_and_export_notebook(
     out_dir: str | Path = ".",
     cache: bool = True,
 ) -> dict[str, Any]:
-    """Execute entry Marimo notebook and export ``.scadpkg``, AP242DIS STEP, STL, and PNGs."""
+    """Execute entry Marimo notebook and export AP242DIS STEP, STL, PNGs, and bounded ``.scadpkg``."""
     ws_root = Path(workspace_dir).resolve()
     entry_path = _safe_workspace_path(ws_root, entry_rel)
     out = Path(out_dir).resolve()
@@ -700,76 +945,23 @@ def run_and_export_notebook(
     if run.product is None:
         raise ValueError(f"notebook {entry_rel} produced no product")
 
-    pkg_path = out / "model.scadpkg"
-    step_path = out / "model.step"
-    stl_path = out / "model.stl"
-    png_path = out / "viewport.png"
-    views_4panel_path = out / "views_4panel.png"
-
-    scad.capture(run.definition, pkg_path)
-    export_product_package_to_step(pkg_path, step_path)
-    export_product_package_to_stl(pkg_path, stl_path)
-
-    solids, entries, constraint_solved, constraint_residuals = ops._normalize_export_target(
-        run.product
-    )
-    scad.render_screenshot_rpath(
-        solids[0] if len(solids) == 1 else solids,
-        str(png_path),
-        image_size=(1100, 760),
-    )
-
-    parts_info: list[dict[str, Any]] = []
-    if len(entries) > 1 or any(e.get("color") is not None for e in entries):
-        parts_dir = out / "parts"
-        parts_dir.mkdir(parents=True, exist_ok=True)
-        for entry in entries:
-            safe_id = "".join(
-                ch if ch.isalnum() or ch in "_-" else "_" for ch in str(entry["id"])
-            )
-            sub_stl = parts_dir / f"{safe_id}.stl"
-            ops.export_stl_shape(entry["solid"].wrapped, str(sub_stl))
-            part_insp = inspect_shape_rbrepinspection(entry["solid"].wrapped)
-            parts_info.append(
-                {
-                    "id": entry["id"],
-                    "name": entry["name"],
-                    "stl": str(sub_stl),
-                    "volume": float(part_insp.volume),
-                    "bbox": [round(float(v), 3) for v in part_insp.bounding_box],
-                    "color": entry["color"],
-                }
-            )
-
-    try:
-        render_step_views_rpath(str(step_path), str(views_4panel_path), dpi=140)
-    except Exception:
-        pass
-
-    inspection = inspect_step_rbrepinspection(str(step_path))
-    assembly_diag = ops._assembly_spatial_diagnostics(parts_info)
-    assembly_diag["interference_pairs"] = check_assembly_interference(entries)
-
+    # Export STEP (AP242DIS), STL, per-part STLs, viewport & 4-panel PNGs via fast path (~2-3s).
     p = dict(params or {})
-    metrics: dict[str, Any] = {
-        "valid": bool(inspection.valid),
-        "step_schema": "AP242DIS",
-        "scadpkg": str(pkg_path),
-        "notebook_entry": entry_rel,
-        "notebook_cells": _summarize_notebook_cells(run.cells),
-        "volume": float(inspection.volume),
-        "surface_area": float(inspection.surface_area),
-        "bbox": [float(v) for v in inspection.bounding_box],
-        "counts": inspection.counts,
-        "parts": parts_info,
-        "assembly_diagnostics": assembly_diag,
-        "views_4panel": str(views_4panel_path) if views_4panel_path.exists() else None,
-        "constraint_solved": constraint_solved,
-        "constraint_residuals": constraint_residuals,
-        "angle": p["angle"] if "angle" in p else p.get("support_angle"),
-        "notch_w": p["notch_w"] if "notch_w" in p else p.get("notch_width"),
-        "params": p,
-    }
+    metrics = ops.export_model(run.product, out, meta=p)
+
+    solids, entries, _, _ = ops._normalize_export_target(run.product)
+    assembly_diag = metrics.get("assembly_diagnostics") or {}
+    assembly_diag["interference_pairs"] = check_assembly_interference(entries, time_budget_s=6.0)
+    metrics["assembly_diagnostics"] = assembly_diag
+    metrics["notebook_entry"] = entry_rel
+    metrics["notebook_cells"] = _summarize_notebook_cells(run.cells)
+
+    pkg_path = out / "model.scadpkg"
+    if _try_capture_scadpkg(ws_root, entry_path, pkg_path, overrides, timeout_s=25):
+        metrics["scadpkg"] = str(pkg_path)
+    else:
+        metrics["scadpkg"] = None
+
     (out / "metrics.json").write_text(
         json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8"
     )

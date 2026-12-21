@@ -77,6 +77,13 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .explode-modes button.sm{font-weight:550}
 #explodeValue{color:var(--accent);font-weight:600}
 #collapseAssembly{font-size:13px}
+.motion-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:7px 14px;border-top:1px solid var(--border,#dce8ef);background:#f8fbfd;font-size:13px}
+.motion-bar label{color:var(--ink);font-weight:600;white-space:nowrap}
+.motion-bar select{padding:3px 6px;border:1px solid var(--border,#cbd5e1);border-radius:6px;background:#fff;font-size:12px;max-width:140px}
+.motion-range{display:flex;align-items:center;gap:4px}
+.motion-range input[type=number]{width:56px;padding:3px 5px;border:1px solid var(--border,#cbd5e1);border-radius:6px;font-size:12px;text-align:right}
+#motionScrub{flex:1;min-width:80px}
+#motionValue{min-width:52px;text-align:right;color:var(--accent);font-weight:600;font-variant-numeric:tabular-nums;font-size:12px}
 @container(max-width:535px){.explosion-bar{gap:7px;padding:7px 9px}}
 @container(max-width:450px){.explosion-bar{gap:6px;padding:6px}.inspection-tools{padding:6px;margin:0}.tool-inline label{gap:3px}}
 @container(max-width:380px){.clipping{gap:4px}.tool-inline select{padding:1px}.clipping input[type=range]{max-width:47px}.tool-inline input[type=checkbox]{width:13px;height:13px}}
@@ -336,3 +343,40 @@ button.part-row.compact-part .part-meta{font-size:11px;font-weight:400}
 .artifact-card strong{display:block;font-size:12px;line-height:1.2}
 .artifact-card small{display:block;font-size:10.5px;color:var(--muted);margin-top:2px}
 .artifact-dl{font-size:11px;font-weight:600;color:var(--accent);flex-shrink:0}
+
+/* Live Code Switcher Tabs */
+#tab-code{display:none;flex-direction:column;min-height:0}
+#tab-code.active{display:flex}
+.code-file-tabs{display:flex;align-items:center;gap:4px;padding:7px 10px;border-bottom:1px solid var(--border);background:var(--panel-alt);overflow-x:auto;flex:none;scrollbar-width:thin}
+.code-file-tabs[hidden]{display:none}
+.code-file-tab{font:12px var(--mono);padding:4px 9px;border:1px solid var(--border);border-radius:4px;background:#fff;color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+.code-file-tab:hover:not(:disabled){border-color:var(--accent);color:var(--ink)}
+.code-file-tab.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+.code-file-dot{width:6px;height:6px;border-radius:50%;background:#94a3b8;flex-shrink:0}
+.code-file-dot.passed{background:#16a34a}
+.code-file-dot.running{background:var(--accent);animation:runPulse 1s ease-in-out infinite}
+.code-file-dot.failed{background:var(--err)}
+
+/* Live Parts Panel during generation */
+.live-parts-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 13px;background:var(--accent-soft);border-bottom:1px solid #c2dfec;font-size:12px;color:var(--ink);font-weight:600}
+.live-parts-banner small{font-weight:500;color:var(--muted);font-family:var(--mono)}
+.live-part-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 13px;border:0;border-bottom:1px solid var(--soft);border-radius:0;background:#fff;text-align:left;cursor:pointer}
+.live-part-row:hover{background:var(--panel-alt)}
+.live-part-main{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.live-kind-tag{font:700 10px var(--mono);padding:1px 5px;border-radius:3px;border:1px solid var(--border);background:var(--panel-alt);color:var(--muted);text-transform:uppercase;flex-shrink:0}
+.live-kind-tag.assembly{background:#eef2ff;border-color:#c7d2fe;color:#4338ca}
+.live-kind-tag.part{background:#ecfeff;border-color:#a5f3fc;color:#0e7490}
+.live-part-name{font:500 12.5px var(--mono);color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.live-status-pill{font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;border:1px solid var(--border);background:var(--panel-alt);color:var(--muted);white-space:nowrap;flex-shrink:0}
+.live-status-pill.passed{background:#e2f4ee;border-color:#a7e3ce;color:#146c4e}
+.live-status-pill.running{background:var(--accent-soft);border-color:#93c5fd;color:var(--accent)}
+.live-status-pill.failed{background:#fce8e8;border-color:#f5bcbc;color:var(--err)}
+
+/* Mid-run Steering Mode */
+.chat-input-row.steer-mode{border-color:var(--accent);background:#f9fcff;box-shadow:0 0 0 2px var(--accent-soft)}
+.chat-messages .msg.user.steer{border:1px solid #93c5fd;background:#eff6ff}
+.steer-tag{display:inline-block;margin-right:6px;padding:1px 6px;border-radius:4px;background:var(--accent);color:#fff;font-size:11px;font-weight:600;vertical-align:1px}
+.run-steer-list{display:flex;flex-direction:column;gap:4px}
+.run-steer-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-radius:5px;border:1px dashed #93c5fd;background:#eff6ff;font-size:11.5px;color:var(--ink)}
+.run-steer-badge{font-size:10px;font-weight:600;padding:1px 5px;border-radius:3px;background:#fff;border:1px solid #bfdbfe;color:var(--accent);white-space:nowrap}
+.run-steer-badge.applied{background:#e2f4ee;border-color:#a7e3ce;color:#146c4e}

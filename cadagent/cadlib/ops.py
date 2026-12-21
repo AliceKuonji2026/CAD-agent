@@ -140,9 +140,34 @@ def cut_scroll_slot(
     return _largest(sca.cut_rsolid(shape, slot))
 
 
+def _export_stl_fine(shape_wrapped: Any, filename: str) -> None:
+    """Tessellate with fine adaptive deflection & angular tolerance for smooth curved previews."""
+    try:
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+        from OCP.BRepMesh import BRepMesh_IncrementalMesh
+        from OCP.StlAPI import StlAPI_Writer
+
+        lin_defl = 0.05
+        try:
+            box = Bnd_Box()
+            BRepBndLib.Add_s(shape_wrapped, box)
+            xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
+            diag = math.sqrt((xmax - xmin) ** 2 + (ymax - ymin) ** 2 + (zmax - zmin) ** 2)
+            lin_defl = max(0.025, min(0.08, diag * 0.0004))
+        except Exception:
+            pass
+        BRepMesh_IncrementalMesh(shape_wrapped, lin_defl, False, 0.22, True).Perform()
+        writer = StlAPI_Writer()
+        if writer.Write(shape_wrapped, str(Path(filename))) is False:
+            raise ValueError("STL write failed")
+    except Exception:
+        export_stl_shape(shape_wrapped, str(filename))
+
+
 def _export_stl_solids(solids: list[Any], stl_path: Path) -> None:
     if len(solids) == 1:
-        export_stl_shape(solids[0].wrapped, str(stl_path))
+        _export_stl_fine(solids[0].wrapped, str(stl_path))
         return
     asm = sca.make_assembly_rassembly("model_asm", "multi_part")
     placement = sca.identity_placement_rplacement()
@@ -150,7 +175,7 @@ def _export_stl_solids(solids: list[Any], stl_path: Path) -> None:
         part = sca.make_part_rpart(f"part_{idx}", solid, name=f"part_{idx}")
         asm = sca.add_component_rassembly(asm, part, f"part_{idx}", placement)
     comp = sca.make_compound_from_assembly_rcompound(asm)
-    export_stl_shape(comp.wrapped, str(stl_path))
+    _export_stl_fine(comp.wrapped, str(stl_path))
 
 
 def _part_color(part: Any) -> list[float] | None:
@@ -503,7 +528,7 @@ def export_model(
         for entry in entries:
             safe_id = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in entry["id"])
             sub_stl = parts_dir / f"{safe_id}.stl"
-            export_stl_shape(entry["solid"].wrapped, str(sub_stl))
+            _export_stl_fine(entry["solid"].wrapped, str(sub_stl))
             part_insp = inspect_shape_rbrepinspection(entry["solid"].wrapped)
             parts_info.append(
                 {

@@ -161,6 +161,31 @@ export function setupChatHistory({ resume }) {
     showSession(selected.session);
   }
 
+  async function syncServerRuns({ silent = true } = {}) {
+    try {
+      const res = await fetch('/api/history/runs', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const runs = Array.isArray(data?.runs) ? data.runs : [];
+      readSaved();
+      let imported = 0;
+      for (const item of runs) {
+        const session = readSession(JSON.stringify({ id: item?.id, messages: item?.messages }));
+        if (!session) continue;
+        const existing = opened.get(session.id);
+        if (!existing || session.messages.length > existing.messages.length) {
+          if (save(session) && !existing) imported++;
+        }
+      }
+      if (dialog.open) {
+        render();
+        if (!silent && imported > 0) status.textContent = `已自动同步本地 ${imported} 条历史记录。`;
+      }
+    } catch {
+      if (!silent && dialog.open) status.textContent = '无法连接本地历史记录接口，仅显示浏览器记录。';
+    }
+  }
+
   open.onclick = async () => {
     const session = opened.get(selectedId);
     if (open.hidden || open.disabled || !session) return;
@@ -182,6 +207,7 @@ export function setupChatHistory({ resume }) {
     render();
     dialog.showModal();
     search.focus();
+    void syncServerRuns({ silent: false });
   };
   document.getElementById('closeHistoryBtn').onclick = () => dialog.close();
   search.oninput = render;
@@ -213,6 +239,8 @@ export function setupChatHistory({ resume }) {
     readSaved();
     render();
   });
+
+  void syncServerRuns({ silent: true });
 
   return (id, role, text, error) => {
     if (!id || !text?.trim()) return;

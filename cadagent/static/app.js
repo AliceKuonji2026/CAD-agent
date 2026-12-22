@@ -1,13 +1,20 @@
-import { setupVersionComparison } from './version-comparison.js';
+import { setupTheme, viewportPalette } from './theme.js';
+import { setupExports } from './studio-export.js';
+import { parameterChanges, setupVersionComparison } from './version-comparison.js';
 import { prepareExplosion, positionExplosion } from './exploded-view.js';
-import {titleForModel, addGroupIcon, setFill} from './workspace.js';
+import { titleForModel, addGroupIcon, setFill, bindOrientation, appendVersionCard } from './workspace.js';
 import * as THREE from 'three';
 import { OrbitControls } from '/static/vendor/three/OrbitControls.js';
 import { GLTFLoader } from '/static/vendor/three/GLTFLoader.js';
 import { STLLoader } from '/static/vendor/three/STLLoader.js';
 import { setupPaneLayout } from './pane-layout.js';
+import { bindSurfaceTap, meshPartId, pickSurface, revealPickedPart, setupClipTools } from './inspection-tools.js';
 import { setupChatHistory } from '/static/chat-history.js';
+import {
+  trackRunSteps, describeSteps, showSource, moduleColors, moduleError, addFeedback, setupQuickFeedback,
+} from './live-feedback.js';
 import { describeModel, collectPartGroups, parametersForGroups, spokeParameter } from './model-inspector.js';
+import { invalidParameter, setupParamPanel, validParameterValue } from './param-panel.js';
 
 const state = {
   sessionId: null,
@@ -59,6 +66,7 @@ function disposeObject(root) {
 class CadViewport {
   constructor(container) {
     this.container = container;
+    this.palette = viewportPalette();
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(42, 1, 0.1, 10000);
     this.camera.position.set(160, 140, 160);
@@ -75,6 +83,9 @@ class CadViewport {
     this.controls.dampingFactor = 0.08;
     this.keepFramed = true;
     this.controls.addEventListener('start', () => { this.keepFramed = false; });
+    this.controls.addEventListener('change', () => {
+      if (!this.container.hidden && this.container.clientWidth) markPreset(this.camera);
+    });
 
     // 3-point CAD studio lighting
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0xb3c5d0, 1.48));
@@ -89,12 +100,14 @@ class CadViewport {
     this.scene.add(rim);
 
     // XY ground grid (Z-up)
-    const grid = new THREE.GridHelper(340, 34, 0x779fb4, 0x9fb9c9);
+    const grid = new THREE.GridHelper(340, 34, this.palette.major, this.palette.minor);
     grid.material.transparent = true;
-    grid.material.opacity = 0.35;
+    grid.material.opacity = this.palette.gridOpacity;
     grid.rotation.x = Math.PI / 2;
     this.grid = new THREE.Group();
-    this.grid.add(grid, new THREE.AxesHelper(28));
+    this.gridAxes = new THREE.AxesHelper(28);
+    this.gridAxes.visible = false;
+    this.grid.add(grid, this.gridAxes);
     this.scene.add(this.grid);
     this.grid.visible = el('showGrid').checked;
 
@@ -117,15 +130,15 @@ class CadViewport {
     const surface = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
       new THREE.MeshBasicMaterial({
-        color: 0x0ea5e9, transparent: true, opacity: 0.17, depthWrite: false, side: THREE.DoubleSide,
+        color: this.palette.clip, transparent: true, opacity: this.palette.clipOpacity, depthWrite: false, side: THREE.DoubleSide,
       })
     );
     surface.add(new THREE.LineSegments(
       new THREE.EdgesGeometry(surface.geometry),
-      new THREE.LineBasicMaterial({ color: 0x0369a1, transparent: true, opacity: 0.8, depthWrite: false })
+      new THREE.LineBasicMaterial({ color: this.palette.rim, transparent: true, opacity: 0.8, depthWrite: false })
     ));
     this.clipSurface = surface;
-    this.clipArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), 1, 0x0369a1);
+    this.clipArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), 1, new THREE.Color(this.palette.rim));
     this.clipGuide.add(surface, this.clipArrow);
     this.clipGuide.visible = false;
     this.scene.add(this.clipGuide);
@@ -156,10 +169,36 @@ class CadViewport {
     this.stlLoader = new STLLoader();
     this.raycaster = new THREE.Raycaster();
 
+    bindOrientation(this);
     this._resizeObserver = new ResizeObserver(() => this.resize());
     this._resizeObserver.observe(container);
     this.resize();
     this._animate();
+  }
+
+  applyPalette(palette, gridVisible) {
+    this.grid.visible = gridVisible;
+    if (this.palette.major !== palette.major || this.palette.minor !== palette.minor) {
+      // GridHelper stores line colors in the geometry, not the material.
+      const grid = this.grid.children[0];
+      const replacement = new THREE.GridHelper(340, 34, palette.major, palette.minor);
+      grid.geometry.dispose();
+      grid.geometry = replacement.geometry;
+      replacement.material.dispose();
+      grid.material.opacity = palette.gridOpacity;
+    }
+    this.palette = palette;
+    for (const {edges} of this.partMeshes) {
+      edges.material.color.set(palette.edge);
+      edges.material.opacity = palette.edgeOpacity;
+    }
+    this.overlayParts[0]?.mesh.material.color.set(palette.overlay);
+    for (const mark of this.measureGroup.children) mark.material.color.set(palette.measure);
+    this.clipSurface.material.color.set(palette.clip);
+    this.clipSurface.material.opacity = palette.clipOpacity;
+    this.clipSurface.children[0].material.color.set(palette.rim);
+    this.clipArrow.setColor(new THREE.Color(palette.rim));
+    if (this === mainView && this.loadedUrl === state.snapshot?.model_url) this.applyHighlight(selectedPartIds());
   }
 
   resize() {
@@ -219,6 +258,7 @@ class CadViewport {
     this.modelRoot.clear();
     this.partMeshes = [];
     this.modelBox.makeEmpty();
+    this.gridAxes.visible = false;
     this.grid.position.z = 0;
     this.clipGuide.visible = false;
     this.clearMeasure();
@@ -266,8 +306,9 @@ class CadViewport {
     const firstModel = !this.loadedUrl;
     this.clearModel();
     this.modelRoot.add(model);
+    this.gridAxes.visible = true;
     model.traverse((obj) => {
-      if (obj.isMesh) this._prepareMesh(obj, obj.name || obj.parent?.name || 'part');
+      if (obj.isMesh) this._prepareMesh(obj, meshPartId(obj));
     });
     this.loadedUrl = url;
     this.modelBox.setFromObject(this.modelRoot);
@@ -300,7 +341,7 @@ class CadViewport {
       return;
     }
     const material = new THREE.MeshBasicMaterial({
-      color: 0x50647d, transparent: true, opacity: this.overlayOpacity, depthWrite: false, depthTest: false,
+      color: this.palette.overlay, transparent: true, opacity: this.overlayOpacity, depthWrite: false, depthTest: false,
     });
     const sourceMaterials = new Set();
     model.traverse((mesh) => {
@@ -337,7 +378,7 @@ class CadViewport {
     const baseColor = mat.color ? mat.color.clone() : new THREE.Color(0xb0bed0);
     const edges = new THREE.LineSegments(
       new THREE.EdgesGeometry(mesh.geometry, 38),
-      new THREE.LineBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.35 })
+      new THREE.LineBasicMaterial({ color: this.palette.edge, transparent: true, opacity: this.palette.edgeOpacity })
     );
     edges.visible = state.wireframe;
     mesh.add(edges);
@@ -360,12 +401,12 @@ class CadViewport {
         mat.transparent = false;
         mat.opacity = 1.0;
       } else if (selectedIds.has(item.partId)) {
-        mat.color.setHex(0x007caf);
-        mat.emissive.setHex(0x0f295c);
+        mat.color.set(this.palette.selection);
+        mat.emissive.set(this.palette.glow);
         mat.transparent = false;
         mat.opacity = 1.0;
       } else {
-        mat.color.setHex(0xcbd5e1);
+        mat.color.set(this.palette.ghost);
         mat.emissive.setHex(0x000000);
         mat.transparent = true;
         mat.opacity = 0.25;
@@ -627,6 +668,7 @@ class CadViewport {
   }
 
   setClip({ enabled, axis, ratio, flipped }) {
+    const toggled = this.clip.enabled !== enabled;
     this.clip = { enabled, axis, ratio, flipped };
     const normal = new THREE.Vector3();
     const sign = flipped ? 1 : -1;
@@ -636,7 +678,14 @@ class CadViewport {
     this.clipPlane.set(normal, -sign * pos);
     const materials = this.partMeshes.flatMap(({ mesh, edges }) => [mesh.material, edges.material]);
     if (this.overlayParts.length) materials.push(this.overlayParts[0].mesh.material);
+    if (toggled) {
+      for (const frame of this.motion.meshFrames) {
+        frame.traverse(node => { if (node.isMesh) materials.push(node.material); });
+      }
+    }
     for (const material of materials) {
+      // Moving a shared plane does not require recompiling each material.
+      if (Boolean(material.clippingPlanes?.length) === enabled) continue;
       material.clippingPlanes = enabled ? [this.clipPlane] : [];
       material.needsUpdate = true;
     }
@@ -671,15 +720,9 @@ class CadViewport {
     if (this.peer) bounds.union(this.peer.displayBounds());
     const { center, radius } = bounds.getBoundingSphere(new THREE.Sphere());
 
-    const offsets = {
-      iso: new THREE.Vector3(0.46, -1, 0.87),
-      front: new THREE.Vector3(0, -1, 0.05),
-      top: new THREE.Vector3(0, -0.01, 1),
-      right: new THREE.Vector3(1, 0, 0.05),
-    };
     const dir = direction || (kind === 'fit'
       ? this.camera.position.clone().sub(this.controls.target).normalize()
-      : (offsets[kind] || offsets.iso).normalize());
+      : (presetDirections[kind] || presetDirections.iso));
     const horizontal = new THREE.Vector3().crossVectors(this.camera.up, dir).normalize();
     const vertical = new THREE.Vector3().crossVectors(dir, horizontal);
     const tanVertical = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
@@ -708,19 +751,6 @@ class CadViewport {
     this.controls.update();
   }
 
-  pickPoint(clientX, clientY) {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(
-      ((clientX - rect.left) / rect.width) * 2 - 1,
-      -((clientY - rect.top) / rect.height) * 2 + 1
-    );
-    this.raycaster.setFromCamera(ndc, this.camera);
-    const meshes = this.partMeshes.map((p) => p.mesh);
-    const hits = this.raycaster.intersectObjects(meshes, false);
-    const visible = hits.find(({ point }) => !this.clip.enabled || this.clipPlane.distanceToPoint(point) >= -1e-6);
-    return visible?.point.clone() ?? null;
-  }
-
   clearMeasure() {
     this.measureGroup.traverse((node) => {
       node.geometry?.dispose();
@@ -734,16 +764,33 @@ class CadViewport {
     for (const p of pts) {
       const dot = new THREE.Mesh(
         new THREE.SphereGeometry(1.4, 16, 16),
-        new THREE.MeshBasicMaterial({ color: 0xf97316 })
+        new THREE.MeshBasicMaterial({ color: this.palette.measure })
       );
       dot.position.copy(p);
       this.measureGroup.add(dot);
     }
     if (pts.length === 2) {
       const geo = new THREE.BufferGeometry().setFromPoints(pts);
-      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xf97316 }));
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: this.palette.measure }));
       this.measureGroup.add(line);
     }
+  }
+}
+
+// Derive the active preset from the camera, so zooming and panning keep it.
+const presetDirections = {
+  iso: new THREE.Vector3(.46, -1, .87).normalize(),
+  front: new THREE.Vector3(0, -1, .05).normalize(),
+  top: new THREE.Vector3(0, -.01, 1).normalize(),
+  right: new THREE.Vector3(1, 0, .05).normalize(),
+};
+const cameraAxis = new THREE.Vector3();
+const presetButtons = document.querySelectorAll('[data-view]:not([data-view="fit"])');
+function markPreset(camera) {
+  camera.getWorldDirection(cameraAxis).negate();
+  for (const button of presetButtons) {
+    const active = String(cameraAxis.dot(presetDirections[button.dataset.view]) > .99999);
+    if (button.getAttribute('aria-pressed') !== active) button.setAttribute('aria-pressed', active);
   }
 }
 
@@ -766,9 +813,15 @@ const comparison = setupVersionComparison(mainView, container => {
   return view;
 }, showExplosionControls, editVersion);
 
+setupTheme((palette, gridVisible) => {
+  for (const view of comparison.allViews()) view.applyPalette(palette, gridVisible);
+});
+
 // ---------------------------------------------------------------------------
 // UI Rendering & API Wiring
 // ---------------------------------------------------------------------------
+const quickFeedback = setupQuickFeedback(el('chatInput'));
+
 function setBusy(message = '', { showPreview = false, allowSteer = false } = {}) {
   state.busy = Boolean(message);
   state.canSteer = Boolean(state.busy && allowSteer);
@@ -795,6 +848,7 @@ function setBusy(message = '', { showPreview = false, allowSteer = false } = {})
       : '描述想创建的模型，或输入修改意见…';
   }
   if (inputRow) inputRow.classList.toggle('steer-mode', state.canSteer);
+  quickFeedback.hidden = !state.canSteer;
   updateDownloads();
   comparison.setBusy(state.busy);
   updateParameterActions();
@@ -862,7 +916,7 @@ function renderRunStepsHtml(steps, activeStage) {
     const badge = t.ok ? 'DONE' : 'FAIL';
     const cls = t.ok ? 'ok' : 'fail';
     const detail = t.detail ? ` · ${escapeHtml(t.detail)}` : '';
-    const ms = t.latency_ms ? `${escapeHtml(t.latency_ms)}ms` : '';
+    const ms = Number.isFinite(t.latency_ms) ? `${t.latency_ms} ms` : '';
     return `<div class="run-step-pill ${cls}"><span class="run-step-cmd">&gt;_ ${escapeHtml(label)}${detail}</span><span class="run-step-meta">${ms}</span><span class="run-step-badge ${cls}">${badge}</span></div>`;
   });
   if (activeStage && activeStage !== 'preview') {
@@ -872,12 +926,29 @@ function renderRunStepsHtml(steps, activeStage) {
   return pills.join('');
 }
 
-function createProgressCard(initialLabel, baseTraceCount = 0) {
+function updateRunSteps(card, trace, stage) {
+  const steps = card.trackSteps(trace);
+  const details = card.querySelector('.run-steps');
+  details.hidden = !steps.length;
+  // Keep the details node in place. Rebuilding it every poll loses the
+  // user's open/closed choice and focus while they are reading the trace.
+  if (details.dataset.count !== String(steps.length) || details.dataset.stage !== (stage || '')) {
+    const { heading, batches } = describeSteps(steps);
+    details.dataset.count = String(steps.length);
+    details.dataset.stage = stage || '';
+    details.querySelector('summary span').textContent = heading;
+    details.querySelector('summary small').textContent = batches;
+    details.querySelector('.run-steps-body').innerHTML = renderRunStepsHtml(steps, stage);
+  }
+  return steps.length;
+}
+
+function createProgressCard(initialLabel) {
   const box = el('chatMessages');
   const card = document.createElement('div');
   card.className = 'run-card running';
   const startedAt = Date.now();
-  card.dataset.baseTraceCount = String(baseTraceCount);
+  card.trackSteps = trackRunSteps(state.snapshot?.trace);
   card.innerHTML = `
     <div class="run-card-head">
       <span class="run-dot" aria-hidden="true"></span>
@@ -890,7 +961,10 @@ function createProgressCard(initialLabel, baseTraceCount = 0) {
       <div class="run-thinking-body">正在连接模型推理…</div>
     </details>
     <div class="run-steer-list"></div>
-    <div class="run-steps"></div>
+    <details class="run-steps" hidden>
+      <summary><span></span><small></small></summary>
+      <div class="run-steps-body"></div>
+    </details>
     <div class="artifact-cards"></div>
   `;
   box.appendChild(card);
@@ -910,7 +984,8 @@ function updateProgressCard(card, progress) {
   const charsEl = card.querySelector('.run-card-chars');
   const thinkBody = card.querySelector('.run-thinking-body');
   const steerEl = card.querySelector('.run-steer-list');
-  const stepsEl = card.querySelector('.run-steps');
+  const box = el('chatMessages');
+  const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
   const label = progressLabels[progress.stage];
   if (stageEl && label) stageEl.textContent = label;
   if (charsEl) {
@@ -935,21 +1010,12 @@ function updateProgressCard(card, progress) {
       steerEl.innerHTML = sHtml;
     }
   }
-  if (stepsEl) {
-    const base = Number(card.dataset.baseTraceCount || 0);
-    const slice = (progress.trace || []).slice(base);
-    const html = renderRunStepsHtml(slice, progress.stage);
-    if (stepsEl.dataset.key !== html) {
-      stepsEl.dataset.key = html;
-      stepsEl.innerHTML = html;
-      const box = el('chatMessages');
-      if (box) box.scrollTop = box.scrollHeight;
-    }
-  }
+  updateRunSteps(card, progress.trace, progress.stage);
+  if (follow) box.scrollTop = box.scrollHeight;
 }
 
 function finalizeProgressCard(card, snap, failed, errMsg = '') {
-  if (!card) return;
+  if (!card?.classList.contains('running')) return;
   if (card._timerId) {
     clearInterval(card._timerId);
     card._timerId = null;
@@ -959,42 +1025,29 @@ function finalizeProgressCard(card, snap, failed, errMsg = '') {
   if (timerEl) timerEl.textContent = elapsed;
   card.classList.remove('running');
   card.classList.add(failed ? 'fail' : 'done');
+  for (const button of el('chatMessages').querySelectorAll('.steer-again')) {
+    button.textContent = '填入';
+    button.title = '追加到输入框';
+  }
+  for (const badge of card.querySelectorAll('.run-steer-badge:not(.applied)')) {
+    badge.textContent = '未确认';
+  }
 
   const details = card.querySelector('.run-thinking');
   if (details) details.open = false;
 
-  const base = Number(card.dataset.baseTraceCount || 0);
-  const steps = (snap?.trace || []).slice(base);
-  const stepsEl = card.querySelector('.run-steps');
-  if (stepsEl && steps.length) {
-    stepsEl.innerHTML = renderRunStepsHtml(steps, null);
-  }
+  const count = updateRunSteps(card, snap?.trace, null);
+  delete card.trackSteps;
   const stageEl = card.querySelector('.run-card-stage');
   if (stageEl) {
     stageEl.textContent = failed
       ? `执行中断${errMsg ? '：' + errMsg : ''}`
-      : `执行完成 · 共 ${steps.length || 1} 步`;
+      : `执行完成${count ? ' · 共 ' + count + ' 步' : ''}`;
   }
 
   const artBox = card.querySelector('.artifact-cards');
   if (artBox && !failed && snap?.status === 'model_ready') {
-    const items = [];
-    if (snap.artifacts?.scadpkg) {
-      items.push(`<a class="artifact-card" href="${escapeHtml(snap.artifacts.scadpkg)}" download="model.scadpkg"><span><strong>model.scadpkg</strong><small>SimpleCAD 产品包</small></span><span class="artifact-dl">下载</span></a>`);
-    }
-    if (snap.artifacts?.step) {
-      items.push(`<a class="artifact-card" href="${escapeHtml(snap.artifacts.step)}" download="model.step"><span><strong>model.step</strong><small>AP242 装配体 STEP</small></span><span class="artifact-dl">下载</span></a>`);
-    }
-    if (snap.artifacts?.stl) {
-      items.push(`<a class="artifact-card" href="${escapeHtml(snap.artifacts.stl)}" download="model.stl"><span><strong>model.stl</strong><small>3D 打印网格</small></span><span class="artifact-dl">下载</span></a>`);
-    }
-    if (snap.artifacts?.views_4panel) {
-      items.push(`<button type="button" class="artifact-card artifact-btn" data-open-validation="1"><span><strong>四视图检查图</strong><small>BREP 多视角渲染</small></span><span class="artifact-dl">查看</span></button>`);
-    }
-    artBox.innerHTML = items.join('');
-    artBox.querySelectorAll('[data-open-validation]').forEach((btn) => {
-      btn.addEventListener('click', () => document.querySelector('.tab-btn[data-tab="validation"]')?.click());
-    });
+    renderExportCards(artBox, snap);
   }
 }
 
@@ -1007,23 +1060,34 @@ const _liveStatusLabels = {
   existing: '已有模块',
 };
 
+let codeRequest = 0;
 async function loadWorkspaceCodeFile(relPath) {
   if (!state.sessionId || !relPath) return;
+  const ticket = ++codeRequest;
+  const current = () => codeRequest === ticket && state.codeActiveFile === relPath;
+  const pre = el('codePre');
+  pre.parentElement.scrollTop = pre.scrollLeft = 0;
   if (relPath === '__model_py__') {
-    el('codePre').textContent = state.snapshot?.model_py || '# 尚无生成的脚本';
+    showSource(pre, state.snapshot?.model_py || '# 尚无生成的脚本');
     return;
   }
+  showSource(pre, '# 正在读取模块…');
   const encoded = relPath.split('/').map(encodeURIComponent).join('/');
   try {
     const res = await fetch(`/api/session/${state.sessionId}/workspace/${encoded}`, { cache: 'no-store' });
-    if (!res.ok) return;
+    if (!res.ok) throw new Error();
     const data = await res.json();
-    if (state.codeActiveFile === relPath && typeof data.content === 'string') {
-      el('codePre').textContent = data.content || '# 文件为空';
-    }
+    if (current()) showSource(pre, data.content || '# 文件为空');
   } catch {
-    // Keep existing code view if transient fetch fails.
+    if (current()) showSource(pre, '# 读取失败，点击文件标签重试。');
   }
+}
+
+function selectCodeFile(files, path, includeModelPy) {
+  state.codeAutoFollow = false;
+  state.codeActiveFile = path;
+  renderCodeFileTabs(files, path, { includeModelPy });
+  loadWorkspaceCodeFile(path);
 }
 
 function renderCodeFileTabs(files, activeFile, { includeModelPy = false } = {}) {
@@ -1036,12 +1100,14 @@ function renderCodeFileTabs(files, activeFile, { includeModelPy = false } = {}) 
   }
   bar.hidden = entries.length === 0;
   if (!entries.length) {
+    delete bar.dataset.sig;
     bar.replaceChildren();
     return;
   }
   const sig = JSON.stringify([entries.map((e) => [e.path, e.status]), activeFile]);
   if (bar.dataset.sig === sig) return;
   bar.dataset.sig = sig;
+  const hadFocus = bar.contains(document.activeElement);
   bar.replaceChildren();
   for (const entry of entries) {
     const btn = document.createElement('button');
@@ -1055,13 +1121,14 @@ function renderCodeFileTabs(files, activeFile, { includeModelPy = false } = {}) 
       btn.appendChild(dot);
     }
     btn.appendChild(document.createTextNode(entry.label));
-    btn.onclick = () => {
-      state.codeAutoFollow = false;
-      state.codeActiveFile = entry.path;
-      renderCodeFileTabs(files, entry.path, { includeModelPy });
-      loadWorkspaceCodeFile(entry.path);
-    };
+    btn.onclick = () => selectCodeFile(files, entry.path, includeModelPy);
     bar.appendChild(btn);
+  }
+  const active = bar.querySelector('.active');
+  if (hadFocus) active?.focus({ preventScroll: true });
+  active?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  for (const row of el('partsList').querySelectorAll('.live-part-row')) {
+    row.setAttribute('aria-pressed', String(row.dataset.file === activeFile));
   }
 }
 
@@ -1070,10 +1137,15 @@ function renderLivePartsPanel(progress) {
   if (!files.length) return;
   const box = el('partsList');
   const passedCount = files.filter((f) => f.status === 'passed').length;
-  const livePartsCount = (progress.live_parts || []).length;
-  const sig = JSON.stringify([files, livePartsCount]);
+  const parts = progress.live_parts || [];
+  const livePartsCount = parts.length;
+  const errors = new Map(files.filter(f => f.status === 'failed')
+    .map(f => [f.path, moduleError(f, progress.trace || [])]));
+  const sig = JSON.stringify([files, livePartsCount, progress.live_preview_rev, [...errors]]);
   if (box.dataset.liveSig === sig) return;
   box.dataset.liveSig = sig;
+  const expanded = new Set([...box.querySelectorAll('details[open]')].map(d => d.dataset.file));
+  const scroll = box.scrollTop;
   box.replaceChildren();
 
   const banner = document.createElement('div');
@@ -1085,26 +1157,47 @@ function renderLivePartsPanel(progress) {
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'live-part-row';
+    row.dataset.file = f.path;
+    row.setAttribute('aria-pressed', String(f.path === state.codeActiveFile));
     const kindTag = (f.kind || 'module').toLowerCase();
     const st = f.status || 'written';
-    const meta = [f.size ? `${f.size} B` : '', f.volume ? `V=${Number(f.volume).toFixed(0)} mm³` : ''].filter(Boolean).join(' · ');
+    const error = errors.get(f.path);
+    const meta = [kindTag === 'assembly' ? '装配体' : kindTag === 'part' ? '零件' : '模块'];
+    if (Number.isFinite(f.size)) meta.push(`${f.size} B`);
+    if (st === 'passed' && Number.isFinite(f.volume)) meta.push(`${f.volume.toFixed(0)} mm³`);
     row.innerHTML = `
       <span class="live-part-main">
-        <span class="live-kind-tag ${kindTag === 'assembly' ? 'assembly' : 'part'}">${escapeHtml(kindTag)}</span>
-        <span class="live-part-name" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+        <span class="live-swatches" aria-hidden="true"></span>
+        <span class="live-facts">
+          <span class="live-part-name">${escapeHtml(f.path)}</span>
+          <small>${meta.join(' · ')}</small>
+        </span>
       </span>
-      ${meta ? `<small style="color:var(--muted);font:11px var(--mono);">${escapeHtml(meta)}</small>` : ''}
       <span class="live-status-pill ${escapeHtml(st)}">${escapeHtml(_liveStatusLabels[st] || st)}</span>
     `;
+    const colors = moduleColors(f, parts);
+    for (const color of colors.length ? colors : ['var(--panel-alt)']) {
+      const swatch = document.createElement('i');
+      swatch.style.backgroundColor = color;
+      row.querySelector('.live-swatches').append(swatch);
+    }
+    row.title = error || f.path + ' · 查看代码';
     row.onclick = () => {
       document.querySelector('.tab-btn[data-tab="code"]')?.click();
-      state.codeAutoFollow = false;
-      state.codeActiveFile = f.path;
-      renderCodeFileTabs(files, f.path, { includeModelPy: false });
-      loadWorkspaceCodeFile(f.path);
+      selectCodeFile(files, f.path, false);
     };
     box.appendChild(row);
+    if (error) {
+      const details = document.createElement('details');
+      details.className = 'live-error';
+      details.dataset.file = f.path;
+      details.open = expanded.has(f.path);
+      details.innerHTML = '<summary>错误摘要</summary><pre></pre>';
+      details.querySelector('pre').textContent = error;
+      box.append(details);
+    }
   }
+  box.scrollTop = scroll;
 }
 
 async function requestModel(action, body, { card = null } = {}) {
@@ -1113,7 +1206,7 @@ async function requestModel(action, body, { card = null } = {}) {
   const controller = new AbortController();
   let timer;
   let lastLiveRev = 0;
-  let lastLiveCodeSig = '';
+  let lastLiveFile, lastLiveCode;
   const poll = async () => {
     try {
       const res = await fetch(`${url}/progress`, { signal: controller.signal, cache: 'no-store' });
@@ -1127,12 +1220,18 @@ async function requestModel(action, body, { card = null } = {}) {
           if (action === 'chat') {
             renderLivePartsPanel(progress);
             const wsFiles = progress.live_workspace_files || [];
-            if (state.codeAutoFollow && progress.live_code_file) {
-              state.codeActiveFile = progress.live_code_file;
-              const cSig = `${progress.live_code_file}:${(progress.live_code || '').length}`;
-              if (cSig !== lastLiveCodeSig && progress.live_code) {
-                lastLiveCodeSig = cSig;
-                el('codePre').textContent = progress.live_code;
+            const path = progress.live_code_file;
+            if (state.codeAutoFollow && path) state.codeActiveFile = path;
+            if (path && path === state.codeActiveFile &&
+                (path !== lastLiveFile || progress.live_code !== lastLiveCode)) {
+              lastLiveFile = path;
+              lastLiveCode = progress.live_code || '';
+              // The server caps inline source at its last 16,000 characters.
+              // Read long files in full so line numbers match traceback lines.
+              if (lastLiveCode.length >= 16000) loadWorkspaceCodeFile(path);
+              else {
+                codeRequest++;
+                showSource(el('codePre'), lastLiveCode || '# 文件为空');
               }
             }
             renderCodeFileTabs(wsFiles, state.codeActiveFile, { includeModelPy: false });
@@ -1142,7 +1241,9 @@ async function requestModel(action, body, { card = null } = {}) {
               const partCnt = (progress.live_parts || []).length;
               mainView.loadUrl(revUrl, lastLiveRev === 1).then(() => {
                 if (controller.signal.aborted) return;
+                refreshClip();
                 el('emptyOverlay').classList.add('hidden');
+                markPreset(mainView.camera);
                 el('mainLabel').style.display = 'block';
                 el('mainLabel').textContent = `实时预览 · 已生成 ${partCnt || 1} 个部件`;
               }).catch(() => {});
@@ -1199,6 +1300,22 @@ function appendChat(role, text, isErr = false, { record = true, badge = '' } = {
     tag.textContent = badge;
     div.appendChild(tag);
     div.appendChild(document.createTextNode(text));
+    const repeat = document.createElement('button');
+    repeat.className = 'steer-again';
+    repeat.type = 'button';
+    const running = box.querySelector('.run-card.running');
+    repeat.textContent = running ? '重发' : '填入';
+    repeat.title = running ? '再次发送这条中途反馈' : '追加到输入框';
+    repeat.onclick = async () => {
+      if (!running?.classList.contains('running') || !state.canSteer) {
+        addFeedback(el('chatInput'), text);
+        return;
+      }
+      repeat.disabled = true;
+      try { await sendSteering(text, { retry: true }); }
+      finally { repeat.disabled = false; }
+    };
+    div.appendChild(repeat);
   } else {
     div.textContent = text;
   }
@@ -1223,6 +1340,7 @@ function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) 
   }
   snap = describeModel(snap);
   titleForModel(snap);
+  const current = snap.versions?.find(v => v.version === snap.version);
   state.snapshot = snap;
   state.sessionId = snap.session_id;
 
@@ -1291,7 +1409,8 @@ function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) 
   state.codeAutoFollow = false;
   state.codeActiveFile = '__model_py__';
   renderCodeFileTabs(pyFiles, '__model_py__', { includeModelPy: true });
-  el('codePre').textContent = snap.model_py || '# 尚无生成的脚本';
+  codeRequest++;
+  showSource(el('codePre'), snap.model_py || '# 尚无生成的脚本');
 
   // Parts Table
   delete el('partsList').dataset.liveSig;
@@ -1310,12 +1429,18 @@ function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) 
       showExplosionControls();
       showMotionControls(snap);
       el('emptyOverlay').classList.add('hidden');
+      markPreset(mainView.camera);
       el('mainLabel').style.display = 'block';
-      const current = snap.versions?.find(item => item.version === snap.version);
       const previous = snap.versions?.filter(item => item.version < snap.version).at(-1);
       const origin = current?.parent_version;
-      el('mainLabel').textContent = `当前 v${snap.version}` +
+      el('mainLabel').textContent = `当前版本 v${snap.version}` +
         (origin && origin !== previous?.version ? ` · 基于 v${origin}` : '');
+      if (changedVersion && snap.status === 'model_ready') {
+        const parent = origin ? snap.versions.find(v => v.version === origin) : previous;
+        const changes = parameterChanges(parent?.params, current?.params, snap.param_specs);
+        mainView.renderer.render(mainView.scene, mainView.camera);
+        appendVersionCard(el('chatMessages'), snap, el('modelName').textContent, changes, mainView.renderer.domElement);
+      }
     }).catch(() => {
       if (state.snapshot !== snap) return;
       el('emptyOverlay').classList.toggle('hidden', Boolean(mainView.loadedUrl));
@@ -1328,7 +1453,7 @@ function renderSnapshot(snap, { fitCamera = true, preserveDraft = false } = {}) 
       const dx = (b[3] - b[0]).toFixed(1);
       const dy = (b[4] - b[1]).toFixed(1);
       const dz = (b[5] - b[2]).toFixed(1);
-      const vol = ms.volume ? Number(ms.volume).toFixed(0) : '-';
+      const vol = ms.volume ? Math.round(ms.volume).toLocaleString('zh-CN') : '—';
       el('hudBox').style.display = 'block';
       const dimensions = document.createElement('span');
       dimensions.textContent = `包围盒  ${dx} × ${dy} × ${dz} mm`;
@@ -1447,7 +1572,7 @@ function partRow(p) {
   if (redundant) row.classList.add('compact-part');
   const rgb = p.color && p.color.length === 3
     ? `rgb(${Math.round(p.color[0] * 255)}, ${Math.round(p.color[1] * 255)}, ${Math.round(p.color[2] * 255)})`
-    : '#94a3b8';
+    : 'var(--muted)';
   row.innerHTML = `
     <span class="part-main">
       <span class="color-dot" style="background:${rgb};"></span>
@@ -1495,27 +1620,27 @@ function syncPartSelection() {
   mainView.applyHighlight(ids);
 }
 
-function validParameterValue(spec, raw) {
-  const value = Number(raw);
-  return raw !== '' && Number.isFinite(value) && value >= spec.min && value <= spec.max
-    && (spec.unit !== '个' || Number.isInteger(value));
-}
+const renderParamPanel = setupParamPanel({
+  list: el('paramsList'), search: el('paramSearch'), count: el('paramCount'), scroll: el('paramScroll'),
+});
 
-function updateParameterActions() {
+function updateParameterActions(showFeedback = false) {
   const drafts = state.parameterDrafts;
-  const invalid = (state.snapshot?.param_specs || []).some(
-    (spec) => drafts.has(spec.key) && !validParameterValue(spec, drafts.get(spec.key)),
-  );
-  el('applyParamsBtn').disabled = state.busy || !drafts.size || invalid;
+  const invalid = invalidParameter(state.snapshot?.param_specs || [], drafts);
+  el('applyParamsBtn').disabled = state.busy || !drafts.size || Boolean(invalid);
   el('resetParamsBtn').disabled = state.busy || !drafts.size;
+  if (showFeedback) {
+    el('paramFeedback').textContent = invalid
+      ? `「${invalid.label}」请输入 ${invalid.min} 到 ${invalid.max} 之间的${invalid.unit === '个' ? '整数' : '数值'}。`
+      : drafts.size ? `共 ${drafts.size} 项修改，按回车全部应用并生成新版本。` : '';
+  }
 }
 
 function renderParamSliders() {
-  const box = el('paramsList');
-  el('paramCount').textContent = '';
   const snap = state.snapshot;
+  const scopeKey = JSON.stringify([state.sessionId, state.selectedPartId, ...state.selectedPartGroups]);
   if (!snap || !snap.param_specs || !snap.param_specs.length) {
-    box.innerHTML = '<div style="color:var(--muted);">暂无可调参数。</div>';
+    renderParamPanel([], scopeKey, null, '暂无可调参数。');
     el('paramHint').textContent = '生成模型后可在这里调整尺寸。';
     updateParameterActions();
     return;
@@ -1527,7 +1652,6 @@ function renderParamSliders() {
     ? parametersForGroups(snap.param_specs, selectedGroups)
     : snap.param_specs.filter((spec) => !allowedKeys || allowedKeys.has(spec.key));
   const hint = el('paramHint');
-  el('paramCount').textContent = `${specs.length} 项`;
   if (selectedGroups.length) {
     const names = selectedGroups.map((group) => group.label).join('、');
     const fused = selectedGroups.some((group) => group.fused);
@@ -1542,25 +1666,13 @@ function renderParamSliders() {
     hint.textContent = `「${selected.name}」· ${specs.length} 项参数`
       + (shared ? `。共用参数会同时修改全部 ${family.parts.length} 个${family.label}。` : '');
   } else {
-    hint.textContent = '可修改多项，点击「应用参数」后一起重建。';
+    hint.textContent = '回车或点击「应用参数」可合并修改，生成新版本。';
   }
 
-  const groups = new Map();
-  box.replaceChildren();
-  if (!specs.length && selectedGroups.length) {
-    box.textContent = '这些部件暂无可统一调节的参数，可以引用所选部件后用对话修改。';
-  }
-  for (const spec of specs) {
-    if (!groups.has(spec.group)) {
-      const group = document.createElement('fieldset');
-      group.className = 'param-group';
-      const heading = document.createElement('legend');
-      heading.textContent = spec.group;
-      group.appendChild(heading);
-      groups.set(spec.group, group);
-      box.appendChild(group);
-    }
-
+  const emptyText = selectedGroups.length
+    ? '这些部件暂无可统一调节的参数，可以引用所选部件后用对话修改。'
+    : '该部件暂无可调参数，可在对话中引用部件提出修改。';
+  renderParamPanel(specs, scopeKey, (spec) => {
     const pending = state.parameterDrafts.get(spec.key);
     const name = spec.unit ? `${spec.label}（${spec.unit}）` : spec.label;
     const item = document.createElement('div');
@@ -1602,11 +1714,7 @@ function renderParamSliders() {
         state.parameterDrafts.set(spec.key, raw);
       }
       item.classList.toggle('is-draft', state.parameterDrafts.has(spec.key));
-      const count = state.parameterDrafts.size;
-      el('paramFeedback').textContent = inRange
-        ? (count ? `${count} 项修改待应用。` : '')
-        : `「${spec.label}」请输入 ${spec.min} 到 ${spec.max} 之间的${spec.unit === '个' ? '整数' : '数值'}。`;
-      updateParameterActions();
+      updateParameterActions(true);
     };
 
     rangeInput.addEventListener('input', () => {
@@ -1617,8 +1725,14 @@ function renderParamSliders() {
       if (validParameterValue(spec, numInput.value)) rangeInput.value = numInput.value;
       stageValue();
     });
-    groups.get(spec.group).appendChild(item);
-  }
+    numInput.title = '按回车应用所有修改并生成新版本';
+    numInput.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.repeat) return;
+      event.preventDefault();
+      applyParameterDrafts();
+    });
+    return item;
+  }, emptyText);
   updateParameterActions();
 }
 
@@ -1649,9 +1763,15 @@ async function applyParameterDrafts() {
   }
 }
 
-async function sendSteering(msg) {
-  if (!msg || !state.sessionId) return;
-  el('chatInput').value = '';
+async function sendSteering(msg, { retry = false } = {}) {
+  if (!msg || !state.sessionId || !state.canSteer) return;
+  const input = el('chatInput');
+  const session = state.sessionId;
+  const currentCard = el('chatMessages').querySelector('.run-card.running');
+  if (!retry) {
+    if (el('sendBtn').disabled) return;
+    el('sendBtn').disabled = true;
+  }
   try {
     const res = await fetch(`/api/session/${state.sessionId}/steer`, {
       method: 'POST',
@@ -1660,10 +1780,14 @@ async function sendSteering(msg) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || '中途反馈发送失败');
+    if (state.sessionId !== session) return;
+    if (!retry && input.value.trim() === msg) input.value = '';
     appendChat('user', msg, false, { badge: '中途意见' });
-    el('busyText').textContent = '已发送中途改进意见，Agent 将在当前步骤后采纳…';
+    if (currentCard?.classList.contains('running')) el('busyText').textContent = '已发送中途意见，等待处理…';
   } catch (err) {
-    appendChat('agent', `中途反馈未送达：${err.message}`, true, { record: false });
+    if (state.sessionId === session) appendChat('agent', `中途反馈未送达：${err.message}`, true, { record: false });
+  } finally {
+    if (!retry && currentCard?.classList.contains('running') && state.canSteer) el('sendBtn').disabled = false;
   }
 }
 
@@ -1680,10 +1804,9 @@ async function sendChat(text) {
   let card = null;
   try {
     if (!state.sessionId) await initSession();
-    const baseTraceCount = (state.snapshot?.trace || []).length;
     appendChat('user', msg);
     el('chatInput').value = '';
-    card = createProgressCard('正在读取建模需求…', baseTraceCount);
+    card = createProgressCard('正在读取建模需求…');
     const snap = await requestModel('chat', { message: msg }, { card });
     finalizeProgressCard(card, snap, snap.status === 'failed');
     let reply = replyText(snap);
@@ -1931,34 +2054,7 @@ function escapeHtml(str) {
 // ---------------------------------------------------------------------------
 setupPaneLayout();
 
-function updateDownloads() {
-  el('downloadStep').disabled = state.busy || !state.snapshot?.artifacts?.step;
-  el('downloadStl').disabled = state.busy || !state.snapshot?.artifacts?.stl;
-}
-
-const downloadDialog = el('downloadDialog');
-function requestDownload(format) {
-  const snapshot = state.snapshot;
-  const url = snapshot?.artifacts?.[format];
-  if (state.busy || !url || downloadDialog.open) return;
-  const filename = 'model.' + format;
-  const description = format === 'step' ? 'STEP · 用于 CAD 编辑' : 'STL · 用于 3D 打印';
-  el('downloadName').textContent = filename;
-  el('downloadDescription').textContent = '模型 v' + snapshot.version + ' · ' + description;
-  el('confirmDownloadBtn').onclick = () => {
-    if (!downloadDialog.open) return;
-    downloadDialog.close();
-    if (state.busy || state.snapshot?.artifacts?.[format] !== url) return;
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    link.click();
-  };
-  downloadDialog.showModal();
-}
-el('downloadStep').onclick = () => requestDownload('step');
-el('downloadStl').onclick = () => requestDownload('stl');
-el('closeDownloadBtn').onclick = el('cancelDownloadBtn').onclick = () => downloadDialog.close();
+const { update: updateDownloads, renderCards: renderExportCards } = setupExports(state);
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.onclick = () => {
@@ -2027,7 +2123,9 @@ const intensity = el('explodeRange');
 let lastIntensity = 75;
 
 function showExplosionControls() {
+  refreshClip();
   const views = comparison.views();
+  if (views[0].loadedUrl) markPreset(views[0].camera);
   const available = views.some(view => view.partMeshes.length > 1 || view.overlayParts.length > 1);
   const percent = available ? views[0].explodeFactor : 0;
   for (const button of directionButtons) {
@@ -2052,7 +2150,6 @@ function updateExplosion(percent, mode = comparison.views()[0].explodeMode) {
   for (const view of views) {
     view.explodeMode = mode;
     view.applyExplode(percent);
-    if (view.clip.enabled) view.setClip(view.clip);
   }
   for (const view of views) {
     // Looking straight down the expansion axis hides the separation.
@@ -2221,26 +2318,7 @@ el('showGrid').onchange = () => {
   for (const view of comparison.allViews()) view.grid.visible = el('showGrid').checked;
 };
 
-const updateClip = () => {
-  const on = el('clipEnable').checked;
-  const flipped = el('clipFlipBtn').getAttribute('aria-pressed') === 'true';
-  el('clipAxis').disabled = !on;
-  el('clipRange').disabled = !on;
-  el('clipFlipBtn').disabled = !on;
-  for (const view of comparison.allViews()) {
-    view.setClip({ enabled: on, axis: el('clipAxis').value, ratio: Number(el('clipRange').value), flipped });
-  }
-};
-el('clipEnable').onchange = updateClip;
-el('clipAxis').onchange = updateClip;
-el('clipRange').oninput = updateClip;
-el('clipFlipBtn').onclick = () => {
-  const button = el('clipFlipBtn');
-  const flipped = button.getAttribute('aria-pressed') !== 'true';
-  button.setAttribute('aria-pressed', String(flipped));
-  button.classList.toggle('active', flipped);
-  updateClip();
-};
+const refreshClip = setupClipTools(comparison, setFill);
 
 // 3D Measurement (click 2 surface points -> distance + insert into chat)
 el('measureBtn').onclick = () => {
@@ -2255,10 +2333,28 @@ el('measureBtn').onclick = () => {
   if (!state.measureMode) el('clearMeasureBtn').click();
 };
 
-mainView.renderer.domElement.addEventListener('click', (e) => {
-  if (!state.measureMode) return;
-  const pt = mainView.pickPoint(e.clientX, e.clientY);
-  if (!pt) return;
+// Only the editable viewport owns the inspector. Historical A/B views and
+// incremental previews must never select a row in the current model.
+bindSurfaceTap(mainView.renderer.domElement, e => {
+  if (state.busy || mainView.container.hidden || !mainView.loadedUrl ||
+      mainView.loadedUrl !== state.snapshot?.model_url) return;
+  const hit = pickSurface(mainView, e.clientX, e.clientY);
+  if (!state.measureMode) {
+    if (!hit) {
+      if (!el('clearSelection').hidden) el('clearSelection').click();
+      return;
+    }
+    // A plain STL has no node IDs. Only resolve it when there is a single
+    // unambiguous independent component in the current snapshot.
+    if (hit.partId === '__all__') {
+      const solids = (state.snapshot.parts || []).filter(part => part.kind === '独立部件');
+      if (solids.length === 1) hit.partId = solids[0].id;
+    }
+    revealPickedPart(el('partsList'), hit.partId);
+    return;
+  }
+  if (!hit) return;
+  const pt = hit.point;
   if (state.measurePoints.length >= 2) state.measurePoints = [];
   state.measurePoints.push(pt);
   mainView.drawMeasure(state.measurePoints);

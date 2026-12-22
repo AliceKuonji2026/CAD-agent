@@ -77,6 +77,15 @@ export function fitColumns(width, chat, sidebar, side, next) {
   return { chat, sidebar, minChat, minSidebar, limit };
 }
 
+export const defaultColumns = { chat: 0.215, sidebar: 0.22 };
+const defaultParts = 0.41;
+
+export function fitRows(height, requested) {
+  const min = Math.min(0.25, 92 / height);
+  const max = 1 - Math.min(0.48, 200 / height);
+  return { min, max, ratio: clamp(requested ?? defaultParts, min, max) };
+}
+
 export function setupPaneLayout() {
   const workspace = document.querySelector('.workspace');
   const pane = document.getElementById('inspector');
@@ -84,8 +93,7 @@ export function setupPaneLayout() {
   const sidebarDivider = document.getElementById('sidebarDivider');
   const chatInfo = bindDivider('chatDivider', '对话栏', (value) => columns('chat', value));
   const sidebarInfo = bindDivider('sidebarDivider', '右栏', (value) => columns('sidebar', value), -1);
-  const defaultChat = 0.226;
-  const defaultSidebar = 0.246;
+  const {chat: defaultChat, sidebar: defaultSidebar} = defaultColumns;
   const chatKey = 'cad-agent.chatRatio.v1';
   const sidebarKey = 'cad-agent.sidebarRatio.v1';
   const compactKey = 'cad-agent.compactChatRatio.v1';
@@ -121,13 +129,11 @@ export function setupPaneLayout() {
   const key = 'cad-agent.partsRatio.v1';
   const partsInfo = bindDivider('inspectorDivider', '部件表', rows);
   const divider = document.getElementById('inspectorDivider');
-  let parts = readRatio(key, 0.45);
+  let parts = readRatio(key, defaultParts);
   function rows(next) {
     const height = pane.clientHeight - divider.offsetHeight;
     if (height <= 0) return;
-    const min = Math.min(0.25, 92 / height);
-    const max = 1 - Math.min(0.4, 144 / height);
-    const ratio = clamp(next === undefined ? parts : next ?? 0.45, min, max);
+    const { min, max, ratio } = fitRows(height, next === undefined ? parts : next);
     if (next !== undefined) parts = ratio;
     pane.style.setProperty('--parts-height', Math.round(ratio * height) + 'px');
     partsInfo({ [key]: parts }, height, ratio, min, max);

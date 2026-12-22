@@ -1,0 +1,69 @@
+/* Numeric source gutter. The code remains selectable as unmodified text. */
+#tab-code .scroll-pad { padding: 0; }
+#codePre {
+  display: grid;
+  grid-template-columns: max-content max-content;
+  align-content: start;
+  min-height: 100%;
+  border-radius: 0;
+  padding: 12px 12px 12px 0;
+  background: var(--panel);
+  color: var(--text);
+  font: 12px/1.65 var(--mono);
+  tab-size: 4;
+}
+#codePre::before {
+  content: attr(data-lines);
+  content: attr(data-lines) / "";
+  position: sticky;
+  left: 0;
+  user-select: none;
+  white-space: pre;
+  text-align: right;
+  color: var(--muted);
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  padding: 0 9px;
+  margin-right: 10px;
+  min-width: 4ch;
+}
+
+.run-card { flex: none; min-width: 0; }
+.run-steps[hidden], .steer-shortcuts[hidden] { display: none; }
+.run-steps summary {
+  cursor: pointer;
+  padding: 5px 1px;
+  color: var(--ink);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.run-steps summary::marker { color: var(--muted); }
+.run-steps summary small:not(:empty) { display: block; margin: 4px 0 0 14px; color: var(--muted); font-size: 11px; }
+.run-steps-body { display: grid; min-width: 0; gap: 4px; margin-top: 4px; }
+.run-steps-body .run-step-pill { min-width: 0; }
+.run-steps-body .run-step-cmd { overflow-wrap: anywhere; white-space: normal; }
+.run-steps-body .run-step-meta { white-space: nowrap; }
+.run-steer-item { overflow-wrap: anywhere; }
+.steer-shortcuts { display: flex; flex-wrap: wrap; gap: 5px; }
+.steer-shortcuts button, .msg.user .steer-again {
+  color: var(--accent);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  padding: 4px 7px;
+  font-size: 12px;
+}
+.msg.user .steer-again { display: inline-flex; margin-left: 7px; padding-block: 2px; vertical-align: middle; }
+
+.live-part-row[aria-pressed="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.live-part-row .live-part-main { gap: 6px; }
+.live-facts { min-width: 0; display: grid; gap: 3px; }
+.live-facts small { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.live-swatches { display: inline-flex; gap: 2px; }
+.live-swatches i { height: 12px; width: 12px; border-radius: 3px; border: 1px solid var(--border); }
+.live-error { background: var(--err-bg); color: var(--err); font-size: 12px; padding: 5px 13px; }
+.live-error summary { cursor: pointer; }
+.live-error pre { margin: 4px 0; overflow-wrap: anywhere; white-space: pre-wrap; font: 11px/1.5 var(--mono); }

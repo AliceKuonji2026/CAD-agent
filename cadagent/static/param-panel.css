@@ -1,0 +1,76 @@
+/* Search stays available even when a long parameter list is scrolled. */
+#dimensions .param-search {
+  position: relative;
+  flex: 1 1 auto;
+  margin-left: auto;
+  min-width: 0;
+  max-width: 160px;
+  color: var(--muted);
+}
+.param-search .icon {
+  pointer-events: none;
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+}
+#paramSearch {
+  display: block;
+  width: 100%;
+  height: 29px;
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 6px 3px 28px;
+  font-family: inherit;
+  font-weight: 400;
+  font-size: 12.5px;
+}
+#paramSearch::placeholder { color: var(--muted); }
+#paramCount { white-space: nowrap; }
+@container (max-width: 306px) {
+  .param-search .icon { display: none; }
+  #paramSearch { padding-left: 6px; }
+  #dimensions .section-header { padding-inline: 9px; }
+  #paramCount { font-size: 11px; }
+}
+
+.params-list details.param-group { display: block; }
+.params-list .param-group[hidden], .params-list .param-item[hidden] { display: none; }
+.param-group summary {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  padding: 3px 2px 6px;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: .05em;
+  overflow-wrap: anywhere;
+  list-style: none;
+}
+.param-group summary:focus-visible { outline: 2px solid var(--accent); }
+.param-group summary::-webkit-details-marker { display: none; }
+.param-group summary::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.param-group[open] summary::before { transform: translateY(-2px) rotate(45deg); }
+.param-group:has(.is-draft) summary::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.param-group:has([aria-invalid=true]) summary::after { background: var(--err); }
+.param-empty { color: var(--muted); font-size: 13px; }

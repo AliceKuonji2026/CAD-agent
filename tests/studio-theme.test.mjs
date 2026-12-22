@@ -1,0 +1,40 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizeTheme, preferGrid, viewportPalette } from '../cadagent/static/theme.js';
+import { exportFiles, formats } from '../cadagent/static/studio-export.js';
+
+test('a missing or unknown stored theme restores Mist, all four names round-trip', () => {
+  for (const name of ['mist', 'obsidian', 'paper', 'blueprint']) assert.equal(normalizeTheme(name), name);
+  for (const invalid of [null, '', 'auto', 'constructor']) assert.equal(normalizeTheme(invalid), 'mist');
+});
+
+test('an explicit grid choice survives a change of theme', () => {
+  for (const theme of ['mist', 'obsidian', 'paper', 'blueprint']) {
+    assert.equal(preferGrid(theme), ['obsidian', 'blueprint'].includes(theme));
+    assert.equal(preferGrid(theme, 'off'), false);
+    assert.equal(preferGrid(theme, 'on'), true);
+  }
+});
+
+test('grid, outlines, selection and clipping use the active CSS palette', () => {
+  const palette = viewportPalette({ getPropertyValue(name) {
+    return name.endsWith('opacity') ? ' .45 ' : ' ' + name + ' ';
+  }});
+  assert.equal(palette.gridOpacity, .45);
+  assert.equal(palette.clipOpacity, .45);
+  assert.equal(palette.major, '--grid-major');
+  assert.equal(palette.edge, '--edge');
+  assert.equal(palette.selection, '--selection');
+  assert.equal(palette.rim, '--clip-rim');
+});
+
+test('only available exports are offered and old cards keep their version and session', () => {
+  const snapshot = { session_id: 'session', version: 1, artifacts: { step: '/one.step', stl: null } };
+  const old = exportFiles(snapshot);
+  snapshot.version = 4;
+  snapshot.artifacts = { step: '/four.step', stl: '/four.stl', scadpkg: '/four.scadpkg', views_4panel: '/four.png' };
+  assert.deepEqual(old, [{ ...formats[0], url: '/one.step', version: 1, session: 'session' }]);
+  assert.deepEqual(exportFiles(snapshot).map(f => f.url), ['/four.step', '/four.stl', '/four.scadpkg', '/four.png']);
+  assert.deepEqual(exportFiles(null), []);
+  assert.deepEqual(exportFiles({ version: 0, artifacts: snapshot.artifacts }), []);
+});

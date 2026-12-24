@@ -1,0 +1,18 @@
+.clip-readout:not([hidden]) {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+#clipCapHint {
+  color: var(--muted);
+  cursor: help;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+@container (max-width: 695px) {
+  .clip-readout { order: 1; width: 100%; }
+}

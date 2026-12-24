@@ -1,10 +1,17 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="mist">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="/static/sail.svg">
   <title>CAD Agent Studio</title>
+  <script>
+    // Set the initial surface before the first paint, even while Three.js loads.
+    try {
+      document.documentElement.dataset.theme = localStorage.getItem('cadagent.theme.v1') || 'mist';
+    } catch { /* Use 雾港 when browser storage is unavailable. */ }
+  </script>
+  <link rel="stylesheet" href="/static/themes.css">
   <link rel="stylesheet" href="/static/style.css" />
   <script type="importmap">
     {
@@ -14,10 +21,19 @@
     }
   </script>
   <link rel="stylesheet" href="/static/workspace.css">
+  <link rel="stylesheet" href="/static/live-feedback.css">
+  <link rel="stylesheet" href="/static/param-panel.css">
+  <link rel="stylesheet" href="/static/inspection-tools.css">
 </head>
 <body>
 <svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
 <defs>
+<symbol id="ico-mist" viewBox="0 0 24 24"><path d="M2 9h13m-9 4h16M2 17h15m-7-12h10"/></symbol>
+<symbol id="ico-obsidian" viewBox="0 0 24 24"><path d="M20.8 14.1A9.1 9.1 0 0 1 9.9 3.2 9 9 0 1 0 20.8 14.1Z"/></symbol>
+<symbol id="ico-paper" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5ZM14 3v5h5M9 12h6M9 16h4"/></symbol>
+<symbol id="ico-blueprint" viewBox="0 0 24 24"><path d="M3 3h18v18H3ZM9 3v18M15 3v18M3 9h18M3 15h18"/></symbol>
+<symbol id="ico-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="ico-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
 <symbol id="ico-fit" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 12h8m-4-4v8"/></symbol>
 <symbol id="ico-iso" viewBox="0 0 24 24"><path d="M12 2 2.5 7v10l9.5 5 9.5-5V7zM2.5 7l9.5 5 9.5-5M12 22V12"/></symbol>
 <symbol id="ico-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
@@ -49,13 +65,31 @@
     <div class="topbar-actions">
       <span id="versionPill" class="pill">v0 · 就绪</span>
       <button id="modelBtn" class="pill btn-pill" title="配置大模型">● 加载中…</button>
+      <label class="theme-picker" title="切换工作台主题">
+        <svg class="icon" aria-hidden="true"><use id="themeIcon" href="#ico-mist"/></svg>
+        <span id="themeName" aria-hidden="true">雾港</span>
+        <svg class="icon chevron" aria-hidden="true"><use href="#ico-down"/></svg>
+        <select id="themeSelect" aria-label="工作台主题">
+          <option value="mist">雾港</option>
+          <option value="obsidian">暗夜工作室</option>
+          <option value="paper">极简宣纸</option>
+          <option value="blueprint">工业蓝图</option>
+        </select>
+      </label>
       <button id="compareBtn" disabled aria-pressed="false" aria-controls="compareTools" title="至少需要两个可预览版本"><svg class="icon" aria-hidden="true"><use href="#ico-compare"/></svg><span id="compareLabel">版本对比</span></button>
-      <button id="downloadStep" type="button" aria-haspopup="dialog" disabled>
-        <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>STEP
-      </button>
-      <button id="downloadStl" type="button" aria-haspopup="dialog" disabled>
-        <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>STL
-      </button>
+      <div class="export-picker">
+        <button id="exportBtn" type="button" aria-expanded="false" aria-controls="exportOptions" disabled>
+          <svg class="icon" aria-hidden="true"><use href="#ico-export"/></svg>导出
+          <svg class="icon chevron" aria-hidden="true"><use href="#ico-down"/></svg>
+        </button>
+        <div id="exportOptions" role="group" aria-label="选择导出格式" hidden>
+          <div id="exportVersion"></div>
+          <button id="downloadStep" type="button" aria-haspopup="dialog" disabled>STEP</button>
+          <button id="downloadStl" type="button" aria-haspopup="dialog" disabled>STL</button>
+          <button id="downloadPackage" type="button" aria-haspopup="dialog" disabled>SCADPKG</button>
+          <button id="downloadViews" type="button" aria-haspopup="dialog" disabled>PNG</button>
+        </div>
+      </div>
       <button id="openHistoryBtn"><svg class="icon" aria-hidden="true"><use href="#ico-history"/></svg>聊天记录</button>
       <button id="newSessionBtn" class="primary"><svg class="icon" aria-hidden="true"><use href="#ico-plus"/></svg>新会话</button>
     </div>
@@ -187,7 +221,7 @@
           <div class="model-title" hidden><h2 id="modelName"></h2><span id="viewType"></span></div>
           <div id="emptyOverlay" class="empty-overlay">
             <div style="font-size:28px; margin-bottom:8px;"><img src="/static/sail.svg" width="56" alt=""></div>
-            <div id="viewportStatus" style="font-weight:600; color:#334155;" role="status">暂无模型</div>
+            <div id="viewportStatus" style="font-weight:600; color:var(--ink);" role="status">暂无模型</div>
             <div style="font-size:12px; margin-top:4px;">支持分色装配、旋转缩放、爆炸拆解、实时剖切、两点测距</div>
           </div>
           <div id="hudBox" class="hud-box" style="display:none;"></div>
@@ -263,7 +297,12 @@
            title="上下拖动或按 ↑ ↓ 调整高度，双击或按 Enter 恢复默认比例"></div>
       <div id="dimensions" class="inspector-panel">
         <div class="section-header">
-          <span class="section-name"><i><svg class="icon" aria-hidden="true"><use href="#ico-edit"/></svg></i>模型参数</span><span id="paramCount"></span>
+          <span class="section-name"><i><svg class="icon" aria-hidden="true"><use href="#ico-edit"/></svg></i>模型参数</span>
+          <label class="param-search" hidden>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input id="paramSearch" type="search" aria-label="搜索参数或分组" placeholder="搜索参数" autocomplete="off" aria-controls="paramsList">
+          </label>
+          <span id="paramCount"></span>
         </div>
         <div id="paramFeedback" class="param-feedback" role="status"></div>
         <div id="paramScroll">
@@ -306,6 +345,14 @@
         打开模型并继续
       </button>
     </div>
+  </dialog>
+
+  <dialog id="viewsDialog" class="download-dialog" aria-labelledby="viewsTitle">
+    <form method="dialog" class="modal-head">
+      <h2 id="viewsTitle">四视图</h2>
+      <button class="sm" aria-label="关闭四视图" autofocus>✕</button>
+    </form>
+    <img alt="模型四视图">
   </dialog>
 
   <dialog id="downloadDialog" class="download-dialog" aria-labelledby="downloadTitle" aria-describedby="downloadInfo">

@@ -113,7 +113,7 @@ node --test tests\*.test.mjs
 
 | 方法 & 路径 | 用途 | 请求体 / 返回核心字段 |
 |---|---|---|
-| `POST /api/session/{session_id}/chat` | 发送建模/结构修改需求 | body: `{"message": "...", "operation_id": "uuid", "expected_version": int}` → `SessionSnapshot` |
+| `POST /api/session/{session_id}/chat` | 发送建模/图文/结构修改需求 | body: `{"message": "...", "images": [{"name": "ref.png", "data_url": "data:image/png;base64,..."}], "operation_id": "uuid", "expected_version": int}` → `SessionSnapshot`（支持仅传图不写字，前端对应 `#attachImageBtn` / `#chatImageInput` / `#chatImagePreview`） |
 | `POST /api/session/{session_id}/steer` | **建模中途提出改进意见（不阻塞）** | body: `{"message": "把底座加厚到 20mm"}` → `{"ok": true, "queued": {"id", "text", "ts", "applied"}}`。仅在建模运行中有效；空闲状态调用返回 HTTP `409`。 |
 | `GET /api/session/{session_id}/progress` | **轮询实时思考、轨迹、部件、代码与增量 3D 预览** | 建议 350~400ms 轮询一次，返回 `Cache-Control: no-store` JSON（结构见下）。 |
 | `GET /api/session/{session_id}/workspace/{filepath}` | **无锁实时读取工作区 `.py` 源码** | 返回 `{"path": "arm_base.py", "content": "...", "size": 2612}`，路径越界返回 `403`。 |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from .agents_harness import is_agents_sdk_available, run_openai_agents_harness
 from .cadlib import GENERIC_OPS, OPS
 from .compiler import CompileError, compile_plan, eval_expression, find_referenced_params
 from .config import Settings
+from .design_playbooks import match_design_playbook
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
 from .harness import HARNESS_TOOL_SCHEMAS, run_sca_harness
 from .llm import (
@@ -28,6 +30,7 @@ from .llm import (
     MockLLM,
     OpenAICompatClient,
     build_llm,
+    extract_features_from_images,
     is_vision_configured,
     parse_json,
     review_render_with_vlm,
@@ -38,8 +41,8 @@ _COMPLEX_REQUEST_RE = re.compile(
     re.I,
 )
 from .sandbox import execute
-from .sca_docs import load_teacher_skill_batch, retrieve_api_docs
-from .sca_workspace import describe_notebook_params, list_workspace_files
+from .sca_docs import is_baseline_infra, load_all_teacher_skills, load_teacher_skill_batch, retrieve_api_docs
+from .sca_workspace import count_part_families, describe_notebook_params, is_scratch_notebook_name, list_workspace_files
 from .schemas import (
     AgentResponse,
     AgentStatus,
@@ -113,6 +116,13 @@ MEASURABLE_CHECK_IDS = {
     "solid_count",
     "face_count",
     "edge_count",
+    "cylinder_count",
+    "through_hole_count",
+    "blind_hole_count",
+    "min_cylinder_diameter",
+    "max_cylinder_diameter",
+    "part_count",
+    "interference_free",
     "constraint_solved",
     "bbox_x",
     "bbox_y",
@@ -120,6 +130,97 @@ MEASURABLE_CHECK_IDS = {
     "support_angle",
     "notch_width",
 }
+_DYNAMIC_CHECK_PREFIXES = (
+    "part_bbox_x:",
+    "part_bbox_y:",
+    "part_bbox_z:",
+    "part_center_dist:",
+    "part_xy_dist:",
+    "cyl_diameter:",
+)
+
+
+def _is_measurable_check_id(check_id: str, params: dict[str, Any]) -> bool:
+    if check_id in MEASURABLE_CHECK_IDS or check_id in params:
+        return True
+    return any(check_id.startswith(prefix) and len(check_id) > len(prefix) for prefix in _DYNAMIC_CHECK_PREFIXES)
+
+
+def _parse_dim_mm(val_str: str, unit_str: str | None) -> float:
+    val = float(val_str)
+    u = (unit_str or "mm").strip().lower()
+    if u in {"cm", "厘米"}:
+        return val * 10.0
+    if u in {"m", "米"}:
+        return val * 1000.0
+    return val
+
+
+def _detect_requirement_conflicts(text: str) -> list[str]:
+    """Detect obvious contradictory or non-physical geometric requirements before planning."""
+    conflicts: list[str] = []
+    unit_pat = r"(?:\s*(mm|cm|m|毫米|厘米|米))?"
+    num_pat = r"(-?\d+(?:\.\d+)?)"
+
+    def _find_dim(label_pat: str) -> float | None:
+        m = re.search(rf"(?:{label_pat})\s*(?:为|是|改成|设为|约|=|:|：)?\s*{num_pat}{unit_pat}", text, re.I)
+        if not m:
+            return None
+        return _parse_dim_mm(m.group(1), m.group(2))
+
+    neg = re.search(
+        rf"(外径|内径|内孔径|孔径|外半径|内半径|直径|半径|总长|长度|总宽|宽度|总高|高度|壁厚|厚度|板厚)\s*(?:为|是|改成|设为|=|:|：)?\s*(-\d+(?:\.\d+)?|0(?:\.0+)?)\s*(?:mm|cm|m|毫米|厘米|米)?(?![\d.])",
+        text,
+        re.I,
+    )
+    if neg:
+        conflicts.append(f"尺寸「{neg.group(1)}」不能为 {neg.group(2)}，请给出大于 0 的有效尺寸。")
+
+    od = _find_dim(r"外径|外圆直径|outer\s*diameter|\bOD\b")
+    id_val = _find_dim(r"内径|内孔径|中心孔径|通孔直径|孔径|inner\s*diameter|\bID\b")
+    if od is not None and id_val is not None and id_val >= od > 0:
+        conflicts.append(f"内径/孔径 ({id_val:g} mm) 大于或等于外径 ({od:g} mm)，无法形成有效实体，请核对尺寸。")
+
+    orad = _find_dim(r"外半径")
+    irad = _find_dim(r"内半径")
+    if orad is not None and irad is not None and irad >= orad > 0:
+        conflicts.append(f"内半径 ({irad:g} mm) 大于或等于外半径 ({orad:g} mm)，请核对尺寸。")
+
+    wall = _find_dim(r"壁厚")
+    if wall is not None and od is not None and 2.0 * wall >= od > 0:
+        conflicts.append(f"双倍壁厚 ({2.0 * wall:g} mm) 大于或等于外径 ({od:g} mm)，无法抽壳。")
+
+    blind_depth = _find_dim(r"盲孔(?:深度|深)?|孔深")
+    plate_t = _find_dim(r"板厚|厚度|壁厚|总高|高度")
+    if blind_depth is not None and plate_t is not None and blind_depth >= plate_t > 0:
+        conflicts.append(f"盲孔深度 ({blind_depth:g} mm) 大于或等于零件厚度/高度 ({plate_t:g} mm)，会穿透成通孔而无法保留底面。")
+
+    if "支架" in text:
+        ang = re.search(r"(?:支撑)?角(?:度)?\s*(?:为|是|改成|设为|=|:|：)?\s*(-?\d+(?:\.\d+)?)\s*(?:°|度)", text)
+        if ang:
+            deg = float(ang.group(1))
+            if deg <= 0.0 or deg >= 90.0:
+                conflicts.append(f"支架支撑角度 ({deg:g}°) 必须在 0°~90° 之间。")
+
+    return conflicts
+
+
+def _has_structural_edit_intent(text: str, part: str) -> bool:
+    """Return True when a follow-up request asks to add/remove/reshape geometry rather than tweak numbers."""
+    if part == "phone_stand" and re.search(r"(缺口|充电)", text):
+        stripped = re.sub(r"(去掉|不要|取消|增加|加一个|加个|加上|保留).{0,6}(充电)?(数据线)?(缺口)", "", text)
+        if not re.search(
+            r"(增加|新增|加上|加一个|加个|添加|补加|打孔|开孔|钻孔|挖槽|开槽|切槽|盲孔|通孔|沉头孔|加强筋|加盖|带盖|盖子|手柄|把手|键槽|去掉|删除|移除|取消|改为多部件|改成多部件|分体|改为装配|改形状)",
+            stripped,
+        ):
+            return False
+    return bool(
+        re.search(
+            r"(增加|新增|加上|加一个|加个|添加|补加|打孔|开孔|钻孔|挖槽|开槽|切槽|盲孔|通孔|沉头孔|加强筋|加盖|带盖|盖子|手柄|把手|键槽|去掉|删除|移除|取消|改为多部件|改成多部件|分体|改为装配|改形状|换成圆|换成方|\badd\s+|\bremove\s+|\bdelete\s+|\bdrill\b|through[- ]?hole|blind[- ]?hole|\bslot\b|\brib\b|\blid\b|\bhandle\b)",
+            text,
+            re.I,
+        )
+    )
 GENERIC_BBOX_PARAMS: dict[str, dict[str, str]] = {
     "l_bracket": {"bbox_x": "L", "bbox_y": "H", "bbox_z": "W"},
     "flange_plate": {"bbox_x": "R", "bbox_y": "R", "bbox_z": "T"},
@@ -478,6 +579,16 @@ class AgentSession:
         self.last_validation: ValidationReport | None = None
         self.last_failed: bool = False
         self._last_request: str = ""
+        self._clarify_turns: list[str] = []
+        self._last_image_spec: dict[str, Any] | None = None
+        self._reference_images: list[dict[str, Any]] = []
+        self._image_extractor: Any = None
+        self.token_usage: dict[str, int] = {
+            "requests": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        }
         self.last_success_viewport: str | None = None
         self.pending_questions: list[Question] = []
         self.trace_events: list[dict[str, Any]] = []
@@ -595,24 +706,128 @@ class AgentSession:
         self.pending_questions = []
         self.last_validation = None
         self.last_error_log = ""
+        self._clarify_turns = []
+        self._last_image_spec = None
+        self._reference_images = []
         self._init_slots()
 
-    def handle(self, text: str) -> AgentResponse:
+    def _prepare_image_context(
+        self,
+        text: str,
+        images: list[str | Path] | None,
+    ) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]]]:
+        if not images:
+            return text, None, []
+        inputs_dir = self.session_dir / "inputs"
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        saved_paths: list[Path] = []
+        refs: list[dict[str, Any]] = []
+        for idx, raw_path in enumerate(images[:4], start=1):
+            src = Path(raw_path)
+            if not src.is_file():
+                continue
+            data = src.read_bytes()
+            sha8 = hashlib.sha256(data).hexdigest()[:8]
+            ext = src.suffix.lower() if src.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
+            dest = inputs_dir / f"img_{len(self._reference_images) + idx}_{sha8}{ext}"
+            if not dest.exists():
+                dest.write_bytes(data)
+            saved_paths.append(dest)
+            refs.append({"path": str(dest), "name": src.name, "sha256": sha8})
+        if not saved_paths:
+            return text, None, []
+        self._log_event("user_images", {"images": refs})
+        self.set_stage("vision_extract")
+        extractor = self._image_extractor or extract_features_from_images
+        extracted = extractor(self.settings, saved_paths, text)
+        if isinstance(extracted, dict) and extracted.get("enabled"):
+            self._record_usage(
+                extracted.get("usage"),
+                task="vision_extract",
+                model=str(extracted.get("model") or self.settings.vision_model or self.settings.model),
+                latency_ms=int(extracted.get("latency_ms") or 0),
+                log_event=True,
+            )
+            self._record_trace(
+                {
+                    "step": len(self.trace_events) + 1,
+                    "action": "vision_extract",
+                    "detail": f"{extracted.get('shape_family') or 'image'} ({len(saved_paths)} 张参考图)",
+                    "ok": True,
+                    "latency_ms": int(extracted.get("latency_ms") or 0),
+                    "model": str(extracted.get("model") or ""),
+                }
+            )
+            feats = "；".join(str(x) for x in (extracted.get("visual_features") or [])[:8])
+            brief = str(extracted.get("modeling_brief") or "").strip()
+            block = "\n\n【参考图视觉特征提取（图文联合建模）】"
+            if extracted.get("shape_family"):
+                block += f"\n- 识别造型类别：{extracted['shape_family']}"
+            if feats:
+                block += f"\n- 图片提取特征（文字未给出部分）：{feats}"
+            if extracted.get("proportions"):
+                block += f"\n- 比例与特征参数参考：{json.dumps(extracted['proportions'], ensure_ascii=False)}"
+            if extracted.get("color_palette"):
+                block += f"\n- 建议配色：{'、'.join(str(c) for c in extracted['color_palette'])}"
+            if brief:
+                block += f"\n- 视觉建模指令：{brief}"
+            return (text + block).strip(), extracted, refs
+        self._record_trace(
+            {
+                "step": len(self.trace_events) + 1,
+                "action": "vision_extract",
+                "detail": f"收到 {len(saved_paths)} 张参考图（未启用视觉模型，按文字需求继续）",
+                "ok": False,
+                "latency_ms": 0,
+            }
+        )
+        return text, None, refs
+
+    def handle(
+        self,
+        text: str,
+        *,
+        images: list[str | Path] | None = None,
+    ) -> AgentResponse:
         text = text.strip()
-        self._log_event("user", {"text": text})
+        self._log_event("user", {"text": text, "has_images": bool(images)})
         try:
             if self.last_failed or (self.last_validation and not self.last_validation.passed):
                 recovery = self._handle_failed_followup(text)
                 if recovery is not None:
                     return recovery
             self._last_request = text
+            effective_text, img_spec, img_refs = self._prepare_image_context(text, images)
+            if img_refs:
+                self._reference_images = img_refs
+            if img_spec is not None:
+                self._last_image_spec = img_spec
+
             if self.plan is not None:
                 patch = parse_modification(text, self.plan.part, self.plan.params)
-                if patch:
+                if (
+                    patch
+                    and not images
+                    and not is_baseline_infra()
+                    and not _has_structural_edit_intent(text, self.plan.part)
+                ):
                     return self.apply_params(patch, note=text)
                 if self._is_new_part_request(text):
                     self._reset_for_new_part()
+                    if img_refs:
+                        self._reference_images = img_refs
+                    if img_spec is not None:
+                        self._last_image_spec = img_spec
                 else:
+                    det_conflicts = _detect_requirement_conflicts(text)
+                    if det_conflicts:
+                        self.state.conflicts = det_conflicts
+                        questions = [Question(slot="conflict", text=c, options=[]) for c in det_conflicts[:2]]
+                        self.pending_questions = questions
+                        message = "检测到需求条件存在冲突，请先确认后再修改：\n" + "\n".join(f"• {c}" for c in det_conflicts[:2])
+                        self._persist()
+                        return self._response(AgentStatus.NEED_CLARIFICATION, message, questions=questions)
+                    self.state.conflicts = []
                     if isinstance(self.llm, MockLLM) or self.settings.using_mock:
                         if self.plan.part == "mouse":
                             fields = "长度、宽度、高度、滚轮槽宽"
@@ -626,24 +841,46 @@ class AgentSession:
                         )
                     # A real model can handle structural edits; keep existing state
                     # as context and re-plan.
-                    plan_data = self._complete_json("plan", text)
+                    plan_data = self._complete_json("plan", effective_text)
                     self.plan = self._normalize_plan(self._validate_plan_payload(plan_data))
                     return self._build(self.plan)
+
+            # Conflict guard runs before slot short-circuiting so contradictory inputs
+            # are always clarified before generating invalid geometry.
+            det_conflicts = _detect_requirement_conflicts(text)
+            if det_conflicts:
+                self.state.conflicts = det_conflicts
+                questions = [Question(slot="conflict", text=c, options=[]) for c in det_conflicts[:2]]
+                self.pending_questions = questions
+                message = "检测到需求条件存在冲突，请确认后再生成模型：\n" + "\n".join(f"• {c}" for c in det_conflicts[:2])
+                self._persist()
+                return self._response(AgentStatus.NEED_CLARIFICATION, message, questions=questions)
+
+            self.state.conflicts = []
+            if effective_text and (not self._clarify_turns or self._clarify_turns[-1] != effective_text):
+                self._clarify_turns.append(effective_text)
+            combined_text = "\n".join(self._clarify_turns)
 
             # Deterministic updates first: part inference, typical sizes, and
             # short replies to the previous question.  This prevents the
             # "需要 → 还问需要 → 再问需要" loop.
             self._apply_updates(self._pending_updates(text))
             self._apply_updates(self._heuristic_updates(text))
-            if self._compute_ready():
+            is_mock_mode = isinstance(self.llm, MockLLM) or self.settings.using_mock
+            if self._compute_ready() and (is_mock_mode or (self._part_type() == "phone_stand" and not img_spec)):
                 self.pending_questions = []
-                plan_data = self._complete_json("plan", text)
+                plan_data = self._complete_json("plan", combined_text)
+                self._clarify_turns = []
                 self.plan = self._normalize_plan(self._validate_plan_payload(plan_data))
                 return self._build(self.plan)
 
-            data = self._complete_json("clarify", text)
+            data = self._complete_json("clarify", combined_text)
             updates = data.get("updates") or {}
             self._apply_updates(updates if isinstance(updates, dict) else {})
+            raw_conflicts = data.get("conflicts") or []
+            if isinstance(raw_conflicts, list):
+                self.state.conflicts = [str(c).strip() for c in raw_conflicts if str(c).strip()]
+                self._compute_ready()
             questions = []
             for item in data.get("questions") or []:
                 if isinstance(item, dict) and item.get("text"):
@@ -654,15 +891,26 @@ class AgentSession:
                             options=item.get("options") or [],
                         )
                     )
-            if not self._compute_ready():
+            if self.state.conflicts and not questions:
+                questions.append(Question(slot="conflict", text=self.state.conflicts[0], options=[]))
+            need_clarify = (
+                not self._compute_ready()
+                or bool(self.state.conflicts)
+                or (data.get("ready_to_plan") is False and bool(questions))
+            )
+            if need_clarify:
                 self.pending_questions = questions
-                message = data.get("message") or "我需要再确认几个条件："
-                self._log_event("agent", {"text": message, "questions": [q.model_dump() for q in questions]})
+                message = data.get("message") or (
+                    "检测到条件存在冲突或缺失：" + "；".join(self.state.conflicts)
+                    if self.state.conflicts
+                    else "我需要再确认几个条件："
+                )
                 self._persist()
                 return self._response(AgentStatus.NEED_CLARIFICATION, message, questions=questions)
 
             self.pending_questions = []
-            plan_data = self._complete_json("plan", text)
+            plan_data = self._complete_json("plan", combined_text)
+            self._clarify_turns = []
             self.plan = self._normalize_plan(self._validate_plan_payload(plan_data))
             return self._build(self.plan)
         except (CompileError, LLMError, ValueError, json.JSONDecodeError) as exc:
@@ -692,7 +940,7 @@ class AgentSession:
         checks: list[CheckSpec] = []
         dropped: list[str] = []
         for check in raw_checks:
-            if check.id not in MEASURABLE_CHECK_IDS and check.id not in params:
+            if not _is_measurable_check_id(check.id, params):
                 dropped.append(check.id)
                 continue
             resolved = check.model_copy(deep=True)
@@ -1685,6 +1933,7 @@ class AgentSession:
             self.last_success_viewport = artifacts.viewport_after
         self._persist()
 
+        shutil.rmtree(self.session_dir / "live", ignore_errors=True)
         if report.passed:
             self.last_failed = False
             message = (
@@ -1756,10 +2005,15 @@ class AgentSession:
             current_code = ""
             if self.plan and self.plan.features and self.plan.features[0].op == "sca_script":
                 current_code = str(self.plan.features[0].args.get("code", ""))
-            skill_batch = load_teacher_skill_batch(
-                f"{self._last_request}\n{text}",
-                task=task,
-                error_log=self.last_error_log,
+            baseline = is_baseline_infra()
+            skill_batch = (
+                load_all_teacher_skills(max_chars=18000)
+                if baseline
+                else load_teacher_skill_batch(
+                    f"{self._last_request}\n{text}",
+                    task=task,
+                    error_log=self.last_error_log,
+                )
             )
             if skill_batch:
                 system_content += "\n\n## SimpleCADAPI 官方 Skill 规范（直读自 simplecadapi 包）\n\n" + skill_batch
@@ -1767,9 +2021,14 @@ class AgentSession:
                 f"{self._last_request}\n{text}",
                 error_log=self.last_error_log,
                 code=current_code,
+                max_entries=36 if baseline else 14,
             )
             if docs:
                 system_content += "\n\n## 已验证的 SimpleCADAPI 参考签名（Rule R13）\n\n" + docs
+            if not baseline:
+                pb_id, pb_body = match_design_playbook(f"{self._last_request}\n{text}", self._part_type())
+                if pb_body:
+                    system_content += f"\n\n## 自动领域工程设计蓝图（{pb_id}，无需用户手写专业提示词）\n\n{pb_body}"
         return [
             {
                 "role": "system",
@@ -1928,6 +2187,44 @@ class AgentSession:
             self.trace_events.append(item)
         self._log_event("trace", item)
 
+    def _record_usage(
+        self,
+        usage: dict[str, Any] | None,
+        *,
+        task: str,
+        model: str,
+        latency_ms: int,
+        harness: str = "",
+        log_event: bool = False,
+    ) -> dict[str, int]:
+        raw = usage if isinstance(usage, dict) else {}
+        inp = int(raw.get("input_tokens") or raw.get("prompt_tokens") or 0)
+        out = int(raw.get("output_tokens") or raw.get("completion_tokens") or 0)
+        tot = int(raw.get("total_tokens") or (inp + out))
+        reqs = int(raw.get("requests") or (1 if (inp or out or tot) else 0))
+        norm = {
+            "requests": reqs,
+            "input_tokens": inp,
+            "output_tokens": out,
+            "total_tokens": tot,
+        }
+        self.token_usage["requests"] += reqs
+        self.token_usage["input_tokens"] += inp
+        self.token_usage["output_tokens"] += out
+        self.token_usage["total_tokens"] += tot
+        if log_event:
+            self._log_event(
+                "llm",
+                {
+                    "task": task,
+                    "model": model,
+                    "harness": harness,
+                    "latency_ms": latency_ms,
+                    "usage": norm,
+                },
+            )
+        return norm
+
     def _single_json_call(
         self,
         messages: list[dict[str, str]],
@@ -1973,13 +2270,20 @@ class AgentSession:
                     context=self._context(text),
                     temperature=self.settings.temperature,
                 )
+            norm_usage = self._record_usage(
+                result.usage,
+                task=task,
+                model=result.model,
+                latency_ms=result.latency_ms,
+                log_event=False,
+            )
             self._log_event(
                 "llm",
                 {
                     "task": task,
                     "model": result.model,
                     "latency_ms": result.latency_ms,
-                    "usage": result.usage,
+                    "usage": norm_usage,
                     "raw": (result.text or json.dumps(result.tool_calls, ensure_ascii=False))[:4000],
                 },
             )
@@ -2023,6 +2327,20 @@ class AgentSession:
                 if is_vision_configured(self.settings)
                 else None
             )
+            preferred_entry = ""
+            min_part_families = 0
+            if task == "repair" and self.plan and self.plan.features and self.plan.features[0].op == "sca_notebook":
+                cand_entry = str(self.plan.features[0].args.get("entry") or "product.py")
+                preferred_entry = cand_entry if not is_scratch_notebook_name(cand_entry) else "product.py"
+                prev_metrics_p = self.session_dir / f"v{self.version}" / "metrics.json"
+                if prev_metrics_p.is_file():
+                    try:
+                        prev_m = json.loads(prev_metrics_p.read_text(encoding="utf-8"))
+                        prev_fams = count_part_families([str(pt.get("id") or "") for pt in (prev_m.get("parts") or [])])
+                        if prev_fams >= 5:
+                            min_part_families = max(3, prev_fams // 2)
+                    except Exception:
+                        pass
             if isinstance(self.llm, OpenAICompatClient) and is_agents_sdk_available():
                 raw_turns = os.environ.get("CADAGENT_HARNESS_MAX_TURNS", "48").strip()
                 try:
@@ -2043,10 +2361,20 @@ class AgentSession:
                     on_trace=self._record_trace,
                     on_stage=lambda stage: self.set_stage(stage or task),
                     on_stream=self._on_llm_stream,
+                    on_usage=lambda info: self._record_usage(
+                        info.get("usage"),
+                        task=task,
+                        model=str(info.get("model") or self.settings.model),
+                        latency_ms=int(info.get("latency_ms") or 0),
+                        harness=str(info.get("harness") or "openai-agents"),
+                        log_event=True,
+                    ),
                     visual_review_fn=visual_fn,
                     consume_steering_fn=self.consume_steering,
                     on_live_update=self.update_live_workspace,
                     live_preview_dir=self.session_dir / "live",
+                    preferred_entry=preferred_entry,
+                    min_part_families=min_part_families,
                 )
             pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] = deque()
             tools = HARNESS_TOOL_SCHEMAS if isinstance(self.llm, OpenAICompatClient) else None
@@ -2066,6 +2394,8 @@ class AgentSession:
                 consume_steering_fn=self.consume_steering,
                 on_live_update=self.update_live_workspace,
                 live_preview_dir=self.session_dir / "live",
+                preferred_entry=preferred_entry,
+                min_part_families=min_part_families,
             )
         payload, meta = self._single_json_call(messages, task, text)
         self._record_trace(
@@ -2082,7 +2412,7 @@ class AgentSession:
 
     def _context(self, user_text: str = "") -> dict[str, Any]:
         ws_dir = self.session_dir / "workspace"
-        return {
+        ctx: dict[str, Any] = {
             "user_text": user_text,
             "slots": {
                 name: slot.model_dump(mode="json") for name, slot in self.state.slots.items()
@@ -2093,6 +2423,11 @@ class AgentSession:
             "error_log": self.last_error_log,
             "version": self.version,
         }
+        if self._last_image_spec is not None:
+            ctx["reference_images"] = {
+                k: v for k, v in self._last_image_spec.items() if k != "usage"
+            }
+        return ctx
 
     # -- response / logging ------------------------------------------------
     def _run_id(self) -> str:
@@ -2148,10 +2483,34 @@ class AgentSession:
             json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         draft.replace(checkpoint)
+        sca_mode = "none"
+        sca_entry = ""
+        if self.plan and self.plan.features:
+            first_op = self.plan.features[0].op
+            if first_op == "sca_notebook":
+                sca_mode = "marimo_workspace"
+                sca_entry = str(self.plan.features[0].args.get("entry") or "")
+            elif first_op == "sca_script":
+                sca_mode = "sca_script"
+            else:
+                sca_mode = "feature_graph"
+
         meta = {
             "run_id": self._run_id(),
             "started_at": self.started_at,
             "versions": self.settings.versions().model_dump(mode="json"),
+            "sca_invocation": {
+                "mode": sca_mode,
+                "entry": sca_entry,
+                "harness": (
+                    "openai-agents"
+                    if isinstance(self.llm, OpenAICompatClient) and is_agents_sdk_available()
+                    else ("legacy-harness" if not isinstance(self.llm, MockLLM) else "mock-deterministic")
+                ),
+                "runner": "run_and_export_notebook" if sca_mode == "marimo_workspace" else "cadlib.ops.export_model",
+            },
+            "infra_mode": "baseline" if is_baseline_infra() else "optimized",
+            "token_usage": dict(self.token_usage),
             "status": self.state.ready_to_plan,
             "repair_count": self.repair_count,
         }
@@ -2160,11 +2519,87 @@ class AgentSession:
         )
 
     def _log_event(self, event: str, payload: dict[str, Any]) -> None:
+        safe_payload = dict(payload) if isinstance(payload, dict) else {"value": payload}
+        if event == "llm" and isinstance(safe_payload.get("raw"), str) and len(safe_payload["raw"]) > 1200:
+            raw_text = safe_payload["raw"]
+            safe_payload["raw"] = raw_text[:1200] + f"... [truncated {len(raw_text) - 1200} chars]"
         record = {
             "ts": datetime.now().isoformat(timespec="milliseconds"),
             "event": event,
-            "payload": payload,
+            "payload": safe_payload,
         }
         with self._log_lock:
             with self.conversation_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if event in {"user", "agent", "modify"}:
+                self._sync_chat_json(event, record["ts"], safe_payload)
+
+    def _sync_chat_json(self, event: str, ts_raw: str, payload: dict[str, Any]) -> None:
+        """Maintain a compact, human-readable chat.json alongside conversation.jsonl."""
+        chat_path = self.session_dir / "chat.json"
+        try:
+            epoch_ms = int(datetime.fromisoformat(ts_raw).timestamp() * 1000)
+        except ValueError:
+            epoch_ms = int(time.time() * 1000)
+        data: dict[str, Any] = {
+            "schema": "cadagent-chat-v1",
+            "id": self.session_id,
+            "updated_at": epoch_ms,
+            "part": self._part_type() or "",
+            "version": int(self.version or 0),
+            "llm_model": getattr(self.settings, "model", ""),
+            "messages": [],
+        }
+        if chat_path.is_file():
+            try:
+                loaded = json.loads(chat_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("messages"), list):
+                    data.update(loaded)
+            except Exception:
+                pass
+        messages: list[dict[str, Any]] = list(data.get("messages") or [])
+        if event == "modify" and isinstance(payload.get("patch"), dict):
+            changes = [
+                f"{k}={v}"
+                for k, v in payload["patch"].items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            if changes:
+                messages.append(
+                    {
+                        "role": "user",
+                        "text": f"调整参数 {'、'.join(changes)}",
+                        "error": False,
+                        "time": epoch_ms,
+                    }
+                )
+        elif event in {"user", "agent"}:
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                if event == "agent":
+                    text = re.sub(
+                        r"\s*STEP:\s+[^\n]*?model\.step；截图:\s+[^\n]*?viewport\.png",
+                        "",
+                        text,
+                    )
+                    questions = [
+                        q.get("text") or q.get("prompt")
+                        for q in (payload.get("questions") or [])
+                        if isinstance(q, dict) and isinstance(q.get("text") or q.get("prompt"), str)
+                    ]
+                    if questions:
+                        text += "\n" + "\n".join(f"• {q}" for q in questions)
+                error = payload.get("status") == "failed"
+                if not (messages and messages[-1].get("role") == event and messages[-1].get("text") == text):
+                    messages.append({"role": event, "text": text, "error": bool(error), "time": epoch_ms})
+        data["messages"] = messages
+        data["updated_at"] = epoch_ms
+        data["part"] = self._part_type() or data.get("part") or ""
+        data["version"] = int(self.version or 0)
+        data["llm_model"] = getattr(self.settings, "model", "") or data.get("llm_model") or ""
+        try:
+            tmp = chat_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(chat_path)
+        except OSError:
+            pass

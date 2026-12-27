@@ -13,3 +13,5 @@ runs/.api_config.json
 .gradio/
 flagged/
 .simplecad/
+.webview_profile/
+*.lnk

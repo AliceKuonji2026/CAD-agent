@@ -482,3 +482,30 @@ select, input[type=number] { background-color: var(--panel); }
 #motionValue,.version-diff { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 #viewsDialog { width: min(1080px,94vw); max-height: 94dvh; }
 #viewsDialog img { display: block; width: 100%; max-height: 78dvh; object-fit: contain; }
+
+/* Multimodal Reference Image Upload (Theme-safe CSS variables) */
+.chat-image-preview {
+  display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 8px;
+  border-bottom: 1px solid var(--border); margin-bottom: 6px;
+}
+.chat-image-preview[hidden] { display: none; }
+.chat-image-chip {
+  position: relative; display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 6px 3px 3px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+  font-size: 11px; max-width: 150px;
+}
+.chat-image-chip img { width: 32px; height: 32px; object-fit: cover; border-radius: 4px; flex: none; }
+.chat-image-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-image-remove {
+  border: 0; background: transparent; color: var(--muted); padding: 0 3px;
+  font-size: 12px; line-height: 1; cursor: pointer;
+}
+.chat-image-remove:hover { color: var(--err); }
+.msg-images { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.msg-images img {
+  width: 68px; height: 68px; object-fit: cover; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel);
+}
+#attachImageBtn { padding: 4px 8px; font-size: 12px; color: var(--muted); }
+#attachImageBtn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }

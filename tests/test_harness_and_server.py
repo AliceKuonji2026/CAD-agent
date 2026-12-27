@@ -2147,6 +2147,1140 @@ def test_mid_run_steering_api_and_harness_injection(tmp_path):
     assert any(t["action"] == "steer_applied" for t in traces)
 
 
+def test_clarify_conflict_detection_and_missing_slot_followup(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [
+                {
+                    "updates": {"part_type": {"value": "flange_plate", "source": "user", "status": "confirmed"}},
+                    "conflicts": [],
+                    "questions": [{"slot": "dims", "text": "请确认法兰外径、中心孔径与厚度（mm）。", "options": []}],
+                    "message": "请补充法兰外径、孔径与厚度。",
+                    "ready_to_plan": False,
+                },
+                {
+                    "updates": {"part_type": {"value": "flange_plate", "source": "user", "status": "confirmed"}},
+                    "conflicts": [],
+                    "questions": [],
+                    "message": "收到尺寸，开始生成。",
+                    "ready_to_plan": True,
+                },
+            ],
+            "plan": [
+                {
+                    "action": "submit_model",
+                    "part": "flange_plate",
+                    "summary": "补全尺寸后的法兰盘",
+                    "params": {"R": 30.0, "T": 8.0, "bore_r": 6.0},
+                    "code": (
+                        "body = scad.cut_rsolid("
+                        "scad.make_cylinder_rsolid(P['R'], P['T']),"
+                        "scad.make_cylinder_rsolid(P['bore_r'], P['T'] + 2, bottom_face_center=(0, 0, -1))"
+                        ")\n"
+                        "RESULT = scad.make_part_rpart('flange', body, name='法兰盘')\n"
+                    ),
+                    "checks": [
+                        {"id": "solid_valid", "kind": "geometry", "expected": True},
+                        {"id": "through_hole_count", "kind": "geometry", "expected": 1},
+                        {"id": "cyl_diameter:12.0", "kind": "requirement", "expected": 12.0, "tol": 0.2, "unit": "mm"},
+                    ],
+                }
+            ],
+        }
+    )
+    session = AgentSession(settings=settings, llm=llm)
+
+    # Contradictory dimensions must trigger clarification before touching LLM planning
+    bad = session.handle("做一个外径 20mm 内径 30mm 厚度 8mm 的法兰盘")
+    assert bad.status == AgentStatus.NEED_CLARIFICATION
+    assert session.state.conflicts
+    assert "内径/孔径" in bad.message
+
+    # Missing dimensions on flange_plate must not skip clarify via part_type heuristic
+    ask = session.handle("做一个法兰盘")
+    assert ask.status == AgentStatus.NEED_CLARIFICATION
+    assert "外径" in ask.message
+
+    # Follow-up supplies valid dimensions -> completes planning and passes STEP B-Rep checks
+    done = session.handle("外径 60mm，中心通孔直径 12mm，厚度 8mm")
+    assert done.status == AgentStatus.MODEL_READY, done.message
+    assert done.validation is not None and done.validation.passed
+
+
+def test_mixed_size_and_structural_edit_bypasses_zero_token_shortcut(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    v1_plan = {
+        "action": "submit_model",
+        "part": "bracket_block",
+        "summary": "基础安装块",
+        "params": {"W": 50.0, "D": 40.0, "T": 10.0},
+        "code": "RESULT = scad.make_box_rsolid(P['W'], P['D'], P['T'])\n",
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "bbox_z", "kind": "requirement", "expected": "$T", "tol": 0.2, "unit": "mm"},
+        ],
+    }
+    v2_plan = {
+        "action": "submit_model",
+        "part": "bracket_block",
+        "summary": "加厚并新增 1 个中心通孔的安装块",
+        "params": {"W": 50.0, "D": 40.0, "T": 15.0, "hole_r": 4.0},
+        "code": (
+            "b = scad.make_box_rsolid(P['W'], P['D'], P['T'])\n"
+            "h = scad.make_cylinder_rsolid(P['hole_r'], P['T'] + 2, bottom_face_center=(0, 0, -1))\n"
+            "RESULT = scad.cut_rsolid(b, h)\n"
+        ),
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "bbox_z", "kind": "requirement", "expected": "$T", "tol": 0.2, "unit": "mm"},
+            {"id": "through_hole_count", "kind": "geometry", "expected": 1},
+        ],
+    }
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [{"updates": {"part_type": {"value": "bracket_block", "status": "confirmed"}}, "questions": [], "ready_to_plan": True}],
+            "plan": [v1_plan, v2_plan],
+        }
+    )
+    session = AgentSession(settings=settings, llm=llm)
+    r1 = session.handle("做一个 50x40x10 的安装块")
+    assert r1.status == AgentStatus.MODEL_READY, r1.message
+
+    # Mixed edit ("厚度改成 15 并增加 1 个直径 8 的通孔") must NOT take pure apply_params shortcut
+    r2 = session.handle("把厚度改成 15mm 并增加一个直径 8mm 的通孔")
+    assert r2.status == AgentStatus.MODEL_READY, r2.message
+    assert r2.plan is not None and "hole_r" in r2.plan.params
+    assert r2.validation is not None and r2.validation.passed
+    m2 = json.loads((session.session_dir / f"v{r2.version}" / "metrics.json").read_text(encoding="utf-8"))
+    assert m2["brep_features"]["through_hole_count"] == 1
+
+
+def test_standalone_notebook_model_py_rebuild_and_brep_hole_checks(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from cadagent.sca_workspace import write_workspace_file
+
+    block_nb = """# /// script
+# [tool.simplecadapi]
+# id = "holed_plate"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _():
+    T = 12.0
+    return (T,)
+@app.cell
+def _(scad, T):
+    b = scad.make_box_rsolid(60.0, 40.0, T)
+    thru = scad.make_cylinder_rsolid(5.0, T + 2.0, bottom_face_center=(-15.0, 0.0, -1.0))
+    blind = scad.make_cylinder_rsolid(3.0, 6.0, bottom_face_center=(15.0, 0.0, 6.0))
+    s = scad.cut_rsolid(scad.cut_rsolid(b, thru), blind)
+    part = scad.set_body_appearance_rpart(scad.make_part_rpart("holed_plate", s, name="多孔板"), color=(0.3, 0.5, 0.7), name="多孔板")
+    return (part,)
+"""
+    pin_nb = """# /// script
+# [tool.simplecadapi]
+# id = "guide_pin"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(4.5, 16.0, bottom_face_center=(-15.0, 0.0, 0.0))
+    part = scad.set_body_appearance_rpart(scad.make_part_rpart("guide_pin", sol, name="定位销"), color=(0.9, 0.4, 0.1), name="定位销")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "plate_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p1 = scad.use("holed_plate.py")
+    p2 = scad.use("guide_pin.py")
+    return p1, p2
+@app.cell
+def _(scad, p1, p2):
+    asm = scad.make_assembly_rassembly("plate_asm", name="孔板配合总成")
+    asm = scad.add_component_rassembly(asm, p1, "plate", scad.identity_placement_rplacement(), name="多孔板")
+    asm = scad.add_component_rassembly(asm, p2, "pin", scad.identity_placement_rplacement(), name="定位销")
+    return (asm,)
+"""
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+
+    class WsLLM(LLMClient):
+        def __init__(self):
+            self.step = 0
+
+        def complete(self, messages, *, task, context=None, temperature=0.2):
+            if task == "clarify":
+                return LLMResult(
+                    text=json.dumps(
+                        {"updates": {"part_type": {"value": "plate_asm", "status": "confirmed"}}, "questions": [], "ready_to_plan": True},
+                        ensure_ascii=False,
+                    ),
+                    model="ws-mock",
+                    usage={"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                    latency_ms=1,
+                )
+            self.step += 1
+            return LLMResult(
+                text=json.dumps(
+                    {
+                        "action": "submit_workspace",
+                        "entry": "product.py",
+                        "part": "plate_asm",
+                        "summary": "通孔+盲孔+定位销装配测试",
+                        "params": {"T": 12.0},
+                        "checks": [
+                            {"id": "solid_valid", "kind": "geometry", "expected": True},
+                            {"id": "part_count", "kind": "geometry", "expected": 2},
+                            {"id": "interference_free", "kind": "geometry", "expected": True},
+                            {"id": "through_hole_count", "kind": "geometry", "expected": 1},
+                            {"id": "blind_hole_count", "kind": "geometry", "expected": 1},
+                            {"id": "cyl_diameter:10.0", "kind": "requirement", "expected": 10.0, "tol": 0.2, "unit": "mm"},
+                            {"id": "part_bbox_z:plate", "kind": "requirement", "expected": 12.0, "tol": 0.2, "unit": "mm"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                model="ws-mock",
+                usage={"prompt_tokens": 120, "completion_tokens": 60, "total_tokens": 180},
+                latency_ms=2,
+            )
+
+    session = AgentSession(settings=settings, llm=WsLLM())
+    ws_dir = session.session_dir / "workspace"
+    write_workspace_file(ws_dir, "holed_plate.py", block_nb)
+    write_workspace_file(ws_dir, "guide_pin.py", pin_nb)
+    write_workspace_file(ws_dir, "product.py", asm_nb)
+
+    resp = session.handle("做一个带 10mm 通孔、6mm 盲孔和定位销的多孔板装配体")
+    assert resp.status == AgentStatus.MODEL_READY, resp.message
+    assert resp.validation is not None and resp.validation.passed
+
+    v1_dir = session.session_dir / f"v{resp.version}"
+    assert (v1_dir / "workspace" / "product.py").is_file()
+    model_code = (v1_dir / "model.py").read_text(encoding="utf-8")
+    assert 'workspace_dir=\'workspace\'' in model_code or 'workspace_dir="workspace"' in model_code
+
+    # Copy v1 package to an isolated folder outside runs/ and delete original workspace to prove standalone rebuild
+    standalone = tmp_path / "delivered_pkg"
+    shutil.copytree(v1_dir / "workspace", standalone / "workspace")
+    shutil.copy2(v1_dir / "model.py", standalone / "model.py")
+    shutil.rmtree(ws_dir)
+
+    proc = subprocess.run(
+        [sys.executable, "-s", "model.py"],
+        cwd=standalone,
+        env={**dict(os.environ), "PYTHONPATH": str(PROJECT_ROOT)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (standalone / "model.step").stat().st_size > 0
+    standalone_metrics = json.loads((standalone / "metrics.json").read_text(encoding="utf-8"))
+    assert standalone_metrics["brep_features"]["through_hole_count"] == 1
+    assert standalone_metrics["brep_features"]["blind_hole_count"] == 1
+
+    # Verify meta.json records sca_invocation & accumulated token usage
+    meta = json.loads((session.session_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["sca_invocation"]["mode"] == "marimo_workspace"
+    assert meta["sca_invocation"]["entry"] == "product.py"
+    assert meta["token_usage"]["total_tokens"] == 250
+
+
+def test_multimodal_image_chat_endpoint_and_swapped_image_changes_geometry(tmp_path):
+    import base64
+
+    # Two distinct valid 1x1 PNG payloads
+    png_a = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    png_b = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    data_a = "data:image/png;base64," + base64.b64encode(png_a).decode("ascii")
+    data_b = "data:image/png;base64," + base64.b64encode(png_b).decode("ascii")
+
+    class MultimodalScriptedLLM(LLMClient):
+        def complete(self, messages, *, task, context=None, temperature=0.2):
+            if task == "clarify":
+                return LLMResult(
+                    text=json.dumps(
+                        {"updates": {"part_type": {"value": "mount_plate", "status": "confirmed"}}, "questions": [], "ready_to_plan": True},
+                        ensure_ascii=False,
+                    ),
+                    model="mm-mock",
+                    usage={"prompt_tokens": 40, "completion_tokens": 15, "total_tokens": 55},
+                    latency_ms=1,
+                )
+            ref = (context or {}).get("reference_images") or {}
+            hole_cnt = int((ref.get("proportions") or {}).get("hole_count", 2))
+            if hole_cnt == 4:
+                code = (
+                    "s = scad.make_box_rsolid(80.0, 60.0, 10.0)\n"
+                    "for cx, cy in [(-25,-18),(25,-18),(-25,18),(25,18)]:\n"
+                    "    s = scad.cut_rsolid(s, scad.make_cylinder_rsolid(4.0, 12.0, bottom_face_center=(cx, cy, -1.0)))\n"
+                    "RESULT = s\n"
+                )
+            else:
+                code = (
+                    "s = scad.make_box_rsolid(80.0, 60.0, 10.0)\n"
+                    "for cx in (-22, 22):\n"
+                    "    s = scad.cut_rsolid(s, scad.make_cylinder_rsolid(4.0, 12.0, bottom_face_center=(cx, 0.0, -1.0)))\n"
+                    "RESULT = s\n"
+                )
+            return LLMResult(
+                text=json.dumps(
+                    {
+                        "action": "submit_model",
+                        "part": "mount_plate",
+                        "summary": f"{hole_cnt} 孔参考图安装板",
+                        "params": {"L": 80.0, "W": 60.0, "T": 10.0},
+                        "code": code,
+                        "checks": [
+                            {"id": "solid_valid", "kind": "geometry", "expected": True},
+                            {"id": "through_hole_count", "kind": "geometry", "expected": hole_cnt},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                model="mm-mock",
+                usage={"prompt_tokens": 90, "completion_tokens": 45, "total_tokens": 135},
+                latency_ms=2,
+            )
+
+    def fake_extractor(_settings, img_paths, _text):
+        raw = img_paths[0].read_bytes()
+        cnt = 4 if raw == png_b else 2
+        return {
+            "enabled": True,
+            "shape_family": "mount_plate",
+            "visual_features": [f"平板带 {cnt} 个对称安装通孔"],
+            "proportions": {"hole_count": cnt},
+            "color_palette": ["银灰"],
+            "modeling_brief": f"请生成 80x60x10mm 安装板，按图片开 {cnt} 个通孔",
+            "model": "vlm-mock",
+            "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            "latency_ms": 3,
+        }
+
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    try:
+        session = server.SESSIONS[sid]
+        session.set_llm(Settings(provider="deepseek", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT), llm=MultimodalScriptedLLM())
+        session._image_extractor = fake_extractor
+
+        # Same text prompt + image A -> 2 holes
+        r1 = client.post(
+            f"/api/session/{sid}/chat",
+            json={"message": "按参考图做一个安装板", "images": [{"name": "two_holes.png", "data_url": data_a}]},
+        )
+        assert r1.status_code == 200, r1.text
+        s1 = r1.json()
+        assert s1["status"] == "model_ready"
+        m1 = json.loads((session.session_dir / f"v{s1['version']}" / "metrics.json").read_text(encoding="utf-8"))
+        assert m1["brep_features"]["through_hole_count"] == 2
+        assert any(t["action"] == "vision_extract" and t["ok"] for t in s1["trace"])
+
+        # Same prompt concept + swapped image B -> 4 holes
+        r2 = client.post(
+            f"/api/session/{sid}/chat",
+            json={"message": "按参考图重新做一个安装板", "images": [{"name": "four_holes.png", "data_url": data_b}]},
+        )
+        assert r2.status_code == 200, r2.text
+        s2 = r2.json()
+        assert s2["status"] == "model_ready"
+        m2 = json.loads((session.session_dir / f"v{s2['version']}" / "metrics.json").read_text(encoding="utf-8"))
+        assert m2["brep_features"]["through_hole_count"] == 4
+        assert len(list((session.session_dir / "inputs").glob("*.png"))) >= 2
+    finally:
+        server.SESSIONS.pop(sid, None)
+
+
+def test_infra_mode_toggle_and_verify_deliverables_script(tmp_path, monkeypatch):
+    from cadagent.compiler import compile_plan
+    from cadagent.sca_docs import is_baseline_infra, load_all_teacher_skills, load_teacher_skill_batch
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+    from scripts.verify_deliverables import audit_session_dir
+
+    # Optimized skill routing must stay substantially smaller than unrouted full-skill baseline
+    full_skills = load_all_teacher_skills(max_chars=18000)
+    routed_skills = load_teacher_skill_batch("做一个四连杆机构装配体", task="plan")
+    assert len(full_skills) > len(routed_skills)
+
+    ws_dir = tmp_path / "ws"
+    write_workspace_file(
+        ws_dir,
+        "product.py",
+        "# /// script\n# [tool.simplecadapi]\n# id = \"demo\"\n# ///\nimport marimo\napp = marimo.App()\n",
+    )
+    plan = ModelPlan.model_validate(
+        {
+            "part": "demo",
+            "summary": "demo",
+            "params": {"W": 20.0},
+            "features": [{"id": "nb", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws_dir)}}],
+            "checks": [],
+        }
+    )
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "baseline")
+    assert is_baseline_infra() is True
+    c_base = compile_plan(plan, tmp_path / "v_base")
+    assert "cache=False" in c_base.code
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "optimized")
+    assert is_baseline_infra() is False
+    c_opt = compile_plan(plan, tmp_path / "v_opt")
+    assert "cache=True" in c_opt.code
+
+    # Deliverable audit smoke check against a real MockLLM session
+    s = AgentSession(settings=Settings(provider="mock", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT))
+    resp = s.handle("做个正常大小的手机支架")
+    assert resp.status == AgentStatus.MODEL_READY
+    audit = audit_session_dir(s.session_dir)
+    assert audit["ok"] is True
+    assert audit["standalone_rebuild_ok"] is True
+    assert audit["vol_diff_pct"] <= 0.5
+
+
+def test_motion_track_analytic_chain_links(tmp_path):
+    import math
+    import numpy as np
+    from cadagent.motion import bake_motion_sequence
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+
+    gear_nb = """# /// script
+# [tool.simplecadapi]
+# id = "gear"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(radius=30.0, height=4.0, bottom_face_center=(0.0, -2.0, 0.0), axis=(0.0, 1.0, 0.0))
+    part = scad.make_part_rpart("gear", sol, name="链轮")
+    return (part,)
+"""
+    link_nb = """# /// script
+# [tool.simplecadapi]
+# id = "chain_link"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(8.0, 6.0, 4.0, bottom_face_center=(0.0, 0.0, -2.0))
+    part = scad.make_part_rpart("chain_link", sol, name="链节")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "track_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return math, scad
+@app.cell
+def _():
+    crank_angle = 0.0
+    return (crank_angle,)
+@app.cell
+def _(scad):
+    gear = scad.use("gear.py")
+    link = scad.use("chain_link.py")
+    return gear, link
+@app.cell
+def _(math, scad, crank_angle, gear, link):
+    th = math.radians(crank_angle)
+    R = 32.0
+    N = 16
+    L = 2.0 * math.pi * R
+    ds = R * th
+    c, s = math.cos(th), math.sin(th)
+    g_pl = scad.make_placement_rplacement(origin=(0.0, 0.0, 0.0), x_axis=(c, 0.0, -s), y_axis=(0.0, 1.0, 0.0))
+    asm = scad.make_assembly_rassembly("track_asm", name="链条同步测试")
+    asm = scad.add_component_rassembly(asm, gear, "gear", g_pl, name="链轮")
+    for k in range(N):
+        sk = (k * (L / N) + ds) % L
+        phi = 0.5 * math.pi - sk / R
+        px, pz = R * math.cos(phi), R * math.sin(phi)
+        tx, tz = math.sin(phi), -math.cos(phi)
+        l_pl = scad.make_placement_rplacement(origin=(px, 0.0, pz), x_axis=(tx, 0.0, tz), y_axis=(0.0, 1.0, 0.0))
+        asm = scad.add_component_rassembly(asm, link, f"chain_link_{k}", l_pl, name=f"链节 {k+1}")
+    return (asm,)
+"""
+    sdir = tmp_path / "sess"
+    ws = sdir / "workspace"
+    v1 = sdir / "v1"
+    v1.mkdir(parents=True)
+    write_workspace_file(ws, "gear.py", gear_nb)
+    write_workspace_file(ws, "chain_link.py", link_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    plan = ModelPlan.model_validate(
+        {
+            "part": "track_asm",
+            "summary": "链条同步测试",
+            "params": {"crank_angle": 0.0},
+            "features": [{"id": "sca_notebook", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws)}}],
+            "checks": [],
+        }
+    )
+    seq = bake_motion_sequence(plan, sdir, v1, param="crank_angle", start=0.0, end=360.0, steps=18)
+    assert seq["format"] == "rigid_v3"
+    assert seq["analytic_all"] is True
+    assert seq["tracks"]["chain_link"]["count"] == 16
+    assert seq["analytic"]["chain_link_0"]["type"] == "track"
+
+    # Evaluate link 0 at continuous crank_angle = 517.3 deg
+    q = 517.3
+    d0 = seq["analytic"]["chain_link_0"]
+    tr = seq["tracks"][d0["track_id"]]
+    n_tr = tr["count"]
+    u = (d0["index"] + d0["rate"] * (q - d0["q0"])) % n_tr
+    i0 = int(math.floor(u)) % n_tr
+    frac = u - math.floor(u)
+    p0 = np.array(tr["origins"][i0])
+    p1 = np.array(tr["origins"][(i0 + 1) % n_tr])
+    approx_pt = (1.0 - frac) * p0 + frac * p1
+    phi_exp = 0.5 * math.pi - math.radians(q)
+    exp_pt = np.array([32.0 * math.cos(phi_exp), 0.0, 32.0 * math.sin(phi_exp)])
+    assert np.linalg.norm(approx_pt - exp_pt) < 0.7
+
+
+def test_motion_four_bar_dense_catmull_rom_no_pin_drift(tmp_path):
+    import math
+    import numpy as np
+    from cadagent.motion import bake_motion_sequence
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+
+    bar_nb = """# /// script
+# [tool.simplecadapi]
+# id = "bar"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(20.0, 8.0, 6.0, bottom_face_center=(10.0, 0.0, -3.0))
+    part = scad.make_part_rpart("bar", sol, name="连杆")
+    return (part,)
+"""
+    pin_nb = """# /// script
+# [tool.simplecadapi]
+# id = "pin"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(radius=3.0, height=12.0, bottom_face_center=(0.0, 0.0, -6.0))
+    part = scad.make_part_rpart("pin", sol, name="销轴")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "four_bar_mini"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return math, scad
+@app.cell
+def _():
+    crank_angle = 0.0
+    return (crank_angle,)
+@app.cell
+def _(scad):
+    bar = scad.use("bar.py")
+    pin = scad.use("pin.py")
+    return bar, pin
+@app.cell
+def _(math, scad, crank_angle, bar, pin):
+    ground_len, crank_len, coupler_len, rocker_len = 120.0, 40.0, 100.0, 80.0
+    th2 = math.radians(crank_angle)
+    ax, ay = crank_len * math.cos(th2), crank_len * math.sin(th2)
+    dx, dy = ground_len - ax, -ay
+    dist = math.hypot(dx, dy)
+    alpha = math.atan2(dy, dx)
+    cos_b = max(-1.0, min(1.0, (coupler_len ** 2 + dist ** 2 - rocker_len ** 2) / (2.0 * coupler_len * dist)))
+    th3 = alpha + math.acos(cos_b)
+    bx, by = ax + coupler_len * math.cos(th3), ay + coupler_len * math.sin(th3)
+    th4 = math.atan2(by, bx - ground_len)
+
+    def _pl(origin, ang):
+        return scad.make_placement_rplacement(origin=origin, x_axis=(math.cos(ang), math.sin(ang), 0.0), y_axis=(-math.sin(ang), math.cos(ang), 0.0))
+
+    asm = scad.make_assembly_rassembly("four_bar_mini", name="四连杆")
+    asm = scad.add_component_rassembly(asm, bar, "crank", _pl((0.0, 0.0, 0.0), th2), name="曲柄")
+    asm = scad.add_component_rassembly(asm, bar, "coupler", _pl((ax, ay, 8.0), th3), name="连杆")
+    asm = scad.add_component_rassembly(asm, bar, "rocker", _pl((ground_len, 0.0, 0.0), th4), name="摇杆")
+    asm = scad.add_component_rassembly(asm, pin, "pin_a", scad.make_placement_rplacement(origin=(ax, ay, 0.0)), name="销轴A")
+    asm = scad.add_component_rassembly(asm, pin, "pin_b", scad.make_placement_rplacement(origin=(bx, by, 0.0)), name="销轴B")
+    return (asm,)
+"""
+    sdir = tmp_path / "sess"
+    ws = sdir / "workspace"
+    v1 = sdir / "v1"
+    v1.mkdir(parents=True)
+    write_workspace_file(ws, "bar.py", bar_nb)
+    write_workspace_file(ws, "pin.py", pin_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    plan = ModelPlan.model_validate(
+        {
+            "part": "four_bar_mini",
+            "summary": "四连杆",
+            "params": {"crank_angle": 0.0},
+            "features": [{"id": "sca_notebook", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws)}}],
+            "checks": [],
+        }
+    )
+    seq = bake_motion_sequence(plan, sdir, v1, param="crank_angle", start=0.0, end=360.0, steps=72)
+    assert seq["analytic_all"] is False
+    frames = seq["frames"]
+    assert len(frames) == 72
+
+    def cr_xy(p0, p1, p2, p3, t=0.5):
+        t2, t3 = t * t, t * t * t
+        return 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+
+    # Check pin_a vs coupler origin XY drift AND pin_b vs true analytical B across all mid-frames
+    max_drift = 0.0
+    n = len(frames)
+    for i in range(n):
+        ip = (i - 1 + n) % n
+        i1 = (i + 1) % n
+        i2 = (i + 2) % n
+        pa_mid = cr_xy(
+            np.array(frames[ip]["origins"]["pin_a"][:2]),
+            np.array(frames[i]["origins"]["pin_a"][:2]),
+            np.array(frames[i1]["origins"]["pin_a"][:2]),
+            np.array(frames[i2]["origins"]["pin_a"][:2]),
+        )
+        cp_mid = cr_xy(
+            np.array(frames[ip]["origins"]["coupler"][:2]),
+            np.array(frames[i]["origins"]["coupler"][:2]),
+            np.array(frames[i1]["origins"]["coupler"][:2]),
+            np.array(frames[i2]["origins"]["coupler"][:2]),
+        )
+        max_drift = max(max_drift, float(np.linalg.norm(pa_mid - cp_mid)))
+
+        pb_mid = cr_xy(
+            np.array(frames[ip]["origins"]["pin_b"][:2]),
+            np.array(frames[i]["origins"]["pin_b"][:2]),
+            np.array(frames[i1]["origins"]["pin_b"][:2]),
+            np.array(frames[i2]["origins"]["pin_b"][:2]),
+        )
+        q_mid = frames[i]["value"] + 2.5
+        th2 = math.radians(q_mid)
+        ax, ay = 40.0 * math.cos(th2), 40.0 * math.sin(th2)
+        dx, dy = 120.0 - ax, -ay
+        dist = math.hypot(dx, dy)
+        cos_b = max(-1.0, min(1.0, (100.0 ** 2 + dist ** 2 - 80.0 ** 2) / (2.0 * 100.0 * dist)))
+        th3 = math.atan2(dy, dx) + math.acos(cos_b)
+        b_exact = np.array([ax + 100.0 * math.cos(th3), ay + 100.0 * math.sin(th3)])
+        max_drift = max(max_drift, float(np.linalg.norm(pb_mid - b_exact)))
+
+    assert max_drift < 0.02, f"mid-frame pin drift too large: {max_drift:.4f} mm"
+
+
+def test_design_playbooks_match_casual_prompts_and_inject(tmp_path, monkeypatch):
+    from cadagent.design_playbooks import match_design_playbook
+
+    for prompt, expected_id in [
+        ("生成一个山地自行车模型，有链条齿轮传动功能", "bicycle"),
+        ("做一个四连杆", "four_bar"),
+        ("做一个手机支架", "phone_stand"),
+        ("做一个机械臂", "robot_arm"),
+        ("做一个无线鼠标", "mouse"),
+    ]:
+        pid, body = match_design_playbook(prompt)
+        assert pid == expected_id
+        assert len(body) > 80
+
+    # MockLLM must NOT inject SCA playbooks; baseline infra also skips playbook injection
+    s_mock = AgentSession(settings=Settings(provider="mock", runs_dir=tmp_path / "r1", project_root=PROJECT_ROOT))
+    assert "自动领域工程设计蓝图" not in s_mock._messages("plan", "做一个手机支架")[0]["content"]
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "optimized")
+    s_live = AgentSession(
+        settings=Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test", runs_dir=tmp_path / "r2", project_root=PROJECT_ROOT)
+    )
+    sys_msg = s_live._messages("plan", "做一个山地自行车")[0]["content"]
+    assert "自动领域工程设计蓝图（bicycle" in sys_msg
+    assert "chain_link.py" in sys_msg
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "baseline")
+    sys_base = s_live._messages("plan", "做一个山地自行车")[0]["content"]
+    assert "自动领域工程设计蓝图" not in sys_base
+
+
+def test_agents_harness_recovers_from_length_behavior_error(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from cadagent.agents_harness import run_openai_agents_harness
+
+    class FakeModelBehaviorError(Exception):
+        pass
+
+    class FakeMaxTurnsExceeded(Exception):
+        pass
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            pass
+
+        async def close(self):
+            return None
+
+    attempts = {"count": 0}
+    prompts_seen = []
+
+    class FakeRunner:
+        @staticmethod
+        def run_streamed(agent, *, input, max_turns=48):
+            prompts_seen.append(input)
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise FakeModelBehaviorError(
+                    "Chat Completions stream terminated with finish_reason='length' but produced no assistant text, tool call, or refusal."
+                )
+
+            class _Res:
+                final_output = '{"part": "recovered_part", "summary": "ok", "params": {"W": 20.0}, "code": "RESULT = scad.make_box_rsolid(P[\'W\'], 10.0, 5.0)", "checks": []}'
+                context_wrapper = SimpleNamespace(usage=SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15, requests=1))
+                raw_responses = []
+
+                async def stream_events(self):
+                    if False:
+                        yield None
+
+            return _Res()
+
+    fake_agents = ModuleType("agents")
+    fake_agents.Agent = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.ModelSettings = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.OpenAIChatCompletionsModel = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.RawResponsesStreamEvent = type("RawResponsesStreamEvent", (), {})
+    fake_agents.Runner = FakeRunner
+    fake_agents.ToolsToFinalOutputResult = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.function_tool = lambda fn: fn
+    fake_agents.set_tracing_disabled = lambda flag: None
+
+    fake_exc = ModuleType("agents.exceptions")
+    fake_exc.MaxTurnsExceeded = FakeMaxTurnsExceeded
+    fake_exc.ModelBehaviorError = FakeModelBehaviorError
+
+    fake_openai = ModuleType("openai")
+    fake_openai.AsyncOpenAI = FakeAsyncOpenAI
+
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+    monkeypatch.setitem(sys.modules, "agents.exceptions", fake_exc)
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    traces = []
+    settings = Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT)
+    plan = run_openai_agents_harness(
+        settings=settings,
+        system_instructions="sys",
+        user_prompt="做一个山地自行车",
+        workspace_dir=tmp_path / "ws",
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        on_trace=traces.append,
+    )
+    assert attempts["count"] == 2
+    assert plan["part"] == "recovered_part"
+    assert any(t["action"] == "length_retry" for t in traces)
+    assert "续接执行指令" in prompts_seen[1]
+
+
+def test_diagnostic_hints_cover_std_gear_and_forbidden_import():
+    from cadagent.harness import _diagnostic_hint_from_stderr
+
+    gear_hint = _diagnostic_hint_from_stderr("AttributeError: module 'simplecadapi' has no attribute 'make_spur_gear_rsolid'")
+    assert "scad.std.gear.make_spur_gear_rsolid" in gear_hint
+
+    imp_hint = _diagnostic_hint_from_stderr("source rejected: forbidden import: time")
+    assert "禁止导入" in imp_hint
+
+
+def test_check_notebook_interference_safe_survives_hung_worker(tmp_path, monkeypatch):
+    import subprocess
+    from cadagent import sca_workspace
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "product.py").write_text("# dummy", encoding="utf-8")
+
+    def _fake_hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd=["python"],
+            timeout=6.0,
+            output=(
+                b'random stdout\n'
+                b'__INTER_PAIR__:{"a":"crankset","b":"cog","a_name":"c","b_name":"g","volume_mm3":12.5,"ratio":0.03,"severe":true}\n'
+            ),
+        )
+
+    monkeypatch.setattr(sca_workspace.subprocess, "run", _fake_hang)
+    hits = sca_workspace.check_notebook_interference_safe(ws, "product.py", time_budget_s=2.0)
+    assert len(hits) == 1
+    assert hits[0]["a"] == "crankset"
+    assert hits[0]["b"] == "cog"
+    assert hits[0]["severe"] is True
+
+
+def test_agents_harness_blocks_scratch_file_and_part_collapse(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from cadagent import agents_harness
+    from cadagent.sca_workspace import (
+        count_part_families,
+        is_scratch_notebook_name,
+        select_best_workspace_entry,
+        write_workspace_file,
+    )
+
+    assert is_scratch_notebook_name("q2.py") is True
+    assert is_scratch_notebook_name("t_a.py") is True
+    assert is_scratch_notebook_name("p1.py") is True
+    assert is_scratch_notebook_name("product.py") is False
+    assert count_part_families(["frame", "fork", "chain_link_0", "chain_link_1", "chain_link_2"]) == 3
+
+    ws = tmp_path / "ws"
+    box_nb = """# /// script
+# [tool.simplecadapi]
+# id = "part_box"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    part = scad.make_part_rpart("part_box", scad.make_box_rsolid(10.0, 10.0, 10.0), name="块")
+    return (part,)
+"""
+    asm_small = """# /// script
+# [tool.simplecadapi]
+# id = "small_main"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    b = scad.use("part_box.py")
+    asm = scad.make_assembly_rassembly("small_main", name="精简版")
+    asm = scad.add_component_rassembly(asm, b, "fork", scad.identity_placement_rplacement(), name="前叉")
+    asm = scad.add_component_rassembly(asm, b, "wheel_f", scad.make_placement_rplacement(origin=(25.0, 0.0, 0.0)), name="前轮")
+    return (asm,)
+"""
+    write_workspace_file(ws, "part_box.py", box_nb)
+    write_workspace_file(ws, "product.py", asm_small)
+    write_workspace_file(ws, "small_main.py", asm_small)
+    write_workspace_file(ws, "q2.py", asm_small)
+
+    assert select_best_workspace_entry(ws, [("q2.py", "Assembly", 2)], preferred_entry="product.py") == "product.py"
+
+    class FakeModelBehaviorError(Exception):
+        pass
+
+    class FakeMaxTurnsExceeded(Exception):
+        pass
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            pass
+
+        async def close(self):
+            return None
+
+    tool_feedback = {}
+
+    class FakeRunner:
+        @staticmethod
+        def run_streamed(agent, *, input, max_turns=24):
+            tools_by_name = {fn.__name__: fn for fn in agent.tools}
+            tool_feedback["scratch"] = tools_by_name["submit_workspace"](
+                entry="q2.py", part="q2", summary="temp"
+            )
+            tool_feedback["collapse"] = tools_by_name["submit_workspace"](
+                entry="small_main.py", part="small_main", summary="collapsed"
+            )
+            raise FakeMaxTurnsExceeded("max turns")
+
+    fake_agents = ModuleType("agents")
+    fake_agents.Agent = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.ModelSettings = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.OpenAIChatCompletionsModel = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.RawResponsesStreamEvent = type("RawResponsesStreamEvent", (), {})
+    fake_agents.Runner = FakeRunner
+    fake_agents.ToolsToFinalOutputResult = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.function_tool = lambda fn: fn
+    fake_agents.set_tracing_disabled = lambda flag: None
+
+    fake_exc = ModuleType("agents.exceptions")
+    fake_exc.MaxTurnsExceeded = FakeMaxTurnsExceeded
+    fake_exc.ModelBehaviorError = FakeModelBehaviorError
+
+    fake_openai = ModuleType("openai")
+    fake_openai.AsyncOpenAI = FakeAsyncOpenAI
+
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+    monkeypatch.setitem(sys.modules, "agents.exceptions", fake_exc)
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    settings = Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT)
+    recovered = agents_harness.run_openai_agents_harness(
+        settings=settings,
+        system_instructions="sys",
+        user_prompt="修复自行车",
+        workspace_dir=ws,
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        preferred_entry="product.py",
+        min_part_families=5,
+    )
+    assert "临时调试" in tool_feedback["scratch"]
+    assert "大幅删减了核心结构" in tool_feedback["collapse"]
+    assert recovered["features"][0]["args"]["entry"] == "product.py"
+
+
+def test_ui_preferences_persist_in_local_config_and_endpoints(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "api_cfg.json"
+    monkeypatch.setenv("CADAGENT_API_CONFIG_FILE", str(cfg_file))
+    from fastapi.testclient import TestClient
+    from cadagent import server as srv
+    from cadagent.config import load_settings
+
+    old_settings = srv.ACTIVE_SETTINGS
+    try:
+        srv.ACTIVE_SETTINGS = Settings(
+            provider="mock",
+            model="mock",
+            runs_dir=tmp_path / "runs",
+            project_root=PROJECT_ROOT,
+        )
+        client = TestClient(srv.app)
+        res = client.post(
+            "/api/ui/preferences",
+            json={"theme": "obsidian", "grid": "on", "wireframe": True},
+        )
+        assert res.status_code == 200
+        assert res.json()["ui"] == {"theme": "obsidian", "grid": "on", "wireframe": True}
+
+        saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert saved["ui"] == {"theme": "obsidian", "grid": "on", "wireframe": True}
+
+        reloaded = load_settings()
+        assert reloaded.ui_preferences == {"theme": "obsidian", "grid": "on", "wireframe": True}
+
+        cfg_res = client.get("/api/config")
+        assert cfg_res.status_code == 200
+        assert cfg_res.json()["ui"] == {"theme": "obsidian", "grid": "on", "wireframe": True}
+    finally:
+        srv.ACTIVE_SETTINGS = old_settings
+
+
+def test_runs_stats_cleanup_and_enriched_history_with_chat_json(tmp_path):
+    from fastapi.testclient import TestClient
+    from cadagent import server as srv
+
+    runs_dir = tmp_path / "runs"
+    empty_dir = runs_dir / "s_20261227_010101_aaaaaa"
+    empty_dir.mkdir(parents=True)
+    (empty_dir / "conversation.jsonl").write_text("", encoding="utf-8")
+
+    real_dir = runs_dir / "s_20261227_020202_bbbbbb"
+    (real_dir / "v1").mkdir(parents=True)
+    (real_dir / "v1" / "model.step").write_text("STEP", encoding="utf-8")
+    (real_dir / "v1" / "viewport.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    (real_dir / "live" / "parts").mkdir(parents=True)
+    (real_dir / "live" / "parts" / "dup.stl").write_bytes(b"0" * 4096)
+    (real_dir / "probes_v1").mkdir(parents=True)
+    (real_dir / "probes_v1" / "p.stl").write_bytes(b"0" * 2048)
+    (real_dir / "workspace" / "__marimo__").mkdir(parents=True)
+    (real_dir / "workspace" / "__marimo__" / "cache.json").write_text("{}", encoding="utf-8")
+    (real_dir / "workspace" / "product.py").write_text("# keep me\n", encoding="utf-8")
+    (real_dir / "chat.json").write_text(
+        json.dumps(
+            {
+                "schema": "cadagent-chat-v1",
+                "id": real_dir.name,
+                "part": "bicycle",
+                "version": 1,
+                "llm_model": "deepseek-chat",
+                "messages": [
+                    {"role": "user", "text": "做一辆自行车", "error": False, "time": 1735265700000},
+                    {"role": "agent", "text": "模型已生成并通过校验（v1）。", "error": False, "time": 1735265760000},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    old_settings = srv.ACTIVE_SETTINGS
+    try:
+        srv.ACTIVE_SETTINGS = Settings(
+            provider="mock",
+            model="mock",
+            runs_dir=runs_dir,
+            project_root=PROJECT_ROOT,
+        )
+        client = TestClient(srv.app)
+
+        hist = client.get("/api/history/runs")
+        assert hist.status_code == 200
+        items = hist.json()["runs"]
+        assert len(items) == 1
+        assert items[0]["id"] == real_dir.name
+        assert items[0]["part"] == "bicycle"
+        assert items[0]["llm_model"] == "deepseek-chat"
+        assert items[0]["thumbnail_url"] == f"/api/history/runs/{real_dir.name}/thumbnail"
+
+        stats = client.get("/api/runs/stats").json()
+        assert stats["empty_dir_count"] == 1
+        assert stats["cache_dir_count"] == 3
+
+        clean = client.post("/api/runs/cleanup").json()
+        assert clean["removed_empty_dirs"] == 1
+        assert clean["removed_cache_dirs"] == 3
+        assert not empty_dir.exists()
+        assert not (real_dir / "live").exists()
+        assert not (real_dir / "probes_v1").exists()
+        assert not (real_dir / "workspace" / "__marimo__").exists()
+        assert (real_dir / "v1" / "model.step").is_file()
+        assert (real_dir / "workspace" / "product.py").is_file()
+        assert (real_dir / "chat.json").is_file()
+    finally:
+        srv.ACTIVE_SETTINGS = old_settings
+
+
+def test_desktop_console_python_executable_and_windowless_import(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from pathlib import Path
+    from cadagent.config import console_python_executable
+
+    fake_dir = tmp_path / "Scripts"
+    fake_dir.mkdir()
+    py_exe = fake_dir / "python.exe"
+    pyw_exe = fake_dir / "pythonw.exe"
+    py_exe.write_bytes(b"")
+    pyw_exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(pyw_exe))
+    assert console_python_executable() == str(py_exe)
+
+    # Simulate windowless pythonw.exe startup where stdout/stderr are None and import marimo via server.
+    if sys.platform == "win32":
+        real_pyw = Path(PROJECT_ROOT) / ".venv" / "Scripts" / "pythonw.exe"
+        if real_pyw.is_file():
+            flag_file = tmp_path / "windowless_ok.txt"
+            code = (
+                "import sys, traceback\n"
+                "from pathlib import Path\n"
+                "sys.stdin = None; sys.__stdin__ = None; sys.stdout = None; sys.stderr = None; sys.__stdout__ = None; sys.__stderr__ = None\n"
+                "try:\n"
+                "    import cadagent.desktop, cadagent.server\n"
+                f"    Path({str(flag_file)!r}).write_text('OK:' + str(sys.stdout.encoding), encoding='utf-8')\n"
+                "except BaseException:\n"
+                f"    Path({str(flag_file)!r}).write_text(traceback.format_exc(), encoding='utf-8')\n"
+            )
+            subprocess.run(
+                [str(real_pyw), "-c", code],
+                cwd=PROJECT_ROOT,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                check=False,
+            )
+            import time
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline and not flag_file.is_file():
+                time.sleep(0.2)
+            assert flag_file.is_file(), "pythonw windowless import test did not write flag"
+            result = flag_file.read_text(encoding="utf-8")
+            assert result.startswith("OK:"), result
+
+
+
+
+
+
 
 
 

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .cadlib import GENERIC_INPUT_MODE, GENERIC_OPS, OPS
+from .sca_docs import is_baseline_infra
 from .schemas import Feature, ModelPlan
 
 
@@ -445,12 +446,35 @@ def _compile_sca_script(plan: ModelPlan, run_dir: Path) -> CompileResult:
     return _write(plan, run_dir, params_json, lines)
 
 
+def _snapshot_workspace(src_ws: Path, dst_ws: Path) -> None:
+    """Copy non-cache workspace files into ``vN/workspace`` so each version is self-contained."""
+    if not src_ws.is_dir():
+        return
+    ignored = {".simplecad", "__pycache__", "__marimo__"}
+    src_root = src_ws.resolve()
+    dst_root = dst_ws.resolve()
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for item in src_root.rglob("*"):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(src_root)
+        if any(part.startswith(".") or part in ignored for part in rel.parts):
+            continue
+        target = dst_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(item.read_bytes())
+
+
 def _compile_sca_notebook(plan: ModelPlan, run_dir: Path) -> CompileResult:
     args = plan.features[0].args
     entry = str(args.get("entry", "")).strip()
     workspace = str(args.get("workspace", "")).strip()
     if not entry or not workspace:
         raise CompileError("sca_notebook feature is missing entry or workspace")
+
+    snapshot_ws = run_dir / "workspace"
+    _snapshot_workspace(Path(workspace), snapshot_ws)
+    ws_arg = "workspace" if (snapshot_ws / entry).is_file() else workspace
 
     params_json = run_dir / "params.json"
     params_json.write_text(json.dumps(plan.params, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -461,7 +485,7 @@ def _compile_sca_notebook(plan: ModelPlan, run_dir: Path) -> CompileResult:
         "",
         "P = " + repr(dict(plan.params)),
         "",
-        f"run_and_export_notebook(workspace_dir={workspace!r}, entry_rel={entry!r}, params=P, out_dir='.', cache=True)",
+        f"run_and_export_notebook(workspace_dir={ws_arg!r}, entry_rel={entry!r}, params=P, out_dir='.', cache={not is_baseline_infra()!r}, caller_file=__file__)",
         "",
     ]
     return _write(plan, run_dir, params_json, lines)

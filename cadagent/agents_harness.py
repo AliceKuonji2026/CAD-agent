@@ -18,12 +18,15 @@ from typing import Any, Callable
 from .config import Settings
 from .harness import _diagnostic_hint_from_stderr, read_full_api_docs, run_probe
 from .llm import parse_json
-from .sca_docs import list_catalog_ops
+from .sca_docs import is_baseline_infra, list_catalog_ops
 from .sca_workspace import (
+    count_part_families,
+    is_scratch_notebook_name,
     list_workspace_files,
     read_workspace_file,
     render_workspace_preview,
     run_workspace_notebook,
+    select_best_workspace_entry,
     write_workspace_file,
 )
 
@@ -83,10 +86,13 @@ def run_openai_agents_harness(
     on_trace: Callable[[dict[str, Any]], None] | None = None,
     on_stage: Callable[[str | None], None] | None = None,
     on_stream: Callable[[str, str], None] | None = None,
+    on_usage: Callable[[dict[str, Any]], None] | None = None,
     visual_review_fn: Callable[[Path, str], dict[str, Any]] | None = None,
     consume_steering_fn: Callable[[], list[str]] | None = None,
     on_live_update: Callable[[dict[str, Any]], None] | None = None,
     live_preview_dir: Path | None = None,
+    preferred_entry: str = "",
+    min_part_families: int = 0,
 ) -> dict[str, Any]:
     """Execute the modeling/repair loop via ``openai-agents`` ``Runner.run_streamed``."""
     from agents import (
@@ -101,17 +107,21 @@ def run_openai_agents_harness(
     )
     from openai import AsyncOpenAI
     try:
-        from agents.exceptions import MaxTurnsExceeded
+        from agents.exceptions import MaxTurnsExceeded, ModelBehaviorError
     except Exception:
         class MaxTurnsExceeded(Exception):
+            pass
+
+        class ModelBehaviorError(Exception):
             pass
 
     set_tracing_disabled(True)
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
     submitted: dict[str, Any] = {}
-    last_good_notebook: list[tuple[str, str]] = []
+    last_good_notebook: list[tuple[str, str, int]] = []
     last_written_files: dict[str, str] = {}
+    entry_families: dict[str, int] = {}
     counters = {"step": 0, "probe": 0, "preview": 0}
 
     def _emit_trace(action: str, detail: str, ok: bool, latency_ms: int, **extra: Any) -> None:
@@ -228,15 +238,18 @@ def run_openai_agents_harness(
             workspace_dir,
             path,
             overrides=overrides,
-            cache=True,
+            cache=not is_baseline_infra(),
             timeout_s=max(timeout_s, 90),
             project_root=project_root,
             live_preview_dir=live_preview_dir,
         )
         ok = nb_res["returncode"] == 0 and nb_res["product_kind"] != "None"
+        summary_nb = nb_res.get("summary") or {}
+        fam_count = count_part_families([str(pt.get("id") or "") for pt in (summary_nb.get("parts") or [])])
         if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
-            if not last_good_notebook or nb_res["product_kind"] == "Assembly" or last_good_notebook[-1][1] != "Assembly":
-                last_good_notebook.append((path, nb_res["product_kind"]))
+            entry_families[path] = fam_count
+            if not is_scratch_notebook_name(path):
+                last_good_notebook.append((path, nb_res["product_kind"], fam_count))
         if on_live_update:
             summary = nb_res.get("summary") or {}
             on_live_update(
@@ -270,7 +283,12 @@ def run_openai_agents_harness(
                 hint += "\n警告：检测到严重实体干涉：" + json.dumps(severe_hits, ensure_ascii=False)
             if dyn_hits:
                 hint += "\n警告：检测到运动行程中发生碰撞干涉：" + json.dumps(dyn_hits, ensure_ascii=False)
-        return json.dumps(nb_res, ensure_ascii=False, indent=2) + hint + _drain_steering_suffix()
+        llm_payload = (
+            {k: v for k, v in nb_res.items() if k not in {"live_parts", "live_preview_updated"}}
+            if not is_baseline_infra()
+            else nb_res
+        )
+        return json.dumps(llm_payload, ensure_ascii=False, indent=2) + hint + _drain_steering_suffix()
 
     @function_tool
     def render_preview(path: str, overrides_json: str = "") -> str:
@@ -297,8 +315,10 @@ def run_openai_agents_harness(
                 vrev = {"enabled": False, "ok": True}
         if prev_res["returncode"] == 0:
             pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
-            if not last_good_notebook or pkind == "Assembly" or last_good_notebook[-1][1] != "Assembly":
-                last_good_notebook.append((path, pkind))
+            pfams = count_part_families([str(pt.get("id") or "") for pt in ((prev_res.get("summary") or {}).get("parts") or [])])
+            entry_families[path] = pfams
+            if not is_scratch_notebook_name(path):
+                last_good_notebook.append((path, pkind, pfams))
         if on_live_update:
             on_live_update(
                 {
@@ -374,6 +394,25 @@ def run_openai_agents_harness(
         if not entry_clean or not (workspace_dir / entry_clean).is_file():
             avail = [f["path"] for f in list_workspace_files(workspace_dir)]
             return f"入口文件 `{entry_clean}` 不存在（当前文件：{avail}），请先 write_file 后再提交。"
+        main_target = str(preferred_entry or "product.py").strip() or "product.py"
+        if is_scratch_notebook_name(entry_clean) and (workspace_dir / main_target).is_file():
+            return (
+                f"拒绝提交：`{entry_clean}` 是临时调试/二分文件，禁止作为最终成品提交。"
+                f"请直接修复主装配入口 `{main_target}` 并运行 run_notebook 验证后再提交。"
+            )
+        if min_part_families > 0:
+            fam_cnt = entry_families.get(entry_clean)
+            if fam_cnt is None:
+                chk_sub = run_workspace_notebook(workspace_dir, entry_clean, cache=True, timeout_s=min(int(timeout_s or 90), 90), project_root=project_root)
+                sub_parts = ((chk_sub.get("summary") or {}).get("parts") or [])
+                fam_cnt = count_part_families([str(pt.get("id") or "") for pt in sub_parts])
+                entry_families[entry_clean] = fam_cnt
+            if fam_cnt > 0 and fam_cnt < min_part_families:
+                return (
+                    f"拒绝提交：当前入口 `{entry_clean}` 仅包含 {fam_cnt} 类部件，"
+                    f"较之前版本大幅删减了核心结构（至少应保留 {min_part_families} 类部件）。"
+                    f"请修复主装配入口 `{main_target}` 而非删除零件！"
+                )
         checks = _parse_json_list(checks_json) or [
             {"id": "solid_valid", "kind": "geometry", "expected": True},
             {"id": "volume_positive", "kind": "geometry", "expected": True},
@@ -439,7 +478,9 @@ def run_openai_agents_harness(
             return ToolsToFinalOutputResult(is_final_output=True, final_output="SUBMITTED_OK")
         return ToolsToFinalOutputResult(is_final_output=False)
 
-    async def _run_async() -> str:
+    async def _run_async(prompt_text: str) -> str:
+        t_run = time.perf_counter()
+        result: Any = None
         client = AsyncOpenAI(
             api_key=settings.api_key or "no-key",
             base_url=settings.base_url.rstrip("/"),
@@ -453,9 +494,14 @@ def run_openai_agents_harness(
                 should_replay_reasoning_content=True if is_reasoner else None,
             )
             model_settings = ModelSettings() if is_reasoner else ModelSettings(temperature=settings.temperature)
+            concise_instructions = (
+                system_instructions
+                + "\n\n【执行效率纪律】保持单轮推理简明扼要，避免在思考中冗长推导导致长度截断；"
+                "直接分步调用 write_file、run_notebook、render_preview 与 submit_workspace 完成建模。"
+            )
             agent = Agent(
                 name="SimpleCADAgent",
-                instructions=system_instructions,
+                instructions=concise_instructions,
                 model=model,
                 model_settings=model_settings,
                 tools=[
@@ -472,7 +518,7 @@ def run_openai_agents_harness(
                 ],
                 tool_use_behavior=_stop_when_submitted,
             )
-            result = Runner.run_streamed(agent, input=user_prompt, max_turns=max_turns)
+            result = Runner.run_streamed(agent, input=prompt_text, max_turns=max_turns)
             async for event in result.stream_events():
                 if on_stream is None:
                     continue
@@ -487,6 +533,36 @@ def run_openai_agents_harness(
                             on_stream("content", str(delta))
             return str(result.final_output or "")
         finally:
+            if on_usage is not None and result is not None:
+                try:
+                    u = getattr(getattr(result, "context_wrapper", None), "usage", None)
+                    inp = int(getattr(u, "input_tokens", 0) or 0)
+                    out = int(getattr(u, "output_tokens", 0) or 0)
+                    tot = int(getattr(u, "total_tokens", 0) or (inp + out))
+                    reqs = int(getattr(u, "requests", 0) or 0)
+                    if tot == 0 and getattr(result, "raw_responses", None):
+                        for rr in result.raw_responses:
+                            ru = getattr(rr, "usage", None)
+                            if ru is not None:
+                                reqs += 1
+                                inp += int(getattr(ru, "input_tokens", 0) or getattr(ru, "prompt_tokens", 0) or 0)
+                                out += int(getattr(ru, "output_tokens", 0) or getattr(ru, "completion_tokens", 0) or 0)
+                        tot = inp + out
+                    on_usage(
+                        {
+                            "model": settings.model,
+                            "harness": "openai-agents",
+                            "latency_ms": int((time.perf_counter() - t_run) * 1000),
+                            "usage": {
+                                "requests": reqs,
+                                "input_tokens": inp,
+                                "output_tokens": out,
+                                "total_tokens": tot,
+                            },
+                        }
+                    )
+                except Exception:
+                    pass
             await client.close()
 
     env_max_turns = os.environ.get("CADAGENT_HARNESS_MAX_TURNS", "").strip()
@@ -496,29 +572,62 @@ def run_openai_agents_harness(
         except ValueError:
             pass
 
-    try:
-        final_text = asyncio.run(_run_async())
-    except MaxTurnsExceeded as exc:
-        _emit_trace("max_turns", f"达到最大轮次上限 ({max_turns})，尝试自动提交已验证工作区", False, 0)
-        final_text = ""
-        if submitted.get("plan") is None and not last_good_notebook:
-            files = list_workspace_files(workspace_dir)
-            candidates = [
-                str(f["path"])
-                for f in files
-                if f.get("kind") == "assembly" or f.get("path") == "product.py"
-            ] + [str(f["path"]) for f in files if str(f.get("path", "")).endswith(".py")]
-            seen: set[str] = set()
-            for cand in candidates:
-                if cand in seen:
-                    continue
-                seen.add(cand)
-                chk = run_workspace_notebook(workspace_dir, cand, timeout_s=min(int(timeout_s or 120), 120))
-                if chk.get("ok"):
-                    last_good_notebook.append((cand, str(chk.get("kind") or "")))
-                    break
-        if submitted.get("plan") is None and not last_good_notebook:
-            raise exc
+    def _try_recover_workspace() -> bool:
+        if submitted.get("plan") is not None:
+            return True
+        best = select_best_workspace_entry(workspace_dir, last_good_notebook, preferred_entry=preferred_entry)
+        candidates = ([best] if best else []) + [
+            str(f["path"])
+            for f in list_workspace_files(workspace_dir)
+            if not is_scratch_notebook_name(str(f.get("path") or ""))
+            and (f.get("kind") == "assembly" or f.get("path") == "product.py")
+        ]
+        seen: set[str] = set()
+        for cand in candidates:
+            if not cand or cand in seen:
+                continue
+            seen.add(cand)
+            chk = run_workspace_notebook(workspace_dir, cand, timeout_s=min(int(timeout_s or 120), 120), project_root=project_root)
+            if chk.get("returncode") == 0 and chk.get("product_kind") in {"Assembly", "Part"}:
+                fam = count_part_families([str(pt.get("id") or "") for pt in ((chk.get("summary") or {}).get("parts") or [])])
+                last_good_notebook.append((cand, str(chk.get("product_kind") or ""), fam))
+                return True
+        return False
+
+    final_text = ""
+    current_prompt = user_prompt
+    for attempt in range(3):
+        try:
+            final_text = asyncio.run(_run_async(current_prompt))
+            break
+        except MaxTurnsExceeded as exc:
+            _emit_trace("max_turns", f"达到最大轮次上限 ({max_turns})，尝试自动提交已验证工作区", False, 0)
+            final_text = ""
+            if not _try_recover_workspace():
+                raise exc
+            break
+        except ModelBehaviorError as exc:
+            msg = str(exc)
+            is_len = ("length" in msg.lower()) or ("no assistant text" in msg.lower())
+            if is_len and attempt < 2:
+                _emit_trace("length_retry", f"单轮输出超出长度上限，续接重试 ({attempt + 1}/2)", False, 0)
+                existing = [str(f.get("path") or "") for f in list_workspace_files(workspace_dir)]
+                existing_note = f"当前工作区已有文件：{existing}。" if existing else "当前工作区尚未写入零件文件。"
+                current_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"【续接执行指令（第 {attempt + 1} 次恢复）】上一轮因单次思考/输出过长触发 length 中断。"
+                    f"{existing_note}"
+                    "请不要再在思考中做冗长推导或总结，立即精简推理并分步调用工具："
+                    "用 write_file 写入各零件和 product.py -> 用 run_notebook 验证通过 -> 立即 submit_workspace。"
+                )
+                continue
+            _emit_trace("length_retry", f"续接失败: {msg[:120]}", False, 0)
+            if _try_recover_workspace():
+                final_text = ""
+                break
+            raise ValueError(
+                "模型单轮推理超出输出长度上限，未能完成提交；建议点击「继续自动修复」或「简化特征重试」。"
+            ) from exc
 
     if submitted.get("plan") is not None:
         return submitted["plan"]
@@ -531,32 +640,26 @@ def run_openai_agents_harness(
         except Exception:
             pass
 
-    if last_good_notebook:
-        entry, kind = last_good_notebook[-1]
-        if kind != "Assembly":
-            for item in list_workspace_files(workspace_dir):
-                if item.get("kind") == "assembly" or item.get("path") == "product.py":
-                    entry = str(item["path"])
-                    break
-        if (workspace_dir / entry).is_file():
-            _emit_trace("submit_workspace", f"{Path(entry).stem} ({entry}) [auto-submit]", True, 0)
-            return {
-                "part": Path(entry).stem,
-                "summary": f"SimpleCADAPI 多文件工作区：{entry}",
-                "params": {},
-                "features": [
-                    {
-                        "id": "sca_notebook",
-                        "op": "sca_notebook",
-                        "args": {"entry": entry, "workspace": str(workspace_dir.resolve())},
-                        "note": f"SimpleCADAPI Marimo 工作区入口 ({entry})",
-                    }
-                ],
-                "checks": [
-                    {"id": "solid_valid", "kind": "geometry", "expected": True},
-                    {"id": "volume_positive", "kind": "geometry", "expected": True},
-                ],
-                "assumptions": [],
-            }
+    best_entry = select_best_workspace_entry(workspace_dir, last_good_notebook, preferred_entry=preferred_entry)
+    if best_entry and (workspace_dir / best_entry).is_file():
+        _emit_trace("submit_workspace", f"{Path(best_entry).stem} ({best_entry}) [auto-submit]", True, 0)
+        return {
+            "part": Path(best_entry).stem,
+            "summary": f"SimpleCADAPI 多文件工作区：{best_entry}",
+            "params": {},
+            "features": [
+                {
+                    "id": "sca_notebook",
+                    "op": "sca_notebook",
+                    "args": {"entry": best_entry, "workspace": str(workspace_dir.resolve())},
+                    "note": f"SimpleCADAPI Marimo 工作区入口 ({best_entry})",
+                }
+            ],
+            "checks": [
+                {"id": "solid_valid", "kind": "geometry", "expected": True},
+                {"id": "volume_positive", "kind": "geometry", "expected": True},
+            ],
+            "assumptions": [],
+        }
 
     raise ValueError("openai-agents Harness 未提交最终模型。")

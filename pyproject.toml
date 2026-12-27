@@ -12,6 +12,7 @@ dependencies = [
   "simplecadapi==2.3.0.post1",
   "pydantic>=2.14",
   "openai-agents>=0.0.19",
+  "numpy>=1.26",
 ]
 
 [project.optional-dependencies]

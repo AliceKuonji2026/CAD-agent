@@ -1067,7 +1067,7 @@ button.history-result[aria-pressed="true"] { border-color: var(--accent); backgr
 
 .config-task-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
   margin-bottom: 10px;
 }
@@ -1098,4 +1098,76 @@ button.history-result[aria-pressed="true"] { border-color: var(--accent); backgr
   align-items: center;
   gap: 6px;
   cursor: pointer;
+}
+.pref-check-row label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  font-weight: 500;
+}
+.settings-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 10px 0;
+}
+.settings-action-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-alt);
+}
+.settings-action-card strong {
+  display: block;
+  font-size: 12.5px;
+}
+.settings-hint {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.history-title-wrap { min-width: 0; }
+.history-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.history-badge {
+  font-style: normal;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.history-badge.ok {
+  color: var(--accent-hover);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.history-badge.id {
+  font-family: Menlo, Consolas, monospace;
+}
+.history-thumb-wrap {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel-alt);
+  max-height: 170px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.history-thumb-wrap img {
+  width: 100%;
+  max-height: 170px;
+  object-fit: contain;
+  display: block;
 }

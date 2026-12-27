@@ -9,12 +9,14 @@ generated model; the report must call that self-reported, not independent.
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
 
 from simplecadapi.inspect.brep import inspect_step_rbrepinspection
 
+from .cadlib.ops import _extract_brep_features
 from .sandbox import ExecutionResult
 from .schemas import CheckResult, CheckSpec, ModelPlan, ValidationReport
 
@@ -55,6 +57,61 @@ def _actual_value(check_id: str, inspection: Any, metrics: dict[str, Any]) -> An
         count_map = {"solid_count": "solid", "face_count": "unique_faces", "edge_count": "unique_edges"}
         if check_id in count_map and count_map[check_id] in counts:
             return counts[count_map[check_id]]
+    brep_scalar_ids = {
+        "cylinder_count",
+        "through_hole_count",
+        "blind_hole_count",
+        "min_cylinder_diameter",
+        "max_cylinder_diameter",
+    }
+    if check_id in brep_scalar_ids or check_id.startswith("cyl_diameter:"):
+        brep = metrics.get("brep_features")
+        if not isinstance(brep, dict) or not brep:
+            brep = _extract_brep_features(inspection)
+        if check_id in brep_scalar_ids and check_id in brep:
+            return brep[check_id]
+        target_str = check_id.removeprefix("cyl_diameter:")
+        target_d = _num(target_str)
+        cyls = brep.get("cylinders") or []
+        if target_d is not None and cyls:
+            closest = min(cyls, key=lambda c: abs(float(c.get("diameter", 0.0)) - target_d))
+            return float(closest["diameter"])
+        raise KeyError(check_id)
+    if check_id == "part_count":
+        parts = metrics.get("parts") or []
+        if parts:
+            return len(parts)
+        return int((counts or {}).get("solid", 1))
+    if check_id == "interference_free":
+        diag = metrics.get("assembly_diagnostics") or {}
+        return not any(p.get("severe") for p in (diag.get("interference_pairs") or []))
+    parts_by_id = {
+        str(p.get("id") or ""): p
+        for p in (metrics.get("parts") or [])
+        if isinstance(p, dict) and p.get("id")
+    }
+    for axis_name, idx in (("part_bbox_x:", (0, 3)), ("part_bbox_y:", (1, 4)), ("part_bbox_z:", (2, 5))):
+        if check_id.startswith(axis_name):
+            pid = check_id.removeprefix(axis_name)
+            pinfo = parts_by_id.get(pid)
+            bb = (pinfo or {}).get("bbox")
+            if isinstance(bb, list) and len(bb) == 6:
+                return float(bb[idx[1]]) - float(bb[idx[0]])
+            raise KeyError(check_id)
+    if check_id.startswith("part_center_dist:") or check_id.startswith("part_xy_dist:"):
+        is_xy = check_id.startswith("part_xy_dist:")
+        rest = check_id.split(":", 1)[1]
+        if ":" in rest:
+            pa_id, pb_id = rest.split(":", 1)
+            ba = (parts_by_id.get(pa_id) or {}).get("bbox")
+            bb = (parts_by_id.get(pb_id) or {}).get("bbox")
+            if isinstance(ba, list) and len(ba) == 6 and isinstance(bb, list) and len(bb) == 6:
+                ca = [(ba[0] + ba[3]) / 2.0, (ba[1] + ba[4]) / 2.0, (ba[2] + ba[5]) / 2.0]
+                cb = [(bb[0] + bb[3]) / 2.0, (bb[1] + bb[4]) / 2.0, (bb[2] + bb[5]) / 2.0]
+                if is_xy:
+                    return math.hypot(ca[0] - cb[0], ca[1] - cb[1])
+                return math.sqrt((ca[0] - cb[0]) ** 2 + (ca[1] - cb[1]) ** 2 + (ca[2] - cb[2]) ** 2)
+        raise KeyError(check_id)
     if check_id in metrics:
         return metrics[check_id]
     params = metrics.get("params")

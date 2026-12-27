@@ -14,6 +14,7 @@ from typing import Any
 
 from .cadlib import ops
 from .compiler import compile_plan
+from .config import console_python_executable
 from .glb import build_highlighted_glb
 from .sandbox import execute
 from .sca_workspace import _expand_overrides_for_notebook
@@ -221,7 +222,9 @@ values = json.loads(sys.argv[5])
 probe_values = json.loads(sys.argv[6])
 end_check_val = json.loads(sys.argv[7]) if len(sys.argv) > 7 else None
 
-def flatten_placements(shape, prefix="", parent_pl=None, with_bbox=False):
+def flatten_placements(shape, prefix="", parent_pl=None, with_bbox=False, _bb_cache=None):
+    if _bb_cache is None:
+        _bb_cache = {}
     out = {}
     bboxes = {}
     if isinstance(shape, scad.Assembly):
@@ -231,7 +234,7 @@ def flatten_placements(shape, prefix="", parent_pl=None, with_bbox=False):
             cid = f"{prefix}{comp.component_id}"
             pl = _compose_placements(parent_pl, comp.placement)
             if isinstance(comp.item, scad.Assembly):
-                sub_out, sub_bb = flatten_placements(comp.item, prefix=f"{cid}.", parent_pl=pl, with_bbox=with_bbox)
+                sub_out, sub_bb = flatten_placements(comp.item, prefix=f"{cid}.", parent_pl=pl, with_bbox=with_bbox, _bb_cache=_bb_cache)
                 out.update(sub_out)
                 bboxes.update(sub_bb)
             elif isinstance(comp.item, scad.Part):
@@ -244,8 +247,11 @@ def flatten_placements(shape, prefix="", parent_pl=None, with_bbox=False):
                 if with_bbox:
                     try:
                         sol = getattr(comp.item.body, "solid", comp.item.body)
-                        insp = inspect_shape_rbrepinspection(sol.wrapped)
-                        bboxes[cid] = [float(v) for v in insp.bounding_box]
+                        key_s = id(comp.item)
+                        if key_s not in _bb_cache:
+                            insp = inspect_shape_rbrepinspection(sol.wrapped)
+                            _bb_cache[key_s] = [float(v) for v in insp.bounding_box]
+                        bboxes[cid] = _bb_cache[key_s]
                     except Exception:
                         pass
     return out, bboxes
@@ -327,6 +333,188 @@ def _axis_angle(R):
     if n < 1e-7:
         return [0.0, 0.0, 1.0], 0.0
     return [vx / n, vy / n, vz / n], th
+
+def _mat3_to_quat(R):
+    tr = R[0][0] + R[1][1] + R[2][2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (R[2][1] - R[1][2]) / s
+        qy = (R[0][2] - R[2][0]) / s
+        qz = (R[1][0] - R[0][1]) / s
+    elif R[0][0] > R[1][1] and R[0][0] > R[2][2]:
+        s = math.sqrt(max(1e-12, 1.0 + R[0][0] - R[1][1] - R[2][2])) * 2.0
+        qw = (R[2][1] - R[1][2]) / s
+        qx = 0.25 * s
+        qy = (R[0][1] + R[1][0]) / s
+        qz = (R[0][2] + R[2][0]) / s
+    elif R[1][1] > R[2][2]:
+        s = math.sqrt(max(1e-12, 1.0 + R[1][1] - R[0][0] - R[2][2])) * 2.0
+        qw = (R[0][2] - R[2][0]) / s
+        qx = (R[0][1] + R[1][0]) / s
+        qy = 0.25 * s
+        qz = (R[1][2] + R[2][1]) / s
+    else:
+        s = math.sqrt(max(1e-12, 1.0 + R[2][2] - R[0][0] - R[1][1])) * 2.0
+        qw = (R[1][0] - R[0][1]) / s
+        qx = (R[0][2] + R[2][0]) / s
+        qy = (R[1][2] + R[2][1]) / s
+        qz = 0.25 * s
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) or 1.0
+    return [qx / n, qy / n, qz / n, qw / n]
+
+def _quat_slerp(qa, qb, t):
+    ax, ay, az, aw = qa
+    bx, by, bz, bw = qb
+    dot = ax * bx + ay * by + az * bz + aw * bw
+    if dot < 0.0:
+        dot = -dot
+        bx, by, bz, bw = -bx, -by, -bz, -bw
+    if dot > 0.9995:
+        out = [ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t, aw + (bw - aw) * t]
+    else:
+        th0 = math.acos(max(-1.0, min(1.0, dot)))
+        th = th0 * t
+        s0 = math.cos(th) - dot * math.sin(th) / math.sin(th0)
+        s1 = math.sin(th) / math.sin(th0)
+        out = [s0 * ax + s1 * bx, s0 * ay + s1 * by, s0 * az + s1 * bz, s0 * aw + s1 * bw]
+    n = math.sqrt(sum(c * c for c in out)) or 1.0
+    return [c / n for c in out]
+
+def _catmull_rom_vec3(p0, p1, p2, p3, t):
+    t2 = t * t
+    t3 = t2 * t
+    return [
+        0.5 * ((2.0 * p1[k]) + (-p0[k] + p2[k]) * t + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t2 + (-p0[k] + 3.0 * p1[k] - 3.0 * p2[k] + p3[k]) * t3)
+        for k in range(3)
+    ]
+
+def _classify_tracks(moving_cids, analytic, probe_mats, probe_values):
+    import re
+    if len(probe_mats) < 5:
+        return {}
+    dq = float(probe_values[1]) - float(probe_values[0])
+    if abs(dq) < 1e-9:
+        return {}
+    remaining = [cid for cid in sorted(moving_cids) if cid not in analytic]
+    groups = {}
+    for cid in remaining:
+        m = re.match(r"^(.+?)[_.-](\d+)$", cid)
+        if m:
+            groups.setdefault(m.group(1), []).append((int(m.group(2)), cid))
+
+    def _project_u(pt, O, n):
+        best_d2 = float("inf")
+        best_u = 0.0
+        for j in range(n):
+            a = O[j]
+            b = O[(j + 1) % n]
+            ab = _vsub(b, a)
+            ab2 = _vdot(ab, ab)
+            t = max(0.0, min(1.0, _vdot(_vsub(pt, a), ab) / ab2)) if ab2 > 1e-9 else 0.0
+            proj = [a[c] + ab[c] * t for c in range(3)]
+            d2 = sum((pt[c] - proj[c]) ** 2 for c in range(3))
+            if d2 < best_d2:
+                best_d2 = d2
+                best_u = j + t
+        return best_u
+
+    tracks = {}
+    mats0 = probe_mats[0]
+    mats1 = probe_mats[1]
+    for prefix, items in groups.items():
+        items.sort(key=lambda pair: (pair[0], pair[1]))
+        n = len(items)
+        if n < 6:
+            continue
+        cids = [cid for _, cid in items]
+        if any(cid not in mats0 or cid not in mats1 for cid in cids):
+            continue
+        O = [[mats0[cid][0][3], mats0[cid][1][3], mats0[cid][2][3]] for cid in cids]
+        Q = [_mat3_to_quat([[mats0[cid][r][c] for c in range(3)] for r in range(3)]) for cid in cids]
+        dists = [_vnorm(_vsub(O[(i + 1) % n], O[i])) for i in range(n)]
+        pitch = sorted(dists)[n // 2]
+        if pitch < 1e-3 or max(dists) > 2.4 * pitch or min(dists) < 0.35 * pitch:
+            continue
+        # Multi-link median rate from probe 1
+        sample_init = sorted(set((i * n) // min(n, 12) for i in range(min(n, 12))))
+        du_samples = []
+        for idx in sample_init:
+            p1 = [mats1[cids[idx]][0][3], mats1[cids[idx]][1][3], mats1[cids[idx]][2][3]]
+            u1 = _project_u(p1, O, n)
+            du = (u1 - idx) % n
+            if du > 0.5 * n:
+                du -= n
+            du_samples.append(du)
+        du_samples.sort()
+        rate = du_samples[len(du_samples) // 2] / dq
+        if abs(rate) < 1e-6:
+            continue
+        # Refine rate against widest probe to eliminate curved chord bias
+        dk_wide = float(probe_values[-1]) - float(probe_values[0])
+        if abs(dk_wide) > abs(dq):
+            mats_w = probe_mats[-1]
+            err_u_list = []
+            for idx in sample_init:
+                pw = [mats_w[cids[idx]][0][3], mats_w[cids[idx]][1][3], mats_w[cids[idx]][2][3]]
+                u_act = _project_u(pw, O, n)
+                u_pred = (idx + rate * dk_wide) % n
+                eu = (u_act - u_pred) % n
+                if eu > 0.5 * n:
+                    eu -= n
+                err_u_list.append(eu)
+            err_u_list.sort()
+            rate += err_u_list[len(err_u_list) // 2] / dk_wide
+        # Global multi-probe validation across evenly spaced sample links
+        sample_idxs = sorted(set((i * n) // min(n, 16) for i in range(min(n, 16))))
+        pos_tol = max(0.75, 0.16 * pitch)
+        rot_tol = 0.20
+        ok_track = True
+        for k in range(1, len(probe_mats)):
+            mk = probe_mats[k]
+            q_val = float(probe_values[k])
+            dk = q_val - float(probe_values[0])
+            for idx in sample_idxs:
+                cid_s = cids[idx]
+                act_m = mk.get(cid_s)
+                if not act_m:
+                    ok_track = False
+                    break
+                u = (idx + rate * dk) % n
+                i0 = int(math.floor(u)) % n
+                frac = u - math.floor(u)
+                ip = (i0 - 1) % n
+                i1 = (i0 + 1) % n
+                i2 = (i0 + 2) % n
+                pred_o = _catmull_rom_vec3(O[ip], O[i0], O[i1], O[i2], frac)
+                act_o = [act_m[0][3], act_m[1][3], act_m[2][3]]
+                if _vnorm(_vsub(pred_o, act_o)) > pos_tol:
+                    ok_track = False
+                    break
+                pred_q = _quat_slerp(Q[i0], Q[i1], frac)
+                act_q = _mat3_to_quat([[act_m[r][c] for c in range(3)] for r in range(3)])
+                dot_q = min(1.0, abs(sum(pred_q[c] * act_q[c] for c in range(4))))
+                if 2.0 * math.acos(dot_q) > rot_tol:
+                    ok_track = False
+                    break
+            if not ok_track:
+                break
+        if not ok_track:
+            continue
+        tracks[prefix] = {
+            "count": n,
+            "origins": [[round(v, 5) for v in pt] for pt in O],
+            "quats": [[round(v, 7) for v in qt] for qt in Q],
+        }
+        for k, cid in enumerate(cids):
+            analytic[cid] = {
+                "type": "track",
+                "track_id": prefix,
+                "index": k,
+                "rate": rate,
+                "q0": float(probe_values[0]),
+            }
+    return tracks
 
 def _classify_part(mats, p_vals):
     q0 = float(p_vals[0])
@@ -429,18 +617,18 @@ def _synth_m4(base_m, desc, q):
         [0.0, 0.0, 0.0, 1.0],
     ]
 
-base_res = run_notebook(entry, overrides=base_overrides or None)
+base_res = run_notebook(entry, overrides=base_overrides or None, cache=False)
 base_raw, base_bboxes = flatten_placements(base_res.product, with_bbox=True)
 base_mats = {cid: to_m4(p) for cid, p in base_raw.items()}
 base_origins = {cid: [round(float(v), 6) for v in p["origin"]] for cid, p in base_raw.items()}
 
-# Run 3 probe steps (step 0 is already base_mats at probe_values[0])
+# Run 4 probe steps (step 0 is already base_mats at probe_values[0])
 probe_mats = [base_mats]
 for idx_p, pv in enumerate(probe_values[1:], start=1):
     ov_p = dict(base_overrides)
     ov_p[param] = float(pv)
     try:
-        pres = run_notebook(entry, overrides=ov_p)
+        pres = run_notebook(entry, overrides=ov_p, cache=False)
         praw, p_bboxes = flatten_placements(pres.product, with_bbox=(idx_p == 1))
         pmats = {cid: to_m4(p) for cid, p in praw.items()}
         if idx_p == 1 and (_max_mat_diff(base_mats, pmats) <= 1e-4 or _max_bbox_diff(base_bboxes, p_bboxes) > 1e-2):
@@ -459,8 +647,12 @@ for cid, m0 in base_mats.items():
             break
 
 analytic = {}
+tracks = {}
 if len(probe_mats) == len(probe_values) and len(probe_mats) >= 5:
+    tracks = _classify_tracks(moving_cids, analytic, probe_mats, probe_values)
     for cid in sorted(moving_cids):
+        if cid in analytic:
+            continue
         seq_m = [pm.get(cid) for pm in probe_mats]
         if all(seq_m):
             desc = _classify_part(seq_m, probe_values)
@@ -472,12 +664,37 @@ analytic_all = bool(moving_cids) and all(cid in analytic for cid in moving_cids)
 frames = []
 loop_closed = True
 if analytic_all:
-    for v in values:
+    sample_vals = values
+    if len(base_mats) > 25 and len(values) > 12:
+        sample_vals = [values[(i * len(values)) // 12] for i in range(12)]
+    for v in sample_vals:
         fv = float(v)
-        cur_mats = {
-            cid: (_synth_m4(base_mats[cid], analytic[cid], fv) if cid in analytic else base_mats[cid])
-            for cid in base_mats
-        }
+        cur_mats = {}
+        dq_v = fv - float(probe_values[0])
+        for cid in base_mats:
+            desc = analytic.get(cid)
+            if desc is None:
+                cur_mats[cid] = base_mats[cid]
+            elif desc.get("type") == "track":
+                tr = tracks[desc["track_id"]]
+                n_tr = tr["count"]
+                u = (desc["index"] + desc["rate"] * dq_v) % n_tr
+                i0 = int(math.floor(u)) % n_tr
+                frac = u - math.floor(u)
+                O_tr = tr["origins"]
+                Q_tr = tr["quats"]
+                ip, i1, i2 = (i0 - 1) % n_tr, (i0 + 1) % n_tr, (i0 + 2) % n_tr
+                co = _catmull_rom_vec3(O_tr[ip], O_tr[i0], O_tr[i1], O_tr[i2], frac)
+                qt = _quat_slerp(Q_tr[i0], Q_tr[i1], frac)
+                qx, qy, qz, qw = qt
+                cur_mats[cid] = [
+                    [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qw * qz), 2.0 * (qx * qz + qw * qy), co[0]],
+                    [2.0 * (qx * qy + qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qw * qx), co[1]],
+                    [2.0 * (qx * qz - qw * qy), 2.0 * (qy * qz + qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy), co[2]],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+            else:
+                cur_mats[cid] = _synth_m4(base_mats[cid], desc, fv)
         frames.append({"value": fv, "ok": True, "mats": cur_mats})
 else:
     probe_cache = {round(float(probe_values[i]), 6): {"value": float(probe_values[i]), "ok": True, "mats": probe_mats[i]} for i in range(len(probe_mats))}
@@ -490,7 +707,7 @@ else:
         ov = dict(base_overrides)
         ov[param] = fv
         try:
-            res = run_notebook(entry, overrides=ov)
+            res = run_notebook(entry, overrides=ov, cache=False)
             cur_raw, _ = flatten_placements(res.product, with_bbox=False)
             cur_mats = {cid: to_m4(p) for cid, p in cur_raw.items()}
             frames.append({"value": fv, "ok": True, "mats": cur_mats})
@@ -505,7 +722,7 @@ else:
             else:
                 ov_e = dict(base_overrides)
                 ov_e[param] = ev
-                eres = run_notebook(entry, overrides=ov_e)
+                eres = run_notebook(entry, overrides=ov_e, cache=False)
                 eraw, _ = flatten_placements(eres.product, with_bbox=False)
                 end_mats = {cid: to_m4(p) for cid, p in eraw.items()}
             if _max_mat_diff(frames[0]["mats"], end_mats) > 2e-2:
@@ -519,6 +736,7 @@ print(json.dumps({
     "base_origins": base_origins,
     "q_baked": float(probe_values[0]),
     "analytic": analytic,
+    "tracks": tracks,
     "analytic_all": analytic_all,
     "loop_closed": loop_closed,
     "frames": frames,
@@ -594,9 +812,12 @@ def _try_rigid_notebook_motion(
         w2 = round(w1 + dq, 6)
     probe_values = [round(q_baked, 6), round(q_baked + dq, 6), round(q_baked + 2.0 * dq, 6), w1, w2]
     try:
+        sub_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             [
-                sys.executable,
+                console_python_executable(),
                 "-c",
                 _RIGID_PROBE_RUNNER,
                 str(workspace_dir),
@@ -613,6 +834,7 @@ def _try_rigid_notebook_motion(
             errors="replace",
             timeout=max(30, min(timeout_s, 120)),
             env=_sub_env(),
+            **sub_kwargs,
         )
     except subprocess.TimeoutExpired:
         return None
@@ -673,6 +895,7 @@ def _try_rigid_notebook_motion(
             "q_baked": float(payload.get("q_baked", q_baked)),
             "base_origins": base_origins,
             "analytic": payload.get("analytic") or {},
+            "tracks": payload.get("tracks") or {},
             "analytic_all": bool(payload.get("analytic_all", False)),
             "loop_closed": bool(payload.get("loop_closed", True)),
             "values": valid_values,
@@ -740,7 +963,7 @@ def bake_motion_sequence(
     t0 = time.perf_counter()
     if param not in plan.params:
         raise ValueError(f"参数 {param!r} 不在当前模型参数表中。")
-    steps = max(4, min(48, int(steps)))
+    steps = max(4, min(96, int(steps)))
     if loop is None:
         span = abs(float(end) - float(start))
         loop = span >= 1.0 and abs((float(end) - float(start)) % 360.0) < 1e-6
@@ -749,7 +972,7 @@ def bake_motion_sequence(
     is_notebook = len(plan.features) == 1 and plan.features[0].op == "sca_notebook"
     safe_param = re.sub(r"[^a-zA-Z0-9_-]+", "_", param)
     motion_root = run_dir / "motion"
-    rigid_cache = motion_root / f"rigid_v3_{safe_param}_{float(start):g}_{float(end):g}_{steps}.json"
+    rigid_cache = motion_root / f"rigid_v3c_{safe_param}_{float(start):g}_{float(end):g}_{steps}.json"
     if rigid_cache.is_file():
         try:
             cached_rigid = json.loads(rigid_cache.read_text(encoding="utf-8"))
@@ -800,6 +1023,7 @@ def bake_motion_sequence(
                 "q_baked": rigid["q_baked"],
                 "base_origins": rigid["base_origins"],
                 "analytic": rigid["analytic"],
+                "tracks": rigid.get("tracks") or {},
                 "analytic_all": rigid["analytic_all"],
                 "values": rigid["values"],
                 "frames": rigid["frames"],
@@ -823,9 +1047,12 @@ def bake_motion_sequence(
         exp_base = _expand_overrides_for_notebook(ws_dir / entry_name, dict(plan.params))
         if param not in exp_base:
             exp_base[param] = plan.params[param]
+        sub_kwargs_m: dict[str, Any] = {}
+        if sys.platform == "win32":
+            sub_kwargs_m["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             [
-                sys.executable,
+                console_python_executable(),
                 "-c",
                 _MESH_NOTEBOOK_RUNNER,
                 str(ws_dir),
@@ -839,6 +1066,7 @@ def bake_motion_sequence(
             text=True,
             encoding="utf-8",
             errors="replace",
+            **sub_kwargs_m,
             timeout=max(40, min(timeout_s, 180)),
             env=_sub_env(),
         )

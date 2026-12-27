@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import providers
-from .config import Settings, load_settings
+from .config import Settings, load_settings, normalize_ui_preferences
 from .glb import build_highlighted_glb
 from .llm import LLMError, build_llm, is_vision_configured
 from .motion import bake_motion_sequence, detect_motion_candidates
@@ -76,9 +81,15 @@ class EditRequest(BaseModel):
     expected_version: int | None = Field(default=None, ge=0)
 
 
+class ChatImagePayload(BaseModel):
+    name: str = Field(default="image.png", max_length=128)
+    data_url: str = Field(min_length=16, max_length=8_000_000)
+
+
 class ChatRequest(EditRequest):
-    message: str
+    message: str = ""
     operation_id: str | None = Field(default=None, max_length=64)
+    images: list[ChatImagePayload] = Field(default_factory=list, max_length=4)
 
 
 class SteerRequest(BaseModel):
@@ -99,7 +110,7 @@ class MotionBakeRequest(BaseModel):
     param: str
     start: float
     end: float
-    steps: int = Field(default=24, ge=4, le=48)
+    steps: int = Field(default=36, ge=4, le=96)
     loop: bool | None = None
 
 
@@ -113,6 +124,13 @@ class ModelConfigRequest(BaseModel):
     task: str = "modeling"
     vision: dict[str, Any] | None = None
     clarify: dict[str, Any] | None = None
+    ui: dict[str, Any] | None = None
+
+
+class UIPreferencesRequest(BaseModel):
+    theme: str | None = None
+    grid: str | None = None
+    wireframe: bool | None = None
 
 
 def _get_or_create_session(session_id: str | None = None) -> tuple[StudioSession, str]:
@@ -395,6 +413,7 @@ def _config_payload() -> dict[str, Any]:
             },
         },
         "fallback_reason": getattr(llm, "fallback_reason", "") or "",
+        "ui": normalize_ui_preferences(ACTIVE_SETTINGS.ui_preferences),
         "providers": presets,
     }
 
@@ -469,6 +488,8 @@ def apply_model(req: ModelConfigRequest) -> dict[str, Any]:
     settings = _requested_model_settings(req)
     if req.vision is not None or req.clarify is not None:
         settings = settings.with_task_configs(vision=req.vision, clarify=req.clarify)
+    if req.ui is not None:
+        settings = settings.with_ui_preferences(req.ui)
     if settings.preset.codex_cli and settings.preset.needs_key and not settings.api_key:
         raise HTTPException(status_code=422, detail=providers.CODEX_KEY_REQUIRED)
     ACTIVE_SETTINGS = settings
@@ -483,6 +504,44 @@ def apply_model(req: ModelConfigRequest) -> dict[str, Any]:
         with session.lock:
             session.set_llm(settings, llm=llm)
     return _config_payload()
+
+
+@app.post("/api/ui/preferences")
+def update_ui_preferences(req: UIPreferencesRequest) -> dict[str, Any]:
+    global ACTIVE_SETTINGS
+    payload = req.model_dump(exclude_none=True)
+    ACTIVE_SETTINGS = ACTIVE_SETTINGS.with_ui_preferences(payload)
+    if os.environ.get("CADAGENT_API_CONFIG_FILE") or not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            ACTIVE_SETTINGS.save_local_config()
+        except OSError:
+            pass
+    return {"ui": normalize_ui_preferences(ACTIVE_SETTINGS.ui_preferences)}
+
+
+@app.post("/api/ui/desktop-shortcut")
+def create_desktop_shortcut() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"ok": False, "message": "桌面快捷方式仅支持 Windows。"}
+    script = Path(__file__).resolve().parent.parent / "scripts" / "create_desktop_shortcut.ps1"
+    if not script.is_file():
+        return {"ok": False, "message": "未找到快捷方式创建脚本。"}
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        if proc.returncode == 0:
+            msg = (proc.stdout or "").strip() or "已在桌面创建 CAD Agent Studio 快捷方式。"
+            return {"ok": True, "message": msg}
+        return {"ok": False, "message": (proc.stderr or proc.stdout or "创建失败").strip()}
+    except Exception as exc:
+        return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
 
 
 @app.post("/api/session")
@@ -519,86 +578,283 @@ def list_history_runs(limit: int = 100) -> dict[str, Any]:
 
 
 def _parse_run_history(run_dir: Path) -> dict[str, Any] | None:
+    chat_file = run_dir / "chat.json"
     conv_file = run_dir / "conversation.jsonl"
-    if not conv_file.is_file():
-        return None
     messages: list[dict[str, Any]] = []
-    try:
-        lines = conv_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            continue
+    chat_meta: dict[str, Any] = {}
+    if chat_file.is_file():
         try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        event = rec.get("event")
-        ts_raw = rec.get("ts")
-        payload = rec.get("payload")
-        if not isinstance(payload, dict) or not isinstance(ts_raw, str):
-            continue
+            loaded = json.loads(chat_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("messages"), list):
+                chat_meta = loaded
+                messages = [m for m in loaded["messages"] if isinstance(m, dict) and isinstance(m.get("text"), str)]
+        except (OSError, ValueError):
+            messages = []
+    if not messages:
+        if not conv_file.is_file():
+            return None
         try:
-            epoch_ms = int(datetime.fromisoformat(ts_raw).timestamp() * 1000)
-        except ValueError:
-            continue
-        if event == "modify" and isinstance(payload.get("patch"), dict):
-            changes = [
-                f"{k}={v}"
-                for k, v in payload["patch"].items()
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
-            ]
-            if changes:
-                messages.append(
-                    {
-                        "role": "user",
-                        "text": f"调整参数 {'、'.join(changes)}",
-                        "error": False,
-                        "time": epoch_ms,
-                    }
+            lines = conv_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return None
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            event = rec.get("event")
+            ts_raw = rec.get("ts")
+            payload = rec.get("payload")
+            if not isinstance(payload, dict) or not isinstance(ts_raw, str):
+                continue
+            try:
+                epoch_ms = int(datetime.fromisoformat(ts_raw).timestamp() * 1000)
+            except ValueError:
+                continue
+            if event == "modify" and isinstance(payload.get("patch"), dict):
+                changes = [
+                    f"{k}={v}"
+                    for k, v in payload["patch"].items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                ]
+                if changes:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "text": f"调整参数 {'、'.join(changes)}",
+                            "error": False,
+                            "time": epoch_ms,
+                        }
+                    )
+                continue
+            if event not in {"user", "agent"}:
+                continue
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            error = payload.get("status") == "failed"
+            if event == "agent":
+                text = re.sub(
+                    r"\s*STEP:\s+[^\n]*?model\.step；截图:\s+[^\n]*?viewport\.png",
+                    "",
+                    text,
                 )
-            continue
-        if event not in {"user", "agent"}:
-            continue
-        text = payload.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        error = payload.get("status") == "failed"
-        if event == "agent":
-            text = re.sub(
-                r"\s*STEP:\s+[^\n]*?model\.step；截图:\s+[^\n]*?viewport\.png",
-                "",
-                text,
-            )
-            questions = [
-                q.get("text") or q.get("prompt")
-                for q in (payload.get("questions") or [])
-                if isinstance(q, dict) and isinstance(q.get("text") or q.get("prompt"), str)
-            ]
-            if questions:
-                text += "\n" + "\n".join(f"• {q}" for q in questions)
-        if messages and messages[-1]["role"] == event and messages[-1]["text"] == text:
-            continue
-        messages.append({"role": event, "text": text, "error": bool(error), "time": epoch_ms})
+                questions = [
+                    q.get("text") or q.get("prompt")
+                    for q in (payload.get("questions") or [])
+                    if isinstance(q, dict) and isinstance(q.get("text") or q.get("prompt"), str)
+                ]
+                if questions:
+                    text += "\n" + "\n".join(f"• {q}" for q in questions)
+            if messages and messages[-1]["role"] == event and messages[-1]["text"] == text:
+                continue
+            messages.append({"role": event, "text": text, "error": bool(error), "time": epoch_ms})
     if not messages:
         return None
-    ver_dirs = [p for p in run_dir.glob("v*") if p.is_dir() and re.fullmatch(r"v\d+", p.name)]
+    ver_dirs = sorted(
+        (p for p in run_dir.glob("v*") if p.is_dir() and re.fullmatch(r"v\d+", p.name)),
+        key=lambda p: int(p.name[1:]),
+    )
     has_model = any(
         (vd / name).is_file() and (vd / name).stat().st_size > 0
         for vd in ver_dirs
         for name in ("model.step", "model.stl", "preview.glb")
     )
+    part = str(chat_meta.get("part") or "")
+    llm_model = str(chat_meta.get("llm_model") or "")
+    meta_file = run_dir / "meta.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                if not part:
+                    part = str(meta.get("part") or "")
+                versions = meta.get("versions") if isinstance(meta.get("versions"), dict) else {}
+                if not llm_model:
+                    llm_model = str(versions.get("llm_model") or meta.get("llm_model") or "")
+        except (OSError, ValueError):
+            pass
+    if not part and ver_dirs:
+        plan_file = ver_dirs[-1] / "plan.json"
+        if plan_file.is_file():
+            try:
+                plan = json.loads(plan_file.read_text(encoding="utf-8"))
+                if isinstance(plan, dict):
+                    part = str(plan.get("part") or "")
+            except (OSError, ValueError):
+                pass
+    first_user = next((m.get("text", "") for m in messages if m.get("role") == "user" and m.get("text")), "")
+    summary = re.sub(r"\s+", " ", str(first_user)).strip()[:80]
+    has_thumb = _find_run_thumbnail(run_dir) is not None
+    updated_at = int(messages[-1].get("time") or chat_meta.get("updated_at") or int(run_dir.stat().st_mtime * 1000))
     return {
         "id": run_dir.name,
         "messages": messages,
         "has_model": has_model,
         "version_count": len(ver_dirs),
-        "updated_at": messages[-1]["time"],
+        "updated_at": updated_at,
+        "part": part,
+        "summary": summary,
+        "llm_model": llm_model,
+        "thumbnail_url": f"/api/history/runs/{run_dir.name}/thumbnail" if has_thumb else "",
     }
+
+
+def _find_run_thumbnail(run_dir: Path) -> Path | None:
+    ver_dirs = sorted(
+        (p for p in run_dir.glob("v*") if p.is_dir() and re.fullmatch(r"v\d+", p.name)),
+        key=lambda p: int(p.name[1:]),
+        reverse=True,
+    )
+    for vd in ver_dirs:
+        for name in ("viewport.png", "views_4panel.png"):
+            cand = vd / name
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+    return None
+
+
+@app.get("/api/history/runs/{run_id}/thumbnail")
+def get_history_run_thumbnail(run_id: str) -> FileResponse:
+    if not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", run_id):
+        raise HTTPException(status_code=400, detail="invalid run id")
+    run_dir = ACTIVE_SETTINGS.runs_dir / run_id
+    thumb = _find_run_thumbnail(run_dir)
+    if thumb is None:
+        raise HTTPException(status_code=404, detail="thumbnail not found")
+    return FileResponse(thumb, media_type="image/png")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    for root, _, files in os.walk(path):
+        for fname in files:
+            try:
+                total += (Path(root) / fname).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _is_empty_run_dir(run_dir: Path) -> bool:
+    conv = run_dir / "conversation.jsonl"
+    chat = run_dir / "chat.json"
+    if chat.is_file() and chat.stat().st_size > 20:
+        return False
+    if conv.is_file() and conv.stat().st_size > 0:
+        return False
+    if any(p.is_dir() and re.fullmatch(r"v\d+", p.name) for p in run_dir.glob("v*")):
+        return False
+    return True
+
+
+def _reclaimable_targets(runs_dir: Path, active_ids: set[str]) -> tuple[list[Path], list[Path]]:
+    """Return (empty_run_dirs, cache_dirs) that are safe to delete."""
+    empty_dirs: list[Path] = []
+    cache_dirs: list[Path] = []
+    if not runs_dir.is_dir():
+        return empty_dirs, cache_dirs
+    for entry in runs_dir.iterdir():
+        if not entry.is_dir() or not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", entry.name):
+            continue
+        if entry.name in active_ids:
+            continue
+        if _is_empty_run_dir(entry):
+            empty_dirs.append(entry)
+            continue
+        live_dir = entry / "live"
+        if live_dir.is_dir():
+            cache_dirs.append(live_dir)
+        for probe_dir in entry.glob("probes_v*"):
+            if probe_dir.is_dir():
+                cache_dirs.append(probe_dir)
+        marimo_cache = entry / "workspace" / "__marimo__"
+        if marimo_cache.is_dir():
+            cache_dirs.append(marimo_cache)
+        diag_cache = entry / ".simplecad" / "diagnostics"
+        if diag_cache.is_dir():
+            cache_dirs.append(diag_cache)
+    return empty_dirs, cache_dirs
+
+
+def get_runs_storage_stats(runs_dir: Path, active_ids: set[str] | None = None) -> dict[str, Any]:
+    active = active_ids or set()
+    total_bytes = _dir_size_bytes(runs_dir)
+    run_count = 0
+    if runs_dir.is_dir():
+        run_count = sum(
+            1
+            for entry in runs_dir.iterdir()
+            if entry.is_dir() and re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", entry.name)
+        )
+    empty_dirs, cache_dirs = _reclaimable_targets(runs_dir, active)
+    reclaimable_bytes = sum(_dir_size_bytes(p) for p in empty_dirs) + sum(_dir_size_bytes(p) for p in cache_dirs)
+    return {
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 1),
+        "run_count": run_count,
+        "empty_dir_count": len(empty_dirs),
+        "cache_dir_count": len(cache_dirs),
+        "reclaimable_bytes": reclaimable_bytes,
+        "reclaimable_mb": round(reclaimable_bytes / (1024 * 1024), 1),
+    }
+
+
+def cleanup_runs_storage(runs_dir: Path, active_ids: set[str] | None = None) -> dict[str, Any]:
+    active = active_ids or set()
+    before = get_runs_storage_stats(runs_dir, active)
+    empty_dirs, cache_dirs = _reclaimable_targets(runs_dir, active)
+    removed_empty = 0
+    removed_cache = 0
+    for target in cache_dirs:
+        try:
+            shutil.rmtree(target)
+            removed_cache += 1
+        except OSError:
+            pass
+    for target in empty_dirs:
+        try:
+            shutil.rmtree(target)
+            removed_empty += 1
+        except OSError:
+            pass
+    after = get_runs_storage_stats(runs_dir, active)
+    freed_bytes = max(0, before["total_bytes"] - after["total_bytes"])
+    return {
+        "removed_empty_dirs": removed_empty,
+        "removed_cache_dirs": removed_cache,
+        "freed_bytes": freed_bytes,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 1),
+        "before": before,
+        "after": after,
+    }
+
+
+def _active_run_ids() -> set[str]:
+    with SESSIONS_LOCK:
+        return {s.session_id for s in SESSIONS.values() if getattr(s, "session_id", None)}
+
+
+@app.get("/api/runs/stats")
+def runs_stats() -> dict[str, Any]:
+    return get_runs_storage_stats(ACTIVE_SETTINGS.runs_dir, _active_run_ids())
+
+
+@app.post("/api/runs/cleanup")
+def runs_cleanup() -> dict[str, Any]:
+    return cleanup_runs_storage(ACTIVE_SETTINGS.runs_dir, _active_run_ids())
 
 
 @app.post("/api/session/resume")
@@ -715,18 +971,46 @@ def get_live_preview_file(session_id: str, filepath: str) -> FileResponse:
     )
 
 
+def _save_chat_images(session_dir: Path, images: list[ChatImagePayload]) -> list[Path]:
+    if not images:
+        return []
+    inputs_dir = session_dir / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for idx, item in enumerate(images[:4], start=1):
+        m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$", item.data_url.strip(), re.I)
+        if not m:
+            raise HTTPException(status_code=400, detail=f"参考图 {item.name} 格式无效，仅支持 PNG/JPEG/WEBP。")
+        fmt = m.group(1).lower()
+        ext = ".jpg" if fmt == "jpeg" else f".{fmt}"
+        try:
+            raw = base64.b64decode(m.group(2), validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"参考图 {item.name} 解码失败。") from exc
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"参考图 {item.name} 大小需在 5MB 以内。")
+        sha8 = hashlib.sha256(raw).hexdigest()[:8]
+        target = inputs_dir / f"upload_{idx}_{sha8}{ext}"
+        target.write_bytes(raw)
+        saved.append(target)
+    return saved
+
+
 @app.post("/api/session/{session_id}/chat")
 async def chat(session_id: str, req: ChatRequest) -> dict[str, Any]:
     text = (req.message or "").strip()
-    if not text:
+    if not text and not req.images:
         raise HTTPException(status_code=400, detail="empty message")
+    if not text and req.images:
+        text = "请根据上传的参考图创建对应的三维参数化 CAD 模型。"
     session, sid = _get_or_create_session(session_id)
+    saved_images = _save_chat_images(session.session_dir, req.images)
 
     def respond() -> dict[str, Any]:
         with session.lock, session.track_operation(req.operation_id, "received"):
             _check_edit_version(session, req)
             with session.append_build():
-                response = session.handle(text)
+                response = session.handle(text, images=saved_images) if saved_images else session.handle(text)
             if response.status == AgentStatus.MODEL_READY:
                 session.set_stage("preview")
             return _session_snapshot(session, sid, response)
@@ -855,7 +1139,10 @@ def resolve_port(preferred: int = 7860) -> int:
 
 def create_uvicorn_server(port: int) -> uvicorn.Server:
     SETTINGS.runs_dir.mkdir(parents=True, exist_ok=True)
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    kwargs: dict[str, Any] = {"host": "127.0.0.1", "port": port, "log_level": "warning"}
+    if sys.stderr is None or not getattr(sys.stderr, "isatty", lambda: False)():
+        kwargs["log_config"] = None
+    config = uvicorn.Config(app, **kwargs)
     return uvicorn.Server(config)
 
 

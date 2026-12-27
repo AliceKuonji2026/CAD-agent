@@ -7,11 +7,17 @@ invents nonexistent kwargs or methods.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Iterable
 
 import simplecadapi as scad
+
+
+def is_baseline_infra() -> bool:
+    """Return True when running in unoptimized ``baseline`` A/B benchmark mode."""
+    return os.environ.get("CADAGENT_INFRA_MODE", "optimized").strip().lower() == "baseline"
 
 _SKILL_REF_DIR = (
     Path(scad.__file__).resolve().parent
@@ -299,6 +305,29 @@ def load_teacher_skill_batch(
             break
         sections.append(block)
         total += len(block)
+    return "\n\n".join(sections)
+
+
+def load_all_teacher_skills(*, max_chars: int = 18000) -> str:
+    """Load the unrouted full SimpleCADAPI skill pages (used by baseline A/B mode)."""
+    sections: list[str] = []
+    total = 0
+    for sub in ("discipline", "domains", "workflows"):
+        folder = _SKILL_REF_DIR / sub
+        if not folder.is_dir():
+            continue
+        for md in sorted(folder.glob("*.md")):
+            text = md.read_text(encoding="utf-8", errors="replace").strip()
+            if not text:
+                continue
+            block = f"### [{sub}/{md.name}]\n{text}"
+            if total + len(block) > max_chars:
+                rem = max_chars - total
+                if rem > 300:
+                    sections.append(block[:rem])
+                return "\n\n".join(sections)
+            sections.append(block)
+            total += len(block)
     return "\n\n".join(sections)
 
 

@@ -1,4 +1,4 @@
-import { setupTheme, viewportPalette } from './theme.js';
+import { computeAdaptiveGridSpec, setupTheme, viewportPalette } from './theme.js';
 import { setupExports } from './studio-export.js';
 import { parameterChanges, setupVersionComparison } from './version-comparison.js';
 import { prepareExplosion, positionExplosion } from './exploded-view.js';
@@ -15,6 +15,7 @@ import {
 } from './live-feedback.js';
 import { describeModel, collectPartGroups, parametersForGroups, spokeParameter } from './model-inspector.js';
 import { invalidParameter, setupParamPanel, validParameterValue } from './param-panel.js';
+import { catmullRomScalar } from './motion-math.js';
 
 const state = {
   sessionId: null,
@@ -32,6 +33,7 @@ const state = {
   canSteer: false,
   codeActiveFile: '__model_py__',
   codeAutoFollow: true,
+  pendingImages: [],
   config: null,
 };
 
@@ -85,6 +87,7 @@ class CadViewport {
     this.controls.addEventListener('start', () => { this.keepFramed = false; });
     this.controls.addEventListener('change', () => {
       if (!this.container.hidden && this.container.clientWidth) markPreset(this.camera);
+      this.updateAdaptiveGrid();
     });
 
     // 3-point CAD studio lighting
@@ -99,13 +102,15 @@ class CadViewport {
     rim.position.set(0, 220, -140);
     this.scene.add(rim);
 
-    // XY ground grid (Z-up)
-    const grid = new THREE.GridHelper(340, 34, this.palette.major, this.palette.minor);
+    // XY ground grid (Z-up, dynamically scaled to model bounds & camera distance)
+    this.grid = new THREE.Group();
+    const initialSpec = computeAdaptiveGridSpec(null, 0);
+    this._gridSpec = initialSpec;
+    const grid = new THREE.GridHelper(initialSpec.size, initialSpec.divisions, this.palette.major, this.palette.minor);
     grid.material.transparent = true;
     grid.material.opacity = this.palette.gridOpacity;
     grid.rotation.x = Math.PI / 2;
-    this.grid = new THREE.Group();
-    this.gridAxes = new THREE.AxesHelper(28);
+    this.gridAxes = new THREE.AxesHelper(initialSpec.axesSize);
     this.gridAxes.visible = false;
     this.grid.add(grid, this.gridAxes);
     this.scene.add(this.grid);
@@ -157,6 +162,7 @@ class CadViewport {
       lastTs: 0,
       baseOrigins: null,
       analytic: null,
+      tracks: null,
       rigidKeyframes: null,
       meshFrames: [],
       activeMeshIdx: -1,
@@ -176,18 +182,44 @@ class CadViewport {
     this._animate();
   }
 
+  updateAdaptiveGrid({ force = false } = {}) {
+    if (!this.grid) return;
+    const box = this.modelBox && !this.modelBox.isEmpty() ? this.displayBounds() : null;
+    const camDist = this.camera && this.controls ? this.camera.position.distanceTo(this.controls.target) : 0;
+    const spec = computeAdaptiveGridSpec(box, camDist);
+    const prev = this._gridSpec;
+    const sizeChanged = !prev || prev.size !== spec.size || prev.divisions !== spec.divisions;
+    const axesChanged = !prev || Math.abs(prev.axesSize - spec.axesSize) > 1;
+    if (force || sizeChanged) {
+      const oldGrid = this.grid.children[0];
+      const replacement = new THREE.GridHelper(spec.size, spec.divisions, this.palette.major, this.palette.minor);
+      oldGrid.geometry.dispose();
+      oldGrid.geometry = replacement.geometry;
+      oldGrid.material.opacity = this.palette.gridOpacity;
+      replacement.material.dispose();
+    }
+    if (force || axesChanged) {
+      const oldAxes = this.gridAxes;
+      const newAxes = new THREE.AxesHelper(spec.axesSize);
+      newAxes.visible = oldAxes.visible;
+      this.grid.remove(oldAxes);
+      oldAxes.geometry?.dispose?.();
+      oldAxes.material?.dispose?.();
+      this.gridAxes = newAxes;
+      this.grid.add(newAxes);
+    }
+    this.grid.position.set(spec.centerX, spec.centerY, spec.floorZ);
+    this._gridSpec = spec;
+  }
+
   applyPalette(palette, gridVisible) {
     this.grid.visible = gridVisible;
-    if (this.palette.major !== palette.major || this.palette.minor !== palette.minor) {
-      // GridHelper stores line colors in the geometry, not the material.
-      const grid = this.grid.children[0];
-      const replacement = new THREE.GridHelper(340, 34, palette.major, palette.minor);
-      grid.geometry.dispose();
-      grid.geometry = replacement.geometry;
-      replacement.material.dispose();
-      grid.material.opacity = palette.gridOpacity;
-    }
+    const colorsChanged = this.palette.major !== palette.major || this.palette.minor !== palette.minor;
+    const opacityChanged = this.palette.gridOpacity !== palette.gridOpacity;
     this.palette = palette;
+    if (colorsChanged || opacityChanged) {
+      this.updateAdaptiveGrid({ force: true });
+    }
     for (const {edges} of this.partMeshes) {
       edges.material.color.set(palette.edge);
       edges.material.opacity = palette.edgeOpacity;
@@ -259,7 +291,7 @@ class CadViewport {
     this.partMeshes = [];
     this.modelBox.makeEmpty();
     this.gridAxes.visible = false;
-    this.grid.position.z = 0;
+    this.updateAdaptiveGrid();
     this.clipGuide.visible = false;
     this.clearMeasure();
   }
@@ -317,6 +349,7 @@ class CadViewport {
     if (this === mainView) this.applyHighlight(selectedPartIds());
     this.applyWireframe(state.wireframe);
     this.applyExplode(this.explodeFactor);
+    this.updateAdaptiveGrid();
     this.setClip(this.clip);
     if (fitCamera || firstModel) this.setView('iso');
     else if (this.keepFramed) this.setView('fit');
@@ -472,6 +505,16 @@ class CadViewport {
       }
       this.motion.baseOrigins = baseOrigins;
 
+      const tracks = {};
+      for (const [tid, tdesc] of Object.entries(seq.tracks || {})) {
+        if (!tdesc || !Array.isArray(tdesc.origins) || !Array.isArray(tdesc.quats)) continue;
+        const origins = tdesc.origins.map((pt) => new THREE.Vector3(pt[0], pt[1], pt[2]));
+        const quats = tdesc.quats.map((qt) => new THREE.Quaternion(qt[0], qt[1], qt[2], qt[3]).normalize());
+        const invQuats = quats.map((q) => q.clone().conjugate());
+        tracks[tid] = { origins, quats, invQuats };
+      }
+      this.motion.tracks = tracks;
+
       const analytic = {};
       for (const [cid, desc] of Object.entries(seq.analytic || {})) {
         if (!desc) continue;
@@ -493,6 +536,14 @@ class CadViewport {
             base_origin: new THREE.Vector3(...desc.base_origin),
             self_axis: new THREE.Vector3(...desc.self_axis).normalize(),
             self_rate: Number(desc.self_rate) || 0,
+            q0: Number(desc.q0) || 0,
+          };
+        } else if (desc.type === 'track') {
+          analytic[cid] = {
+            type: 'track',
+            track_id: String(desc.track_id || ''),
+            index: Number(desc.index) || 0,
+            rate: Number(desc.rate) || 0,
             q0: Number(desc.q0) || 0,
           };
         }
@@ -561,22 +612,46 @@ class CadViewport {
       j = seq.loop ? (i + 1) % n : Math.min(n - 1, i + 1);
       alpha = scaled - Math.floor(scaled);
     }
+    const kfPrev = n > 0 ? kfs[seq.loop ? (i - 1 + n) % n : Math.max(0, i - 1)] : null;
     const kfA = n > 0 ? kfs[i] : null;
     const kfB = n > 0 ? kfs[j] : null;
+    const kfNext = n > 0 ? kfs[seq.loop ? (j + 1) % n : Math.min(n - 1, j + 1)] : null;
     const pos = new THREE.Vector3();
     const quat = new THREE.Quaternion();
+    const tmpQuat = new THREE.Quaternion();
     const curOrigin = new THREE.Vector3();
     const rotatedBase = new THREE.Vector3();
+    const useAnalytic = Boolean(seq.analytic_all) || n === 0;
 
     for (const item of this.partMeshes) {
       const pid = item.partId || '';
-      const desc = this._resolvePartMotionEntry(this.motion.analytic, pid);
+      const desc = useAnalytic ? this._resolvePartMotionEntry(this.motion.analytic, pid) : null;
       if (desc) {
         const dq = this.motion.q - desc.q0;
         if (desc.type === 'spin') {
           quat.setFromAxisAngle(desc.axis, desc.rate * dq);
           rotatedBase.copy(desc.pivot).applyQuaternion(quat);
           pos.copy(desc.pivot).sub(rotatedBase);
+        } else if (desc.type === 'track') {
+          const tr = this.motion.tracks?.[desc.track_id];
+          if (!tr || !tr.origins.length) continue;
+          const nt = tr.origins.length;
+          const u = (((desc.index + desc.rate * dq) % nt) + nt) % nt;
+          const i0 = Math.floor(u) % nt;
+          const frac = u - Math.floor(u);
+          const ip = (i0 - 1 + nt) % nt;
+          const i1 = (i0 + 1) % nt;
+          const i2 = (i0 + 2) % nt;
+          const oPrev = tr.origins[ip], o0 = tr.origins[i0], o1 = tr.origins[i1], o2 = tr.origins[i2];
+          curOrigin.set(
+            catmullRomScalar(oPrev.x, o0.x, o1.x, o2.x, frac),
+            catmullRomScalar(oPrev.y, o0.y, o1.y, o2.y, frac),
+            catmullRomScalar(oPrev.z, o0.z, o1.z, o2.z, frac),
+          );
+          tmpQuat.slerpQuaternions(tr.quats[i0], tr.quats[i1], frac);
+          quat.copy(tmpQuat).multiply(tr.invQuats[desc.index]);
+          rotatedBase.copy(tr.origins[desc.index]).applyQuaternion(quat);
+          pos.copy(curOrigin).sub(rotatedBase);
         } else {
           if (Math.abs(desc.self_rate) > 1e-9) {
             quat.setFromAxisAngle(desc.self_axis, desc.self_rate * dq);
@@ -594,7 +669,17 @@ class CadViewport {
         quat.slerpQuaternions(a.quat, b.quat, alpha);
         const baseOrigin = this._resolvePartMotionEntry(this.motion.baseOrigins, pid);
         if (baseOrigin && a.origin && b.origin) {
-          curOrigin.lerpVectors(a.origin, b.origin, alpha);
+          const pEntry = kfPrev ? this._resolvePartMotionEntry(kfPrev, pid) : null;
+          const nEntry = kfNext ? this._resolvePartMotionEntry(kfNext, pid) : null;
+          if (pEntry?.origin && nEntry?.origin) {
+            curOrigin.set(
+              catmullRomScalar(pEntry.origin.x, a.origin.x, b.origin.x, nEntry.origin.x, alpha),
+              catmullRomScalar(pEntry.origin.y, a.origin.y, b.origin.y, nEntry.origin.y, alpha),
+              catmullRomScalar(pEntry.origin.z, a.origin.z, b.origin.z, nEntry.origin.z, alpha),
+            );
+          } else {
+            curOrigin.lerpVectors(a.origin, b.origin, alpha);
+          }
           rotatedBase.copy(baseOrigin).applyQuaternion(quat);
           pos.copy(curOrigin).sub(rotatedBase);
         } else {
@@ -644,6 +729,7 @@ class CadViewport {
     this.motion.lastTs = 0;
     this.motion.baseOrigins = null;
     this.motion.analytic = null;
+    this.motion.tracks = null;
     this.motion.rigidKeyframes = null;
     this.motion.activeMeshIdx = -1;
     this.motion.seq = null;
@@ -813,9 +899,19 @@ const comparison = setupVersionComparison(mainView, container => {
   return view;
 }, showExplosionControls, editVersion);
 
-setupTheme((palette, gridVisible) => {
+function persistUiPreferences(partial) {
+  fetch('/api/ui/preferences', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(partial),
+  }).then((res) => (res.ok ? res.json() : null)).then((data) => {
+    if (data?.ui && state.config) state.config.ui = data.ui;
+  }).catch(() => {});
+}
+
+const themeController = setupTheme((palette, gridVisible) => {
   for (const view of comparison.allViews()) view.applyPalette(palette, gridVisible);
-});
+}, { onPersist: persistUiPreferences });
 
 // ---------------------------------------------------------------------------
 // UI Rendering & API Wiring
@@ -832,7 +928,7 @@ function setBusy(message = '', { showPreview = false, allowSteer = false } = {})
   const hint = el('busyHint');
   hint.hidden = !keepPreview;
   hint.textContent = keepPreview ? '正在显示更新前的模型' : '';
-  for (const control of document.querySelectorAll('#newSessionBtn, #applyModelBtn, #recoveryBar button, #paramsList input')) {
+  for (const control of document.querySelectorAll('#newSessionBtn, #applyModelBtn, #recoveryBar button, #paramsList input, #attachImageBtn')) {
     control.disabled = state.busy;
   }
   const sendBtn = el('sendBtn');
@@ -856,6 +952,7 @@ function setBusy(message = '', { showPreview = false, allowSteer = false } = {})
 
 const progressLabels = {
   received: '正在读取建模需求…',
+  vision_extract: '正在从参考图提取三维造型特征…',
   clarify: '正在分析建模条件…',
   plan: '正在制定建模方案…',
   verify_gate: '正在执行复杂模型探针门禁…',
@@ -880,6 +977,7 @@ const progressLabels = {
 
 const stepLabels = {
   received: '接收需求',
+  vision_extract: '视觉识图',
   clarify: '需求分析',
   plan: '模型规划',
   verify_gate: 'Verify-First 门禁',
@@ -1290,10 +1388,21 @@ function renderTrace(trace = []) {
   if (state.busy && nearBottom) traceList.scrollTop = traceList.scrollHeight;
 }
 
-function appendChat(role, text, isErr = false, { record = true, badge = '' } = {}) {
+function appendChat(role, text, isErr = false, { record = true, badge = '', images = null } = {}) {
   const box = el('chatMessages');
   const div = document.createElement('div');
   div.className = `msg ${role}${isErr ? ' err' : ''}${badge ? ' steer' : ''}`;
+  if (images?.length) {
+    const gallery = document.createElement('div');
+    gallery.className = 'msg-images';
+    for (const img of images) {
+      const pic = document.createElement('img');
+      pic.src = img.data_url;
+      pic.alt = img.name || '参考图';
+      gallery.appendChild(pic);
+    }
+    div.appendChild(gallery);
+  }
   if (badge) {
     const tag = document.createElement('span');
     tag.className = 'steer-tag';
@@ -1317,7 +1426,9 @@ function appendChat(role, text, isErr = false, { record = true, badge = '' } = {
     };
     div.appendChild(repeat);
   } else {
-    div.textContent = text;
+    const body = document.createElement('div');
+    body.textContent = text;
+    div.appendChild(body);
   }
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
@@ -1791,23 +1902,71 @@ async function sendSteering(msg, { retry = false } = {}) {
   }
 }
 
+function renderPendingImages() {
+  const box = el('chatImagePreview');
+  if (!box) return;
+  box.hidden = !state.pendingImages.length;
+  box.replaceChildren();
+  state.pendingImages.forEach((img, idx) => {
+    const chip = document.createElement('div');
+    chip.className = 'chat-image-chip';
+    const thumb = document.createElement('img');
+    thumb.src = img.data_url;
+    thumb.alt = img.name;
+    const name = document.createElement('span');
+    name.textContent = img.name;
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'chat-image-remove';
+    rm.setAttribute('aria-label', '移除参考图');
+    rm.textContent = '×';
+    rm.onclick = () => {
+      state.pendingImages.splice(idx, 1);
+      renderPendingImages();
+    };
+    chip.append(thumb, name, rm);
+    box.appendChild(chip);
+  });
+}
+
+async function addPendingImages(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    if (state.pendingImages.length >= 4) break;
+    if (!/^image\/(png|jpeg|webp)$/i.test(file.type || '')) continue;
+    if (file.size > 5 * 1024 * 1024) continue;
+    const data_url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    }).catch(() => '');
+    if (data_url) state.pendingImages.push({ name: file.name || 'image.png', data_url });
+  }
+  renderPendingImages();
+}
+
 async function sendChat(text) {
-  const msg = (text || '').trim();
+  const raw = (text || '').trim();
+  const images = state.busy ? [] : state.pendingImages.slice();
+  const msg = raw || (images.length ? '请根据上传的参考图创建对应的三维参数化 CAD 模型。' : '');
   if (!msg) return;
   if (state.busy) {
     if (state.canSteer) return sendSteering(msg);
     return;
   }
+  state.pendingImages = [];
+  renderPendingImages();
   state.codeActiveFile = null;
   state.codeAutoFollow = true;
   setBusy('正在建模…', { showPreview: true, allowSteer: true });
   let card = null;
   try {
     if (!state.sessionId) await initSession();
-    appendChat('user', msg);
+    appendChat('user', msg, false, { images });
     el('chatInput').value = '';
     card = createProgressCard('正在读取建模需求…');
-    const snap = await requestModel('chat', { message: msg }, { card });
+    const body = images.length ? { message: msg, images } : { message: msg };
+    const snap = await requestModel('chat', body, { card });
     finalizeProgressCard(card, snap, snap.status === 'failed');
     let reply = replyText(snap);
     if (snap.questions && snap.questions.length) {
@@ -1938,9 +2097,18 @@ function buildModalDraftFromConfig(cfg) {
   };
 }
 
+function applyWireframeState(enabled, { persist = true } = {}) {
+  state.wireframe = Boolean(enabled);
+  el('wireBtn').setAttribute('aria-pressed', String(state.wireframe));
+  el('wireBtn').classList.toggle('active', state.wireframe);
+  for (const view of comparison.allViews()) view.applyWireframe(state.wireframe);
+  if (persist) persistUiPreferences({ wireframe: state.wireframe });
+}
+
 function saveCurrentTaskFormIntoDraft() {
   if (!modalDraft) return;
   const t = modalDraft.activeTask;
+  if (t === 'appearance') return;
   const d = modalDraft[t];
   if (t !== 'modeling') d.enabled = el('taskOverrideToggle').checked;
   d.provider = el('providerSelect').value;
@@ -1960,10 +2128,37 @@ function renderTaskTabs() {
   });
 }
 
+async function refreshRunsStats() {
+  const txt = el('runsStatsText');
+  if (!txt) return;
+  txt.textContent = '正在统计磁盘占用…';
+  try {
+    const res = await fetch('/api/runs/stats', { cache: 'no-store' });
+    if (!res.ok) throw new Error('stats failed');
+    const s = await res.json();
+    txt.textContent = `共 ${s.run_count} 个会话 · ${s.total_mb} MB（可清理 ${s.reclaimable_mb} MB，含 ${s.empty_dir_count} 个空目录、${s.cache_dir_count} 个缓存）`;
+  } catch {
+    txt.textContent = '无法获取 runs/ 磁盘统计。';
+  }
+}
+
 function loadTaskDraftIntoForm(taskKey) {
   if (!modalDraft) return;
   modalDraft.activeTask = taskKey;
   renderTaskTabs();
+  const isAppearance = taskKey === 'appearance';
+  el('apiConfigSection').hidden = isAppearance;
+  el('appearanceSection').hidden = !isAppearance;
+  el('testModelBtn').hidden = isAppearance;
+  if (isAppearance) {
+    const prefs = themeController.getPreferences();
+    el('prefThemeSelect').value = prefs.theme;
+    el('prefGridSelect').value = prefs.grid;
+    el('prefWireframeCheck').checked = Boolean(state.wireframe);
+    el('modelTestMsg').textContent = '界面设置会自动保存到本地配置文件。';
+    void refreshRunsStats();
+    return;
+  }
   const d = modalDraft[taskKey];
   const isTaskOverride = taskKey !== 'modeling';
   el('taskOverrideRow').hidden = !isTaskOverride;
@@ -1981,6 +2176,7 @@ function loadTaskDraftIntoForm(taskKey) {
 
 function updateTaskOverrideDisabledState() {
   if (!modalDraft) return;
+  if (modalDraft.activeTask === 'appearance') return;
   const disabled = modalDraft.activeTask !== 'modeling' && !el('taskOverrideToggle').checked;
   for (const id of ['providerSelect', 'modelSelect', 'modelInput', 'apiKeyInput', 'baseUrlInput']) {
     el(id).disabled = disabled;
@@ -1995,6 +2191,12 @@ async function loadConfig() {
   modalDraft = buildModalDraftFromConfig(state.config);
   loadTaskDraftIntoForm('modeling');
   renderModelPill(state.config);
+  if (state.config.ui) {
+    themeController.applyPreferences(state.config.ui, { persistLocal: true });
+    if (typeof state.config.ui.wireframe === 'boolean') {
+      applyWireframeState(state.config.ui.wireframe, { persist: false });
+    }
+  }
 }
 
 function renderModelPill(config) {
@@ -2070,6 +2272,26 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 });
 
 el('sendBtn').onclick = () => sendChat(el('chatInput').value);
+el('attachImageBtn')?.addEventListener('click', () => el('chatImageInput')?.click());
+el('chatImageInput')?.addEventListener('change', async (e) => {
+  await addPendingImages(e.target.files);
+  e.target.value = '';
+});
+el('chatInput').addEventListener('paste', async (e) => {
+  const files = Array.from(e.clipboardData?.items || [])
+    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (files.length) await addPendingImages(files);
+});
+const chatInputBox = el('chatInput').closest('.chat-input-row');
+chatInputBox?.addEventListener('dragover', (e) => { e.preventDefault(); });
+chatInputBox?.addEventListener('drop', async (e) => {
+  if (e.dataTransfer?.files?.length) {
+    e.preventDefault();
+    await addPendingImages(e.dataTransfer.files);
+  }
+});
 el('chatInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
@@ -2112,10 +2334,7 @@ document.querySelectorAll('[data-view]').forEach((btn) => {
 });
 
 el('wireBtn').onclick = () => {
-  state.wireframe = !state.wireframe;
-  el('wireBtn').setAttribute('aria-pressed', String(state.wireframe));
-  el('wireBtn').classList.toggle('active', state.wireframe);
-  for (const view of comparison.allViews()) view.applyWireframe(state.wireframe);
+  applyWireframeState(!state.wireframe, { persist: true });
 };
 
 const directionButtons = [...document.querySelectorAll('[data-explode]')];
@@ -2264,7 +2483,7 @@ el('motionPlayBtn').onclick = async () => {
         param: el('motionParam').value,
         start: Number(el('motionStart').value),
         end: Number(el('motionEnd').value),
-        steps: 18,
+        steps: 72,
       }),
     });
     const data = await res.json();
@@ -2413,12 +2632,56 @@ function closeModelModal() {
   el('modelBtn').focus();
 }
 
-el('modelBtn').onclick = () => {
+function openSettingsModal(initialTab = 'modeling') {
   if (!state.config) return;
   modalDraft = buildModalDraftFromConfig(state.config);
-  loadTaskDraftIntoForm('modeling');
+  loadTaskDraftIntoForm(initialTab);
   el('modelModal').classList.add('open');
-  el('providerSelect').focus();
+  if (initialTab === 'appearance') el('prefThemeSelect').focus();
+  else el('providerSelect').focus();
+}
+
+el('modelBtn').onclick = () => openSettingsModal('modeling');
+el('settingsBtn').onclick = () => openSettingsModal('appearance');
+el('prefThemeSelect').onchange = () => {
+  themeController.applyPreferences({ theme: el('prefThemeSelect').value }, { persistLocal: true });
+  persistUiPreferences({ theme: el('prefThemeSelect').value });
+};
+el('prefGridSelect').onchange = () => {
+  themeController.applyPreferences({ grid: el('prefGridSelect').value }, { persistLocal: true });
+  persistUiPreferences({ grid: el('prefGridSelect').value });
+};
+el('prefWireframeCheck').onchange = () => {
+  applyWireframeState(el('prefWireframeCheck').checked, { persist: true });
+};
+el('createShortcutBtn').onclick = async () => {
+  const btn = el('createShortcutBtn');
+  btn.disabled = true;
+  el('modelTestMsg').textContent = '正在创建桌面快捷方式…';
+  try {
+    const res = await fetch('/api/ui/desktop-shortcut', { method: 'POST' });
+    const data = await res.json();
+    el('modelTestMsg').textContent = (data.ok ? '✅ ' : '❌ ') + (data.message || '操作完成');
+  } catch {
+    el('modelTestMsg').textContent = '创建快捷方式失败。';
+  } finally {
+    btn.disabled = false;
+  }
+};
+el('cleanupRunsBtn').onclick = async () => {
+  const btn = el('cleanupRunsBtn');
+  btn.disabled = true;
+  el('modelTestMsg').textContent = '正在清理空目录与中间缓存…';
+  try {
+    const res = await fetch('/api/runs/cleanup', { method: 'POST' });
+    const data = await res.json();
+    el('modelTestMsg').textContent = `✅ 已释放 ${data.freed_mb ?? 0} MB（删除 ${data.removed_empty_dirs ?? 0} 个空目录、${data.removed_cache_dirs ?? 0} 个缓存目录）`;
+    await refreshRunsStats();
+  } catch {
+    el('modelTestMsg').textContent = '清理失败，本地服务未返回结果。';
+  } finally {
+    btn.disabled = false;
+  }
 };
 el('closeModalBtn').onclick = closeModelModal;
 el('cancelModelBtn').onclick = closeModelModal;
@@ -2493,6 +2756,11 @@ const gatherApplyReq = () => {
       model: c.model,
       api_key: c.api_key || null,
       base_url: c.base_url,
+    },
+    ui: {
+      theme: el('prefThemeSelect').value,
+      grid: el('prefGridSelect').value,
+      wireframe: el('prefWireframeCheck').checked,
     },
   };
 };

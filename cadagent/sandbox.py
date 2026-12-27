@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import console_python_executable
 from .schemas import Artifacts
 
 ALLOWED_IMPORT_ROOTS = {"cadagent", "math", "simplecadapi", "marimo"}
@@ -109,8 +110,11 @@ def execute(
                 env[key] = os.environ[key]
 
     try:
+        sub_kwargs: dict[str, object] = {}
+        if os.name == "nt":
+            sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
-            [sys.executable, "-s", model_py.name],
+            [console_python_executable(), "-s", model_py.name],
             cwd=run_dir,
             env=env,
             capture_output=True,
@@ -118,6 +122,7 @@ def execute(
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            **sub_kwargs,
         )
         returncode, stdout, stderr = proc.returncode, (proc.stdout or ""), (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:

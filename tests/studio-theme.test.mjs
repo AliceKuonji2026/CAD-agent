@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeTheme, preferGrid, viewportPalette } from '../cadagent/static/theme.js';
+import { computeAdaptiveGridSpec, normalizeTheme, preferGrid, viewportPalette } from '../cadagent/static/theme.js';
 import { exportFiles, formats } from '../cadagent/static/studio-export.js';
 
 test('a missing or unknown stored theme restores Mist, all four names round-trip', () => {
@@ -37,4 +37,22 @@ test('only available exports are offered and old cards keep their version and se
   assert.deepEqual(exportFiles(snapshot).map(f => f.url), ['/four.step', '/four.stl', '/four.scadpkg', '/four.png']);
   assert.deepEqual(exportFiles(null), []);
   assert.deepEqual(exportFiles({ version: 0, artifacts: snapshot.artifacts }), []);
+});
+
+test('adaptive grid scales generously with model bounds and camera distance', () => {
+  const empty = computeAdaptiveGridSpec(null, 0);
+  assert.ok(empty.size >= 800);
+  assert.equal(empty.floorZ, 0);
+
+  const bikeBounds = {
+    min: { x: -400, y: -260, z: -15 },
+    max: { x: 1400, y: 260, z: 1050 },
+  };
+  const bikeSpec = computeAdaptiveGridSpec(bikeBounds, 1200);
+  assert.ok(bikeSpec.size >= 1800 * 3, `expected large bike grid, got ${bikeSpec.size}`);
+  assert.equal(bikeSpec.floorZ, -15);
+  assert.equal(bikeSpec.centerX, 500);
+
+  const zoomedOut = computeAdaptiveGridSpec(bikeBounds, 6000);
+  assert.ok(zoomedOut.size > bikeSpec.size, `expected ${zoomedOut.size} > ${bikeSpec.size}`);
 });

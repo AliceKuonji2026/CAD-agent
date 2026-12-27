@@ -34,6 +34,11 @@ if errorlevel 1 (
   )
 )
 
+if "%~1"=="" if exist ".venv\Scripts\pythonw.exe" if exist "CAD_Studio.pyw" (
+  start "" ".venv\Scripts\pythonw.exe" CAD_Studio.pyw
+  exit /b 0
+)
+
 echo [run] starting CAD Agent Desktop Window ...
 ".venv\Scripts\python.exe" desktop.py %*
 if errorlevel 1 pause

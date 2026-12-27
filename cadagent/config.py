@@ -17,6 +17,37 @@ from .schemas import Versions
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+DEFAULT_UI_PREFERENCES: dict[str, Any] = {
+    "theme": "mist",
+    "grid": "auto",
+    "wireframe": False,
+}
+_VALID_THEMES = {"mist", "obsidian", "paper", "blueprint"}
+_VALID_GRIDS = {"auto", "on", "off"}
+
+
+def normalize_ui_preferences(raw: Any) -> dict[str, Any]:
+    """Normalize persisted UI appearance preferences."""
+    src = raw if isinstance(raw, dict) else {}
+    theme = str(src.get("theme") or DEFAULT_UI_PREFERENCES["theme"]).strip().lower()
+    if theme not in _VALID_THEMES:
+        theme = "mist"
+    grid = str(src.get("grid") or DEFAULT_UI_PREFERENCES["grid"]).strip().lower()
+    if grid not in _VALID_GRIDS:
+        grid = "auto"
+    return {
+        "theme": theme,
+        "grid": grid,
+        "wireframe": bool(src.get("wireframe", False)),
+    }
+
+
+def _win_no_window() -> dict[str, Any]:
+    """Suppress console window flashes for child subprocesses on Windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
 
 def _read_dotenv(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
@@ -57,6 +88,7 @@ def _git_commit() -> str | None:
             capture_output=True,
             text=True,
             timeout=3,
+            **_win_no_window(),
         )
         return out.stdout.strip() or None if out.returncode == 0 else None
     except Exception:
@@ -84,6 +116,8 @@ class Settings:
     clarify_base_url: str = ""
     # Per-provider saved overrides (key/base_url/model) persisted locally.
     provider_configs: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Persisted workbench UI preferences (theme, grid visibility, wireframe).
+    ui_preferences: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_UI_PREFERENCES))
     # Keys collected from the environment / .env, keyed by env var name.
     # ``with_model`` falls back to these when the UI field is left empty.
     api_keys: dict[str, str] = field(default_factory=dict)
@@ -259,6 +293,15 @@ class Settings:
         updates["provider_configs"] = provider_configs
         return replace(self, **updates)
 
+    def with_ui_preferences(self, prefs: dict[str, Any]) -> "Settings":
+        """Merge and normalize UI appearance preferences."""
+        merged = dict(self.ui_preferences)
+        if isinstance(prefs, dict):
+            for k in ("theme", "grid", "wireframe"):
+                if k in prefs and prefs[k] is not None:
+                    merged[k] = prefs[k]
+        return replace(self, ui_preferences=normalize_ui_preferences(merged))
+
     def local_config_path(self) -> Path:
         env_cfg = os.environ.get("CADAGENT_API_CONFIG_FILE", "").strip()
         if env_cfg:
@@ -266,7 +309,7 @@ class Settings:
         return self.project_root / ".cadagent_api_config.json"
 
     def save_local_config(self) -> Path:
-        """Persist modeling & per-task API settings locally."""
+        """Persist modeling, per-task API settings, and UI preferences locally."""
         path = self.local_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -288,6 +331,7 @@ class Settings:
                 "api_key": self.clarify_api_key,
                 "base_url": self.clarify_base_url,
             },
+            "ui": normalize_ui_preferences(self.ui_preferences),
         }
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -360,6 +404,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
 
     saved_vision = local_cfg.get("vision") if isinstance(local_cfg.get("vision"), dict) else {}
     saved_clarify = local_cfg.get("clarify") if isinstance(local_cfg.get("clarify"), dict) else {}
+    saved_ui = normalize_ui_preferences(local_cfg.get("ui"))
 
     settings = Settings(
         provider=provider.key,
@@ -384,6 +429,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         clarify_api_key=str(saved_clarify.get("api_key") or ""),
         clarify_base_url=str(saved_clarify.get("base_url") or ""),
         provider_configs=saved_provider_configs,
+        ui_preferences=saved_ui,
         api_keys=api_keys,
         runs_dir=runs_dir,
     )

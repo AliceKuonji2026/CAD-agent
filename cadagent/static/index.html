@@ -60,6 +60,7 @@
 <symbol id="ico-front" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" opacity=".5" d="M3 8h13v13H3z"/></symbol>
 <symbol id="ico-top" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" d="m3 8 5-5h13l-5 5z"/></symbol>
 <symbol id="ico-right" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" d="m16 8 5-5v13l-5 5z"/></symbol>
+<symbol id="ico-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
 </defs></svg>
   <header class="topbar">
     <div class="brand"><img src="/static/sail.svg" alt="" width="36" height="36"><h1>CAD Agent <span>Studio</span></h1></div>
@@ -92,6 +93,7 @@
         </div>
       </div>
       <button id="openHistoryBtn"><svg class="icon" aria-hidden="true"><use href="#ico-history"/></svg>聊天记录</button>
+      <button id="settingsBtn" title="工作台统一设置（API / 主题 / 网格 / 存储）"><svg class="icon" aria-hidden="true"><use href="#ico-settings"/></svg>设置</button>
       <button id="newSessionBtn" class="primary"><svg class="icon" aria-hidden="true"><use href="#ico-plus"/></svg>新会话</button>
     </div>
   </header>
@@ -332,9 +334,10 @@
       <button id="closeHistoryBtn" class="sm" aria-label="关闭聊天记录">✕</button>
     </div>
     <div class="history-toolbar">
-      <input id="historySearch" type="search" aria-label="搜索聊天记录" placeholder="搜索提问或回复里的关键词" />
-      <button id="importHistoryBtn" class="sm">导入旧记录</button>
-      <input id="historyFiles" type="file" multiple hidden />
+      <input id="historySearch" type="search" aria-label="搜索聊天记录" placeholder="搜索提问、回复或零件名" />
+      <button id="refreshHistoryBtn" type="button" class="sm" title="重新扫描本地 runs/ 目录">刷新</button>
+      <button id="importHistoryBtn" type="button" class="sm" title="支持 chat.json / conversation.jsonl / session.json">导入备份</button>
+      <input id="historyFiles" type="file" accept=".json,.jsonl" multiple hidden />
     </div>
     <div class="history-content">
       <div id="historyList" class="history-list" aria-label="会话列表"></div>
@@ -342,7 +345,7 @@
     </div>
     <div class="modal-foot history-footer">
       <div>
-        <span>已自动同步本地 runs/ 与浏览器记录</span>
+        <span>已自动同步本地 runs/（一般无需手动导入；导入仅用于外部备份 chat.json 或 conversation.jsonl）</span>
         <div id="historyStatus" role="status"></div>
       </div>
       <button id="resumeHistoryBtn" class="primary" type="button" title="在工作台继续对话和调整模型参数" hidden>
@@ -382,45 +385,85 @@
     </div>
   </dialog>
 
-  <!-- Model Settings Modal -->
+  <!-- Unified Settings Modal -->
   <div id="modelModal" class="modal-backdrop">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modelModalTitle">
       <div class="modal-head">
-        <span id="modelModalTitle">模型与服务商配置</span>
-        <button id="closeModalBtn" class="sm" aria-label="关闭模型配置">✕</button>
+        <span id="modelModalTitle">工作台设置</span>
+        <button id="closeModalBtn" class="sm" aria-label="关闭工作台设置">✕</button>
       </div>
       <div class="modal-body">
-        <div id="configTaskTabs" class="config-task-tabs" role="tablist" aria-label="按任务配置 API">
+        <div id="configTaskTabs" class="config-task-tabs" role="tablist" aria-label="设置分类">
           <button type="button" class="sm active" data-task-tab="modeling" role="tab" aria-selected="true">主建模</button>
           <button type="button" class="sm" data-task-tab="vision" role="tab" aria-selected="false">视觉审图</button>
           <button type="button" class="sm" data-task-tab="clarify" role="tab" aria-selected="false">需求澄清</button>
+          <button type="button" class="sm" data-task-tab="appearance" role="tab" aria-selected="false">界面与存储</button>
         </div>
-        <div id="taskOverrideRow" class="task-override-row" hidden>
-          <label><input id="taskOverrideToggle" type="checkbox" /> 单独配置该任务 API（取消则跟随主建模）</label>
+        <div id="apiConfigSection">
+          <div id="taskOverrideRow" class="task-override-row" hidden>
+            <label><input id="taskOverrideToggle" type="checkbox" /> 单独配置该任务 API（取消则跟随主建模）</label>
+          </div>
+          <div class="field">
+            <label for="providerSelect">服务商</label>
+            <select id="providerSelect"></select>
+          </div>
+          <div id="modelPresetField" class="field">
+            <label for="modelSelect">模型预设</label>
+            <select id="modelSelect"></select>
+          </div>
+          <div id="customModelField" class="field">
+            <label for="modelInput">模型 ID（可直接手输最新名称）</label>
+            <input id="modelInput" autocomplete="off" spellcheck="false" placeholder="输入或选择服务商提供的模型 ID" />
+          </div>
+          <div class="field">
+            <label for="apiKeyInput">API Key</label>
+            <input id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="baseUrlInput">Base URL</label>
+            <input id="baseUrlInput" />
+          </div>
+          <div class="field">
+            <label for="tempInput">Temperature <span id="tempVal">0.2</span></label>
+            <input id="tempInput" type="range" min="0" max="1.5" step="0.1" value="0.2" />
+          </div>
         </div>
-        <div class="field">
-          <label for="providerSelect">服务商</label>
-          <select id="providerSelect"></select>
-        </div>
-        <div id="modelPresetField" class="field">
-          <label for="modelSelect">模型预设</label>
-          <select id="modelSelect"></select>
-        </div>
-        <div id="customModelField" class="field">
-          <label for="modelInput">模型 ID（可直接手输最新名称）</label>
-          <input id="modelInput" autocomplete="off" spellcheck="false" placeholder="输入或选择服务商提供的模型 ID" />
-        </div>
-        <div class="field">
-          <label for="apiKeyInput">API Key</label>
-          <input id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" />
-        </div>
-        <div class="field">
-          <label for="baseUrlInput">Base URL</label>
-          <input id="baseUrlInput" />
-        </div>
-        <div class="field">
-          <label for="tempInput">Temperature <span id="tempVal">0.2</span></label>
-          <input id="tempInput" type="range" min="0" max="1.5" step="0.1" value="0.2" />
+        <div id="appearanceSection" hidden>
+          <div class="field">
+            <label for="prefThemeSelect">工作台主题（永久保存到本地）</label>
+            <select id="prefThemeSelect">
+              <option value="mist">雾港</option>
+              <option value="obsidian">暗夜工作室</option>
+              <option value="paper">极简宣纸</option>
+              <option value="blueprint">工业蓝图</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="prefGridSelect">视口地面网格</label>
+            <select id="prefGridSelect">
+              <option value="auto">跟随主题</option>
+              <option value="on">始终显示</option>
+              <option value="off">始终隐藏</option>
+            </select>
+          </div>
+          <div class="field pref-check-row">
+            <label><input id="prefWireframeCheck" type="checkbox" /> 默认开启线框叠加</label>
+          </div>
+          <div class="settings-divider"></div>
+          <div class="settings-action-card">
+            <div>
+              <strong>一键桌面启动</strong>
+              <span class="settings-hint">生成无命令行黑框的桌面快捷方式</span>
+            </div>
+            <button id="createShortcutBtn" type="button" class="sm">创建桌面快捷方式</button>
+          </div>
+          <div class="settings-action-card">
+            <div>
+              <strong>本地运行记录清理（runs/）</strong>
+              <span id="runsStatsText" class="settings-hint">正在统计磁盘占用…</span>
+            </div>
+            <button id="cleanupRunsBtn" type="button" class="sm">清理缓存与空目录</button>
+          </div>
         </div>
         <div id="modelTestMsg" class="model-test-msg" role="status"></div>
       </div>

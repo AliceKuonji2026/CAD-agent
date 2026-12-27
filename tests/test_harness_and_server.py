@@ -3120,6 +3120,117 @@ def _(scad):
     assert recovered["features"][0]["args"]["entry"] == "product.py"
 
 
+def test_ui_preferences_persist_in_local_config_and_endpoints(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "api_cfg.json"
+    monkeypatch.setenv("CADAGENT_API_CONFIG_FILE", str(cfg_file))
+    from fastapi.testclient import TestClient
+    from cadagent import server as srv
+    from cadagent.config import load_settings
+
+    old_settings = srv.ACTIVE_SETTINGS
+    try:
+        srv.ACTIVE_SETTINGS = Settings(
+            provider="mock",
+            model="mock",
+            runs_dir=tmp_path / "runs",
+            project_root=PROJECT_ROOT,
+        )
+        client = TestClient(srv.app)
+        res = client.post(
+            "/api/ui/preferences",
+            json={"theme": "obsidian", "grid": "on", "wireframe": True},
+        )
+        assert res.status_code == 200
+        assert res.json()["ui"] == {"theme": "obsidian", "grid": "on", "wireframe": True}
+
+        saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert saved["ui"] == {"theme": "obsidian", "grid": "on", "wireframe": True}
+
+        reloaded = load_settings()
+        assert reloaded.ui_preferences == {"theme": "obsidian", "grid": "on", "wireframe": True}
+
+        cfg_res = client.get("/api/config")
+        assert cfg_res.status_code == 200
+        assert cfg_res.json()["ui"] == {"theme": "obsidian", "grid": "on", "wireframe": True}
+    finally:
+        srv.ACTIVE_SETTINGS = old_settings
+
+
+def test_runs_stats_cleanup_and_enriched_history_with_chat_json(tmp_path):
+    from fastapi.testclient import TestClient
+    from cadagent import server as srv
+
+    runs_dir = tmp_path / "runs"
+    empty_dir = runs_dir / "s_20261227_010101_aaaaaa"
+    empty_dir.mkdir(parents=True)
+    (empty_dir / "conversation.jsonl").write_text("", encoding="utf-8")
+
+    real_dir = runs_dir / "s_20261227_020202_bbbbbb"
+    (real_dir / "v1").mkdir(parents=True)
+    (real_dir / "v1" / "model.step").write_text("STEP", encoding="utf-8")
+    (real_dir / "v1" / "viewport.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    (real_dir / "live" / "parts").mkdir(parents=True)
+    (real_dir / "live" / "parts" / "dup.stl").write_bytes(b"0" * 4096)
+    (real_dir / "probes_v1").mkdir(parents=True)
+    (real_dir / "probes_v1" / "p.stl").write_bytes(b"0" * 2048)
+    (real_dir / "workspace" / "__marimo__").mkdir(parents=True)
+    (real_dir / "workspace" / "__marimo__" / "cache.json").write_text("{}", encoding="utf-8")
+    (real_dir / "workspace" / "product.py").write_text("# keep me\n", encoding="utf-8")
+    (real_dir / "chat.json").write_text(
+        json.dumps(
+            {
+                "schema": "cadagent-chat-v1",
+                "id": real_dir.name,
+                "part": "bicycle",
+                "version": 1,
+                "llm_model": "deepseek-chat",
+                "messages": [
+                    {"role": "user", "text": "做一辆自行车", "error": False, "time": 1735265700000},
+                    {"role": "agent", "text": "模型已生成并通过校验（v1）。", "error": False, "time": 1735265760000},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    old_settings = srv.ACTIVE_SETTINGS
+    try:
+        srv.ACTIVE_SETTINGS = Settings(
+            provider="mock",
+            model="mock",
+            runs_dir=runs_dir,
+            project_root=PROJECT_ROOT,
+        )
+        client = TestClient(srv.app)
+
+        hist = client.get("/api/history/runs")
+        assert hist.status_code == 200
+        items = hist.json()["runs"]
+        assert len(items) == 1
+        assert items[0]["id"] == real_dir.name
+        assert items[0]["part"] == "bicycle"
+        assert items[0]["llm_model"] == "deepseek-chat"
+        assert items[0]["thumbnail_url"] == f"/api/history/runs/{real_dir.name}/thumbnail"
+
+        stats = client.get("/api/runs/stats").json()
+        assert stats["empty_dir_count"] == 1
+        assert stats["cache_dir_count"] == 3
+
+        clean = client.post("/api/runs/cleanup").json()
+        assert clean["removed_empty_dirs"] == 1
+        assert clean["removed_cache_dirs"] == 3
+        assert not empty_dir.exists()
+        assert not (real_dir / "live").exists()
+        assert not (real_dir / "probes_v1").exists()
+        assert not (real_dir / "workspace" / "__marimo__").exists()
+        assert (real_dir / "v1" / "model.step").is_file()
+        assert (real_dir / "workspace" / "product.py").is_file()
+        assert (real_dir / "chat.json").is_file()
+    finally:
+        srv.ACTIVE_SETTINGS = old_settings
+
+
 
 
 

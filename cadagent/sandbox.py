@@ -109,6 +109,9 @@ def execute(
                 env[key] = os.environ[key]
 
     try:
+        sub_kwargs: dict[str, object] = {}
+        if os.name == "nt":
+            sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             [sys.executable, "-s", model_py.name],
             cwd=run_dir,
@@ -118,6 +121,7 @@ def execute(
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            **sub_kwargs,
         )
         returncode, stdout, stderr = proc.returncode, (proc.stdout or ""), (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:

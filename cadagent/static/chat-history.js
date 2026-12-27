@@ -1,20 +1,36 @@
 const storagePrefix = 'cad-agent.history.v1:';
 const timestampFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const auxiliaryJsonNames = new Set(['meta.json', 'metrics.json', 'validation.json', 'params.json', 'plan.json', 'manifest.json']);
 
 function sessionTitle(session) {
   const message = session.messages.find((item) => item.role === 'user') || session.messages[0];
-  const title = message.text.replace(/\s+/gu, ' ').trim();
+  const title = (session.summary || message.text).replace(/\s+/gu, ' ').trim();
   return title.length > 60 ? `${title.slice(0, 60)}…` : title;
+}
+
+function normalizeMessages(rawMessages) {
+  if (!Array.isArray(rawMessages)) return [];
+  return rawMessages.filter((message) => message &&
+    (message.role === 'user' || message.role === 'agent') &&
+    typeof message.text === 'string' && message.text.trim() && Number.isFinite(message.time));
 }
 
 function readSession(raw) {
   try {
     const record = JSON.parse(raw);
     if (typeof record?.id !== 'string' || !Array.isArray(record.messages)) return null;
-    const messages = record.messages.filter((message) => message &&
-      (message.role === 'user' || message.role === 'agent') &&
-      typeof message.text === 'string' && message.text.trim() && Number.isFinite(message.time));
-    return messages.length ? { id: record.id, messages } : null;
+    const messages = normalizeMessages(record.messages);
+    if (!messages.length) return null;
+    return {
+      id: record.id,
+      messages,
+      part: typeof record.part === 'string' ? record.part : '',
+      summary: typeof record.summary === 'string' ? record.summary : '',
+      has_model: Boolean(record.has_model),
+      version_count: Number.isFinite(record.version_count) ? record.version_count : 0,
+      llm_model: typeof record.llm_model === 'string' ? record.llm_model : '',
+      thumbnail_url: typeof record.thumbnail_url === 'string' ? record.thumbnail_url : '',
+    };
   } catch {
     return null;
   }
@@ -28,7 +44,7 @@ function searchPreview(text, query) {
   return `${start ? '…' : ''}${line.slice(start, end)}${line.length > end ? '…' : ''}`;
 }
 
-function importSession(text, name) {
+function importJsonlSession(text, name) {
   const messages = [];
   let runId;
   for (const line of text.split(/\r?\n/u)) {
@@ -59,6 +75,65 @@ function importSession(text, name) {
   return { id: runId || `import-${messages[0].time}-${name}`, messages };
 }
 
+/**
+ * Pure parser for imported chat history files.
+ * Supports:
+ *   - chat.json (cadagent-chat-v1 / exported backup JSON)
+ *   - session.json ({ id, messages } or { session_id, messages })
+ *   - conversation.jsonl
+ * Safely skips auxiliary sibling JSON files (meta.json, metrics.json, etc.).
+ */
+export function parseImportedSessionFiles(entries) {
+  const sessions = [];
+  let skipped = 0;
+  let unreadable = 0;
+  for (const entry of entries || []) {
+    const name = String(entry?.name || '');
+    const lower = name.toLowerCase();
+    const base = lower.split(/[\\/]/u).pop() || lower;
+    const text = String(entry?.text ?? '');
+    if (auxiliaryJsonNames.has(base)) {
+      skipped++;
+      continue;
+    }
+    try {
+      if (base.endsWith('.json')) {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.messages)) {
+          const messages = normalizeMessages(parsed.messages);
+          const id = typeof parsed.id === 'string' && parsed.id
+            ? parsed.id
+            : (typeof parsed.session_id === 'string' && parsed.session_id
+              ? parsed.session_id
+              : (messages[0] ? `import-${messages[0].time}-${base}` : ''));
+          if (messages.length && id) {
+            sessions.push({
+              id,
+              messages,
+              part: typeof parsed.part === 'string' ? parsed.part : '',
+              summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+              has_model: Boolean(parsed.has_model || (Number(parsed.version) > 0)),
+              version_count: Number.isFinite(parsed.version_count)
+                ? parsed.version_count
+                : (Number.isFinite(parsed.version) ? parsed.version : 0),
+              llm_model: typeof parsed.llm_model === 'string' ? parsed.llm_model : '',
+            });
+            continue;
+          }
+        }
+        unreadable++;
+      } else {
+        const session = importJsonlSession(text, name);
+        if (session) sessions.push(session);
+        else unreadable++;
+      }
+    } catch {
+      unreadable++;
+    }
+  }
+  return { sessions, skipped, unreadable };
+}
+
 export function setupChatHistory({ resume }) {
   const dialog = document.getElementById('historyDialog');
   const search = document.getElementById('historySearch');
@@ -67,10 +142,24 @@ export function setupChatHistory({ resume }) {
   const files = document.getElementById('historyFiles');
   const status = document.getElementById('historyStatus');
   const open = document.getElementById('resumeHistoryBtn');
+  const refresh = document.getElementById('refreshHistoryBtn');
   const warning = document.getElementById('historySaveWarning');
   const opened = new Map();
   const unsaved = new Set();
   let selectedId;
+
+  function mergeSessionMeta(existing, incoming) {
+    return {
+      ...existing,
+      ...incoming,
+      part: incoming.part || existing?.part || '',
+      summary: incoming.summary || existing?.summary || '',
+      has_model: Boolean(incoming.has_model || existing?.has_model),
+      version_count: Math.max(incoming.version_count || 0, existing?.version_count || 0),
+      llm_model: incoming.llm_model || existing?.llm_model || '',
+      thumbnail_url: incoming.thumbnail_url || existing?.thumbnail_url || '',
+    };
+  }
 
   function save(session) {
     opened.set(session.id, session);
@@ -97,6 +186,22 @@ export function setupChatHistory({ resume }) {
     }
   }
 
+  function downloadBackup(session) {
+    const payload = {
+      schema: 'cadagent-chat-v1',
+      ...session,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${session.id}.chat.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
   function showSession(session) {
     detail.replaceChildren();
     open.hidden = !session || !/^s_\d{8}_\d{6}_[0-9a-f]{6}$/u.test(session.id);
@@ -104,14 +209,40 @@ export function setupChatHistory({ resume }) {
       detail.textContent = '选择一条会话查看完整对话。';
       return;
     }
-    const title = document.createElement('h3');
-    title.textContent = sessionTitle(session);
     const header = document.createElement('div');
     header.className = 'history-session-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'history-title-wrap';
+    const title = document.createElement('h3');
+    title.textContent = sessionTitle(session);
     const meta = document.createElement('span');
-    meta.textContent = '对话预览 · ' + session.messages.length + ' 条消息';
-    header.append(title, meta);
+    const bits = [`${session.messages.length} 条消息`];
+    if (session.version_count > 0) bits.push(`v${session.version_count}`);
+    if (session.llm_model) bits.push(session.llm_model);
+    bits.push(session.id.length > 22 ? session.id.slice(-10) : session.id);
+    meta.textContent = bits.join(' · ');
+    titleWrap.append(title, meta);
+
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'sm';
+    exportBtn.textContent = '导出备份 .json';
+    exportBtn.onclick = () => downloadBackup(session);
+    header.append(titleWrap, exportBtn);
     detail.appendChild(header);
+
+    if (session.thumbnail_url) {
+      const thumbWrap = document.createElement('div');
+      thumbWrap.className = 'history-thumb-wrap';
+      const img = document.createElement('img');
+      img.src = session.thumbnail_url;
+      img.alt = '模型缩略图';
+      img.loading = 'lazy';
+      img.onerror = () => { thumbWrap.hidden = true; };
+      thumbWrap.appendChild(img);
+      detail.appendChild(thumbWrap);
+    }
+
     for (const message of session.messages) {
       const bubble = document.createElement('div');
       bubble.className = `msg ${message.role}${message.error ? ' err' : ''}`;
@@ -129,7 +260,7 @@ export function setupChatHistory({ resume }) {
     const query = search.value.trim().toLowerCase();
     const results = [...opened.values()]
       .map((session) => ({ session, match: session.messages.find((message) => message.text.toLowerCase().includes(query)) }))
-      .filter((entry) => entry.match)
+      .filter((entry) => entry.match || (query && (entry.session.part || '').toLowerCase().includes(query)))
       .sort((a, b) => b.session.messages.at(-1).time - a.session.messages.at(-1).time);
     list.replaceChildren();
     if (!results.length) {
@@ -145,11 +276,30 @@ export function setupChatHistory({ resume }) {
       row.setAttribute('aria-pressed', String(session.id === selectedId));
       const title = document.createElement('strong');
       title.textContent = sessionTitle(session);
+      const badges = document.createElement('div');
+      badges.className = 'history-badges';
+      if (session.part) {
+        const partTag = document.createElement('em');
+        partTag.className = 'history-badge';
+        partTag.textContent = session.part;
+        badges.appendChild(partTag);
+      }
+      if (session.has_model) {
+        const modelTag = document.createElement('em');
+        modelTag.className = 'history-badge ok';
+        modelTag.textContent = session.version_count > 0 ? `v${session.version_count} · 3D模型` : '3D模型';
+        badges.appendChild(modelTag);
+      }
+      const idTag = document.createElement('em');
+      idTag.className = 'history-badge id';
+      idTag.textContent = session.id.slice(-6);
+      badges.appendChild(idTag);
+
       const time = document.createElement('time');
       time.textContent = timestampFormat.format(session.messages.at(-1).time);
       const snippet = document.createElement('span');
-      snippet.textContent = searchPreview(query ? match.text : session.messages.at(-1).text, query);
-      row.append(title, time);
+      snippet.textContent = searchPreview(query && match ? match.text : session.messages.at(-1).text, query);
+      row.append(title, badges, time);
       if (snippet.textContent !== title.textContent) row.appendChild(snippet);
       row.onclick = () => {
         selectedId = session.id;
@@ -169,17 +319,29 @@ export function setupChatHistory({ resume }) {
       const runs = Array.isArray(data?.runs) ? data.runs : [];
       readSaved();
       let imported = 0;
+      let updated = 0;
       for (const item of runs) {
-        const session = readSession(JSON.stringify({ id: item?.id, messages: item?.messages }));
+        const session = readSession(JSON.stringify(item));
         if (!session) continue;
         const existing = opened.get(session.id);
-        if (!existing || session.messages.length > existing.messages.length) {
-          if (save(session) && !existing) imported++;
+        if (!existing) {
+          if (save(session)) imported++;
+        } else if (
+          session.messages.length > existing.messages.length
+          || session.thumbnail_url !== existing.thumbnail_url
+          || session.part !== existing.part
+        ) {
+          save(mergeSessionMeta(existing, session));
+          updated++;
         }
       }
       if (dialog.open) {
         render();
-        if (!silent && imported > 0) status.textContent = `已自动同步本地 ${imported} 条历史记录。`;
+        if (!silent) {
+          status.textContent = imported > 0
+            ? `已同步本地 ${imported} 条新记录。`
+            : (updated > 0 ? `已刷新 ${updated} 条记录信息。` : '本地记录已是最新。');
+        }
       }
     } catch {
       if (!silent && dialog.open) status.textContent = '无法连接本地历史记录接口，仅显示浏览器记录。';
@@ -209,6 +371,12 @@ export function setupChatHistory({ resume }) {
     search.focus();
     void syncServerRuns({ silent: false });
   };
+  if (refresh) {
+    refresh.onclick = () => {
+      status.textContent = '正在刷新本地 runs/…';
+      void syncServerRuns({ silent: false });
+    };
+  }
   document.getElementById('closeHistoryBtn').onclick = () => dialog.close();
   search.oninput = render;
   document.getElementById('importHistoryBtn').onclick = () => files.click();
@@ -216,22 +384,25 @@ export function setupChatHistory({ resume }) {
   files.onchange = async () => {
     importButton.disabled = true;
     readSaved();
+    const entries = [];
+    for (const file of files.files) {
+      entries.push({ name: file.name, text: await file.text() });
+    }
+    const { sessions, skipped, unreadable } = parseImportedSessionFiles(entries);
     let imported = 0;
     let existing = 0;
-    let unreadable = 0;
-    for (const file of files.files) {
-      try {
-        const session = importSession(await file.text(), file.name);
-        if (!session) unreadable++;
-        else if (opened.has(session.id)) existing++;
-        else if (save(session)) imported++;
-      } catch {
-        unreadable++;
-      }
+    for (const session of sessions) {
+      if (opened.has(session.id)) existing++;
+      else if (save(session)) imported++;
     }
     files.value = '';
     importButton.disabled = false;
-    status.textContent = `已导入 ${imported} 个会话${existing ? `，${existing} 个已存在` : ''}${unreadable ? `，${unreadable} 个文件无法导入` : ''}${unsaved.size ? '，部分记录未能保存' : ''}。`;
+    const parts = [`已导入 ${imported} 个会话`];
+    if (existing) parts.push(`${existing} 个已存在`);
+    if (skipped) parts.push(`已跳过 ${skipped} 个辅助文件`);
+    if (unreadable) parts.push(`${unreadable} 个文件无法导入`);
+    if (unsaved.size) parts.push('部分记录未能保存');
+    status.textContent = parts.join('，') + '。';
     render();
   };
   window.addEventListener('storage', (event) => {

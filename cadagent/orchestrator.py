@@ -1933,6 +1933,7 @@ class AgentSession:
             self.last_success_viewport = artifacts.viewport_after
         self._persist()
 
+        shutil.rmtree(self.session_dir / "live", ignore_errors=True)
         if report.passed:
             self.last_failed = False
             message = (
@@ -2518,11 +2519,87 @@ class AgentSession:
         )
 
     def _log_event(self, event: str, payload: dict[str, Any]) -> None:
+        safe_payload = dict(payload) if isinstance(payload, dict) else {"value": payload}
+        if event == "llm" and isinstance(safe_payload.get("raw"), str) and len(safe_payload["raw"]) > 1200:
+            raw_text = safe_payload["raw"]
+            safe_payload["raw"] = raw_text[:1200] + f"... [truncated {len(raw_text) - 1200} chars]"
         record = {
             "ts": datetime.now().isoformat(timespec="milliseconds"),
             "event": event,
-            "payload": payload,
+            "payload": safe_payload,
         }
         with self._log_lock:
             with self.conversation_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if event in {"user", "agent", "modify"}:
+                self._sync_chat_json(event, record["ts"], safe_payload)
+
+    def _sync_chat_json(self, event: str, ts_raw: str, payload: dict[str, Any]) -> None:
+        """Maintain a compact, human-readable chat.json alongside conversation.jsonl."""
+        chat_path = self.session_dir / "chat.json"
+        try:
+            epoch_ms = int(datetime.fromisoformat(ts_raw).timestamp() * 1000)
+        except ValueError:
+            epoch_ms = int(time.time() * 1000)
+        data: dict[str, Any] = {
+            "schema": "cadagent-chat-v1",
+            "id": self.session_id,
+            "updated_at": epoch_ms,
+            "part": self._part_type() or "",
+            "version": int(self.version or 0),
+            "llm_model": getattr(self.settings, "model", ""),
+            "messages": [],
+        }
+        if chat_path.is_file():
+            try:
+                loaded = json.loads(chat_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("messages"), list):
+                    data.update(loaded)
+            except Exception:
+                pass
+        messages: list[dict[str, Any]] = list(data.get("messages") or [])
+        if event == "modify" and isinstance(payload.get("patch"), dict):
+            changes = [
+                f"{k}={v}"
+                for k, v in payload["patch"].items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            if changes:
+                messages.append(
+                    {
+                        "role": "user",
+                        "text": f"调整参数 {'、'.join(changes)}",
+                        "error": False,
+                        "time": epoch_ms,
+                    }
+                )
+        elif event in {"user", "agent"}:
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                if event == "agent":
+                    text = re.sub(
+                        r"\s*STEP:\s+[^\n]*?model\.step；截图:\s+[^\n]*?viewport\.png",
+                        "",
+                        text,
+                    )
+                    questions = [
+                        q.get("text") or q.get("prompt")
+                        for q in (payload.get("questions") or [])
+                        if isinstance(q, dict) and isinstance(q.get("text") or q.get("prompt"), str)
+                    ]
+                    if questions:
+                        text += "\n" + "\n".join(f"• {q}" for q in questions)
+                error = payload.get("status") == "failed"
+                if not (messages and messages[-1].get("role") == event and messages[-1].get("text") == text):
+                    messages.append({"role": event, "text": text, "error": bool(error), "time": epoch_ms})
+        data["messages"] = messages
+        data["updated_at"] = epoch_ms
+        data["part"] = self._part_type() or data.get("part") or ""
+        data["version"] = int(self.version or 0)
+        data["llm_model"] = getattr(self.settings, "model", "") or data.get("llm_model") or ""
+        try:
+            tmp = chat_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(chat_path)
+        except OSError:
+            pass

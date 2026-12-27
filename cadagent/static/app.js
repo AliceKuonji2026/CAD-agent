@@ -1,4 +1,4 @@
-import { setupTheme, viewportPalette } from './theme.js';
+import { computeAdaptiveGridSpec, setupTheme, viewportPalette } from './theme.js';
 import { setupExports } from './studio-export.js';
 import { parameterChanges, setupVersionComparison } from './version-comparison.js';
 import { prepareExplosion, positionExplosion } from './exploded-view.js';
@@ -87,6 +87,7 @@ class CadViewport {
     this.controls.addEventListener('start', () => { this.keepFramed = false; });
     this.controls.addEventListener('change', () => {
       if (!this.container.hidden && this.container.clientWidth) markPreset(this.camera);
+      this.updateAdaptiveGrid();
     });
 
     // 3-point CAD studio lighting
@@ -101,13 +102,15 @@ class CadViewport {
     rim.position.set(0, 220, -140);
     this.scene.add(rim);
 
-    // XY ground grid (Z-up)
-    const grid = new THREE.GridHelper(340, 34, this.palette.major, this.palette.minor);
+    // XY ground grid (Z-up, dynamically scaled to model bounds & camera distance)
+    this.grid = new THREE.Group();
+    const initialSpec = computeAdaptiveGridSpec(null, 0);
+    this._gridSpec = initialSpec;
+    const grid = new THREE.GridHelper(initialSpec.size, initialSpec.divisions, this.palette.major, this.palette.minor);
     grid.material.transparent = true;
     grid.material.opacity = this.palette.gridOpacity;
     grid.rotation.x = Math.PI / 2;
-    this.grid = new THREE.Group();
-    this.gridAxes = new THREE.AxesHelper(28);
+    this.gridAxes = new THREE.AxesHelper(initialSpec.axesSize);
     this.gridAxes.visible = false;
     this.grid.add(grid, this.gridAxes);
     this.scene.add(this.grid);
@@ -179,18 +182,44 @@ class CadViewport {
     this._animate();
   }
 
+  updateAdaptiveGrid({ force = false } = {}) {
+    if (!this.grid) return;
+    const box = this.modelBox && !this.modelBox.isEmpty() ? this.displayBounds() : null;
+    const camDist = this.camera && this.controls ? this.camera.position.distanceTo(this.controls.target) : 0;
+    const spec = computeAdaptiveGridSpec(box, camDist);
+    const prev = this._gridSpec;
+    const sizeChanged = !prev || prev.size !== spec.size || prev.divisions !== spec.divisions;
+    const axesChanged = !prev || Math.abs(prev.axesSize - spec.axesSize) > 1;
+    if (force || sizeChanged) {
+      const oldGrid = this.grid.children[0];
+      const replacement = new THREE.GridHelper(spec.size, spec.divisions, this.palette.major, this.palette.minor);
+      oldGrid.geometry.dispose();
+      oldGrid.geometry = replacement.geometry;
+      oldGrid.material.opacity = this.palette.gridOpacity;
+      replacement.material.dispose();
+    }
+    if (force || axesChanged) {
+      const oldAxes = this.gridAxes;
+      const newAxes = new THREE.AxesHelper(spec.axesSize);
+      newAxes.visible = oldAxes.visible;
+      this.grid.remove(oldAxes);
+      oldAxes.geometry?.dispose?.();
+      oldAxes.material?.dispose?.();
+      this.gridAxes = newAxes;
+      this.grid.add(newAxes);
+    }
+    this.grid.position.set(spec.centerX, spec.centerY, spec.floorZ);
+    this._gridSpec = spec;
+  }
+
   applyPalette(palette, gridVisible) {
     this.grid.visible = gridVisible;
-    if (this.palette.major !== palette.major || this.palette.minor !== palette.minor) {
-      // GridHelper stores line colors in the geometry, not the material.
-      const grid = this.grid.children[0];
-      const replacement = new THREE.GridHelper(340, 34, palette.major, palette.minor);
-      grid.geometry.dispose();
-      grid.geometry = replacement.geometry;
-      replacement.material.dispose();
-      grid.material.opacity = palette.gridOpacity;
-    }
+    const colorsChanged = this.palette.major !== palette.major || this.palette.minor !== palette.minor;
+    const opacityChanged = this.palette.gridOpacity !== palette.gridOpacity;
     this.palette = palette;
+    if (colorsChanged || opacityChanged) {
+      this.updateAdaptiveGrid({ force: true });
+    }
     for (const {edges} of this.partMeshes) {
       edges.material.color.set(palette.edge);
       edges.material.opacity = palette.edgeOpacity;
@@ -262,7 +291,7 @@ class CadViewport {
     this.partMeshes = [];
     this.modelBox.makeEmpty();
     this.gridAxes.visible = false;
-    this.grid.position.z = 0;
+    this.updateAdaptiveGrid();
     this.clipGuide.visible = false;
     this.clearMeasure();
   }
@@ -320,6 +349,7 @@ class CadViewport {
     if (this === mainView) this.applyHighlight(selectedPartIds());
     this.applyWireframe(state.wireframe);
     this.applyExplode(this.explodeFactor);
+    this.updateAdaptiveGrid();
     this.setClip(this.clip);
     if (fitCamera || firstModel) this.setView('iso');
     else if (this.keepFramed) this.setView('fit');
@@ -869,9 +899,19 @@ const comparison = setupVersionComparison(mainView, container => {
   return view;
 }, showExplosionControls, editVersion);
 
-setupTheme((palette, gridVisible) => {
+function persistUiPreferences(partial) {
+  fetch('/api/ui/preferences', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(partial),
+  }).then((res) => (res.ok ? res.json() : null)).then((data) => {
+    if (data?.ui && state.config) state.config.ui = data.ui;
+  }).catch(() => {});
+}
+
+const themeController = setupTheme((palette, gridVisible) => {
   for (const view of comparison.allViews()) view.applyPalette(palette, gridVisible);
-});
+}, { onPersist: persistUiPreferences });
 
 // ---------------------------------------------------------------------------
 // UI Rendering & API Wiring
@@ -2057,9 +2097,18 @@ function buildModalDraftFromConfig(cfg) {
   };
 }
 
+function applyWireframeState(enabled, { persist = true } = {}) {
+  state.wireframe = Boolean(enabled);
+  el('wireBtn').setAttribute('aria-pressed', String(state.wireframe));
+  el('wireBtn').classList.toggle('active', state.wireframe);
+  for (const view of comparison.allViews()) view.applyWireframe(state.wireframe);
+  if (persist) persistUiPreferences({ wireframe: state.wireframe });
+}
+
 function saveCurrentTaskFormIntoDraft() {
   if (!modalDraft) return;
   const t = modalDraft.activeTask;
+  if (t === 'appearance') return;
   const d = modalDraft[t];
   if (t !== 'modeling') d.enabled = el('taskOverrideToggle').checked;
   d.provider = el('providerSelect').value;
@@ -2079,10 +2128,37 @@ function renderTaskTabs() {
   });
 }
 
+async function refreshRunsStats() {
+  const txt = el('runsStatsText');
+  if (!txt) return;
+  txt.textContent = '正在统计磁盘占用…';
+  try {
+    const res = await fetch('/api/runs/stats', { cache: 'no-store' });
+    if (!res.ok) throw new Error('stats failed');
+    const s = await res.json();
+    txt.textContent = `共 ${s.run_count} 个会话 · ${s.total_mb} MB（可清理 ${s.reclaimable_mb} MB，含 ${s.empty_dir_count} 个空目录、${s.cache_dir_count} 个缓存）`;
+  } catch {
+    txt.textContent = '无法获取 runs/ 磁盘统计。';
+  }
+}
+
 function loadTaskDraftIntoForm(taskKey) {
   if (!modalDraft) return;
   modalDraft.activeTask = taskKey;
   renderTaskTabs();
+  const isAppearance = taskKey === 'appearance';
+  el('apiConfigSection').hidden = isAppearance;
+  el('appearanceSection').hidden = !isAppearance;
+  el('testModelBtn').hidden = isAppearance;
+  if (isAppearance) {
+    const prefs = themeController.getPreferences();
+    el('prefThemeSelect').value = prefs.theme;
+    el('prefGridSelect').value = prefs.grid;
+    el('prefWireframeCheck').checked = Boolean(state.wireframe);
+    el('modelTestMsg').textContent = '界面设置会自动保存到本地配置文件。';
+    void refreshRunsStats();
+    return;
+  }
   const d = modalDraft[taskKey];
   const isTaskOverride = taskKey !== 'modeling';
   el('taskOverrideRow').hidden = !isTaskOverride;
@@ -2100,6 +2176,7 @@ function loadTaskDraftIntoForm(taskKey) {
 
 function updateTaskOverrideDisabledState() {
   if (!modalDraft) return;
+  if (modalDraft.activeTask === 'appearance') return;
   const disabled = modalDraft.activeTask !== 'modeling' && !el('taskOverrideToggle').checked;
   for (const id of ['providerSelect', 'modelSelect', 'modelInput', 'apiKeyInput', 'baseUrlInput']) {
     el(id).disabled = disabled;
@@ -2114,6 +2191,12 @@ async function loadConfig() {
   modalDraft = buildModalDraftFromConfig(state.config);
   loadTaskDraftIntoForm('modeling');
   renderModelPill(state.config);
+  if (state.config.ui) {
+    themeController.applyPreferences(state.config.ui, { persistLocal: true });
+    if (typeof state.config.ui.wireframe === 'boolean') {
+      applyWireframeState(state.config.ui.wireframe, { persist: false });
+    }
+  }
 }
 
 function renderModelPill(config) {
@@ -2251,10 +2334,7 @@ document.querySelectorAll('[data-view]').forEach((btn) => {
 });
 
 el('wireBtn').onclick = () => {
-  state.wireframe = !state.wireframe;
-  el('wireBtn').setAttribute('aria-pressed', String(state.wireframe));
-  el('wireBtn').classList.toggle('active', state.wireframe);
-  for (const view of comparison.allViews()) view.applyWireframe(state.wireframe);
+  applyWireframeState(!state.wireframe, { persist: true });
 };
 
 const directionButtons = [...document.querySelectorAll('[data-explode]')];
@@ -2552,12 +2632,56 @@ function closeModelModal() {
   el('modelBtn').focus();
 }
 
-el('modelBtn').onclick = () => {
+function openSettingsModal(initialTab = 'modeling') {
   if (!state.config) return;
   modalDraft = buildModalDraftFromConfig(state.config);
-  loadTaskDraftIntoForm('modeling');
+  loadTaskDraftIntoForm(initialTab);
   el('modelModal').classList.add('open');
-  el('providerSelect').focus();
+  if (initialTab === 'appearance') el('prefThemeSelect').focus();
+  else el('providerSelect').focus();
+}
+
+el('modelBtn').onclick = () => openSettingsModal('modeling');
+el('settingsBtn').onclick = () => openSettingsModal('appearance');
+el('prefThemeSelect').onchange = () => {
+  themeController.applyPreferences({ theme: el('prefThemeSelect').value }, { persistLocal: true });
+  persistUiPreferences({ theme: el('prefThemeSelect').value });
+};
+el('prefGridSelect').onchange = () => {
+  themeController.applyPreferences({ grid: el('prefGridSelect').value }, { persistLocal: true });
+  persistUiPreferences({ grid: el('prefGridSelect').value });
+};
+el('prefWireframeCheck').onchange = () => {
+  applyWireframeState(el('prefWireframeCheck').checked, { persist: true });
+};
+el('createShortcutBtn').onclick = async () => {
+  const btn = el('createShortcutBtn');
+  btn.disabled = true;
+  el('modelTestMsg').textContent = '正在创建桌面快捷方式…';
+  try {
+    const res = await fetch('/api/ui/desktop-shortcut', { method: 'POST' });
+    const data = await res.json();
+    el('modelTestMsg').textContent = (data.ok ? '✅ ' : '❌ ') + (data.message || '操作完成');
+  } catch {
+    el('modelTestMsg').textContent = '创建快捷方式失败。';
+  } finally {
+    btn.disabled = false;
+  }
+};
+el('cleanupRunsBtn').onclick = async () => {
+  const btn = el('cleanupRunsBtn');
+  btn.disabled = true;
+  el('modelTestMsg').textContent = '正在清理空目录与中间缓存…';
+  try {
+    const res = await fetch('/api/runs/cleanup', { method: 'POST' });
+    const data = await res.json();
+    el('modelTestMsg').textContent = `✅ 已释放 ${data.freed_mb ?? 0} MB（删除 ${data.removed_empty_dirs ?? 0} 个空目录、${data.removed_cache_dirs ?? 0} 个缓存目录）`;
+    await refreshRunsStats();
+  } catch {
+    el('modelTestMsg').textContent = '清理失败，本地服务未返回结果。';
+  } finally {
+    btn.disabled = false;
+  }
 };
 el('closeModalBtn').onclick = closeModelModal;
 el('cancelModelBtn').onclick = closeModelModal;
@@ -2632,6 +2756,11 @@ const gatherApplyReq = () => {
       model: c.model,
       api_key: c.api_key || null,
       base_url: c.base_url,
+    },
+    ui: {
+      theme: el('prefThemeSelect').value,
+      grid: el('prefGridSelect').value,
+      wireframe: el('prefWireframeCheck').checked,
     },
   };
 };

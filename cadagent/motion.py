@@ -811,6 +811,9 @@ def _try_rigid_notebook_motion(
         w2 = round(w1 + dq, 6)
     probe_values = [round(q_baked, 6), round(q_baked + dq, 6), round(q_baked + 2.0 * dq, 6), w1, w2]
     try:
+        sub_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             [
                 sys.executable,
@@ -830,6 +833,7 @@ def _try_rigid_notebook_motion(
             errors="replace",
             timeout=max(30, min(timeout_s, 120)),
             env=_sub_env(),
+            **sub_kwargs,
         )
     except subprocess.TimeoutExpired:
         return None
@@ -1042,6 +1046,9 @@ def bake_motion_sequence(
         exp_base = _expand_overrides_for_notebook(ws_dir / entry_name, dict(plan.params))
         if param not in exp_base:
             exp_base[param] = plan.params[param]
+        sub_kwargs_m: dict[str, Any] = {}
+        if sys.platform == "win32":
+            sub_kwargs_m["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             [
                 sys.executable,
@@ -1058,6 +1065,7 @@ def bake_motion_sequence(
             text=True,
             encoding="utf-8",
             errors="replace",
+            **sub_kwargs_m,
             timeout=max(40, min(timeout_s, 180)),
             env=_sub_env(),
         )

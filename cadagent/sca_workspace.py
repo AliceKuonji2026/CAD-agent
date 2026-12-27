@@ -478,6 +478,11 @@ def check_notebook_interference_safe(
         f"check_assembly_interference(entries, max_pairs={int(max_pairs)}, time_budget_s={float(time_budget_s)}, stream_prefix=_INTER_PAIR_PREFIX)"
     )
     try:
+        sub_kwargs: dict[str, Any] = (
+            {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+            if os.name == "nt"
+            else {}
+        )
         proc = subprocess.run(
             [sys.executable, "-s", "-u", "-c", driver],
             cwd=ws_root,
@@ -487,6 +492,7 @@ def check_notebook_interference_safe(
             encoding="utf-8",
             errors="replace",
             timeout=max(16.0, float(time_budget_s) + 12.0),
+            **sub_kwargs,
         )
         return _parse_streamed_interference_pairs(proc.stdout or "")
     except subprocess.TimeoutExpired as exc:
@@ -570,6 +576,11 @@ def check_dynamic_assembly_interference(
     base_val = float((base_overrides or {}).get(drive_param, defaults.get(drive_param, 0.0)) or 0.0)
     values = [float(base_val + offset) for offset in poses]
     try:
+        sub_kwargs: dict[str, Any] = (
+            {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+            if os.name == "nt"
+            else {}
+        )
         proc = subprocess.run(
             [
                 sys.executable,
@@ -590,6 +601,7 @@ def check_dynamic_assembly_interference(
             encoding="utf-8",
             errors="replace",
             timeout=max(16.0, float(time_budget_s) + 12.0),
+            **sub_kwargs,
         )
         return _parse_streamed_interference_pairs(proc.stdout or "", prefix=_DYN_HIT_PREFIX)
     except subprocess.TimeoutExpired as exc:
@@ -697,6 +709,7 @@ def _update_live_preview(
             tmp_m = manifest_path.with_suffix(".json.tmp")
             tmp_m.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp_m.replace(manifest_path)
+            _prune_unreferenced_live_stls(live_preview_dir, manifest)
             return bool(built), exported_recs
 
         manifest["parts"][entry_name] = exported_recs
@@ -740,9 +753,35 @@ def _update_live_preview(
         tmp_m = manifest_path.with_suffix(".json.tmp")
         tmp_m.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp_m.replace(manifest_path)
+        _prune_unreferenced_live_stls(live_preview_dir, manifest)
         return bool(built), all_recs
     except Exception:
         return False, []
+
+
+def _prune_unreferenced_live_stls(live_preview_dir: Path, manifest: dict[str, Any]) -> None:
+    """Remove stale STL files in ``live/parts`` that are no longer referenced by manifest."""
+    parts_dir = live_preview_dir / "parts"
+    if not parts_dir.is_dir():
+        return
+    keep: set[str] = set()
+    if manifest.get("mode") == "assembly":
+        for rec in manifest.get("assembly_parts") or []:
+            rel = str(rec.get("stl") or "")
+            if rel:
+                keep.add(Path(rel).name)
+    else:
+        for recs in (manifest.get("parts") or {}).values():
+            for rec in recs or []:
+                rel = str(rec.get("stl") or "")
+                if rel:
+                    keep.add(Path(rel).name)
+    for stl in parts_dir.glob("*.stl"):
+        if stl.name not in keep:
+            try:
+                stl.unlink()
+            except OSError:
+                pass
 
 
 def _execute_notebook_probe_inproc(
@@ -914,6 +953,11 @@ def run_workspace_notebook(
 
     started = time.perf_counter()
     try:
+        sub_kwargs: dict[str, Any] = (
+            {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+            if os.name == "nt"
+            else {}
+        )
         proc = subprocess.run(
             [sys.executable, "-s", "-c", driver],
             cwd=ws_root,
@@ -923,6 +967,7 @@ def run_workspace_notebook(
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            **sub_kwargs,
         )
         returncode = proc.returncode
         stdout = proc.stdout or ""
@@ -1060,6 +1105,11 @@ def render_workspace_preview(
 
     started = time.perf_counter()
     try:
+        sub_kwargs: dict[str, Any] = (
+            {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+            if os.name == "nt"
+            else {}
+        )
         proc = subprocess.run(
             [sys.executable, "-s", "-c", driver],
             cwd=ws_root,
@@ -1069,6 +1119,7 @@ def render_workspace_preview(
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            **sub_kwargs,
         )
         returncode = proc.returncode
         stdout = proc.stdout or ""
@@ -1132,6 +1183,11 @@ def _try_capture_scadpkg(
             if key in os.environ:
                 env[key] = os.environ[key]
     try:
+        sub_kwargs: dict[str, Any] = (
+            {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+            if os.name == "nt"
+            else {}
+        )
         proc = subprocess.run(
             [sys.executable, "-s", "-c", driver],
             cwd=ws_root,
@@ -1141,6 +1197,7 @@ def _try_capture_scadpkg(
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            **sub_kwargs,
         )
         return proc.returncode == 0 and pkg_path.is_file() and pkg_path.stat().st_size > 0
     except Exception:

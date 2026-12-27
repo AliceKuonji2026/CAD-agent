@@ -2584,6 +2584,394 @@ def test_infra_mode_toggle_and_verify_deliverables_script(tmp_path, monkeypatch)
     assert audit["vol_diff_pct"] <= 0.5
 
 
+def test_motion_track_analytic_chain_links(tmp_path):
+    import math
+    import numpy as np
+    from cadagent.motion import bake_motion_sequence
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+
+    gear_nb = """# /// script
+# [tool.simplecadapi]
+# id = "gear"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(radius=30.0, height=4.0, bottom_face_center=(0.0, -2.0, 0.0), axis=(0.0, 1.0, 0.0))
+    part = scad.make_part_rpart("gear", sol, name="链轮")
+    return (part,)
+"""
+    link_nb = """# /// script
+# [tool.simplecadapi]
+# id = "chain_link"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(8.0, 6.0, 4.0, bottom_face_center=(0.0, 0.0, -2.0))
+    part = scad.make_part_rpart("chain_link", sol, name="链节")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "track_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return math, scad
+@app.cell
+def _():
+    crank_angle = 0.0
+    return (crank_angle,)
+@app.cell
+def _(scad):
+    gear = scad.use("gear.py")
+    link = scad.use("chain_link.py")
+    return gear, link
+@app.cell
+def _(math, scad, crank_angle, gear, link):
+    th = math.radians(crank_angle)
+    R = 32.0
+    N = 16
+    L = 2.0 * math.pi * R
+    ds = R * th
+    c, s = math.cos(th), math.sin(th)
+    g_pl = scad.make_placement_rplacement(origin=(0.0, 0.0, 0.0), x_axis=(c, 0.0, -s), y_axis=(0.0, 1.0, 0.0))
+    asm = scad.make_assembly_rassembly("track_asm", name="链条同步测试")
+    asm = scad.add_component_rassembly(asm, gear, "gear", g_pl, name="链轮")
+    for k in range(N):
+        sk = (k * (L / N) + ds) % L
+        phi = 0.5 * math.pi - sk / R
+        px, pz = R * math.cos(phi), R * math.sin(phi)
+        tx, tz = math.sin(phi), -math.cos(phi)
+        l_pl = scad.make_placement_rplacement(origin=(px, 0.0, pz), x_axis=(tx, 0.0, tz), y_axis=(0.0, 1.0, 0.0))
+        asm = scad.add_component_rassembly(asm, link, f"chain_link_{k}", l_pl, name=f"链节 {k+1}")
+    return (asm,)
+"""
+    sdir = tmp_path / "sess"
+    ws = sdir / "workspace"
+    v1 = sdir / "v1"
+    v1.mkdir(parents=True)
+    write_workspace_file(ws, "gear.py", gear_nb)
+    write_workspace_file(ws, "chain_link.py", link_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    plan = ModelPlan.model_validate(
+        {
+            "part": "track_asm",
+            "summary": "链条同步测试",
+            "params": {"crank_angle": 0.0},
+            "features": [{"id": "sca_notebook", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws)}}],
+            "checks": [],
+        }
+    )
+    seq = bake_motion_sequence(plan, sdir, v1, param="crank_angle", start=0.0, end=360.0, steps=18)
+    assert seq["format"] == "rigid_v3"
+    assert seq["analytic_all"] is True
+    assert seq["tracks"]["chain_link"]["count"] == 16
+    assert seq["analytic"]["chain_link_0"]["type"] == "track"
+
+    # Evaluate link 0 at continuous crank_angle = 517.3 deg
+    q = 517.3
+    d0 = seq["analytic"]["chain_link_0"]
+    tr = seq["tracks"][d0["track_id"]]
+    n_tr = tr["count"]
+    u = (d0["index"] + d0["rate"] * (q - d0["q0"])) % n_tr
+    i0 = int(math.floor(u)) % n_tr
+    frac = u - math.floor(u)
+    p0 = np.array(tr["origins"][i0])
+    p1 = np.array(tr["origins"][(i0 + 1) % n_tr])
+    approx_pt = (1.0 - frac) * p0 + frac * p1
+    phi_exp = 0.5 * math.pi - math.radians(q)
+    exp_pt = np.array([32.0 * math.cos(phi_exp), 0.0, 32.0 * math.sin(phi_exp)])
+    assert np.linalg.norm(approx_pt - exp_pt) < 0.7
+
+
+def test_motion_four_bar_dense_catmull_rom_no_pin_drift(tmp_path):
+    import math
+    import numpy as np
+    from cadagent.motion import bake_motion_sequence
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+
+    bar_nb = """# /// script
+# [tool.simplecadapi]
+# id = "bar"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_box_rsolid(20.0, 8.0, 6.0, bottom_face_center=(10.0, 0.0, -3.0))
+    part = scad.make_part_rpart("bar", sol, name="连杆")
+    return (part,)
+"""
+    pin_nb = """# /// script
+# [tool.simplecadapi]
+# id = "pin"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(radius=3.0, height=12.0, bottom_face_center=(0.0, 0.0, -6.0))
+    part = scad.make_part_rpart("pin", sol, name="销轴")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "four_bar_mini"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import math
+    import simplecadapi as scad
+    return math, scad
+@app.cell
+def _():
+    crank_angle = 0.0
+    return (crank_angle,)
+@app.cell
+def _(scad):
+    bar = scad.use("bar.py")
+    pin = scad.use("pin.py")
+    return bar, pin
+@app.cell
+def _(math, scad, crank_angle, bar, pin):
+    ground_len, crank_len, coupler_len, rocker_len = 120.0, 40.0, 100.0, 80.0
+    th2 = math.radians(crank_angle)
+    ax, ay = crank_len * math.cos(th2), crank_len * math.sin(th2)
+    dx, dy = ground_len - ax, -ay
+    dist = math.hypot(dx, dy)
+    alpha = math.atan2(dy, dx)
+    cos_b = max(-1.0, min(1.0, (coupler_len ** 2 + dist ** 2 - rocker_len ** 2) / (2.0 * coupler_len * dist)))
+    th3 = alpha + math.acos(cos_b)
+    bx, by = ax + coupler_len * math.cos(th3), ay + coupler_len * math.sin(th3)
+    th4 = math.atan2(by, bx - ground_len)
+
+    def _pl(origin, ang):
+        return scad.make_placement_rplacement(origin=origin, x_axis=(math.cos(ang), math.sin(ang), 0.0), y_axis=(-math.sin(ang), math.cos(ang), 0.0))
+
+    asm = scad.make_assembly_rassembly("four_bar_mini", name="四连杆")
+    asm = scad.add_component_rassembly(asm, bar, "crank", _pl((0.0, 0.0, 0.0), th2), name="曲柄")
+    asm = scad.add_component_rassembly(asm, bar, "coupler", _pl((ax, ay, 8.0), th3), name="连杆")
+    asm = scad.add_component_rassembly(asm, bar, "rocker", _pl((ground_len, 0.0, 0.0), th4), name="摇杆")
+    asm = scad.add_component_rassembly(asm, pin, "pin_a", scad.make_placement_rplacement(origin=(ax, ay, 0.0)), name="销轴A")
+    asm = scad.add_component_rassembly(asm, pin, "pin_b", scad.make_placement_rplacement(origin=(bx, by, 0.0)), name="销轴B")
+    return (asm,)
+"""
+    sdir = tmp_path / "sess"
+    ws = sdir / "workspace"
+    v1 = sdir / "v1"
+    v1.mkdir(parents=True)
+    write_workspace_file(ws, "bar.py", bar_nb)
+    write_workspace_file(ws, "pin.py", pin_nb)
+    write_workspace_file(ws, "product.py", asm_nb)
+    plan = ModelPlan.model_validate(
+        {
+            "part": "four_bar_mini",
+            "summary": "四连杆",
+            "params": {"crank_angle": 0.0},
+            "features": [{"id": "sca_notebook", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws)}}],
+            "checks": [],
+        }
+    )
+    seq = bake_motion_sequence(plan, sdir, v1, param="crank_angle", start=0.0, end=360.0, steps=72)
+    assert seq["analytic_all"] is False
+    frames = seq["frames"]
+    assert len(frames) == 72
+
+    def cr_xy(p0, p1, p2, p3, t=0.5):
+        t2, t3 = t * t, t * t * t
+        return 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+
+    # Check pin_a vs coupler origin XY drift AND pin_b vs true analytical B across all mid-frames
+    max_drift = 0.0
+    n = len(frames)
+    for i in range(n):
+        ip = (i - 1 + n) % n
+        i1 = (i + 1) % n
+        i2 = (i + 2) % n
+        pa_mid = cr_xy(
+            np.array(frames[ip]["origins"]["pin_a"][:2]),
+            np.array(frames[i]["origins"]["pin_a"][:2]),
+            np.array(frames[i1]["origins"]["pin_a"][:2]),
+            np.array(frames[i2]["origins"]["pin_a"][:2]),
+        )
+        cp_mid = cr_xy(
+            np.array(frames[ip]["origins"]["coupler"][:2]),
+            np.array(frames[i]["origins"]["coupler"][:2]),
+            np.array(frames[i1]["origins"]["coupler"][:2]),
+            np.array(frames[i2]["origins"]["coupler"][:2]),
+        )
+        max_drift = max(max_drift, float(np.linalg.norm(pa_mid - cp_mid)))
+
+        pb_mid = cr_xy(
+            np.array(frames[ip]["origins"]["pin_b"][:2]),
+            np.array(frames[i]["origins"]["pin_b"][:2]),
+            np.array(frames[i1]["origins"]["pin_b"][:2]),
+            np.array(frames[i2]["origins"]["pin_b"][:2]),
+        )
+        q_mid = frames[i]["value"] + 2.5
+        th2 = math.radians(q_mid)
+        ax, ay = 40.0 * math.cos(th2), 40.0 * math.sin(th2)
+        dx, dy = 120.0 - ax, -ay
+        dist = math.hypot(dx, dy)
+        cos_b = max(-1.0, min(1.0, (100.0 ** 2 + dist ** 2 - 80.0 ** 2) / (2.0 * 100.0 * dist)))
+        th3 = math.atan2(dy, dx) + math.acos(cos_b)
+        b_exact = np.array([ax + 100.0 * math.cos(th3), ay + 100.0 * math.sin(th3)])
+        max_drift = max(max_drift, float(np.linalg.norm(pb_mid - b_exact)))
+
+    assert max_drift < 0.02, f"mid-frame pin drift too large: {max_drift:.4f} mm"
+
+
+def test_design_playbooks_match_casual_prompts_and_inject(tmp_path, monkeypatch):
+    from cadagent.design_playbooks import match_design_playbook
+
+    for prompt, expected_id in [
+        ("生成一个山地自行车模型，有链条齿轮传动功能", "bicycle"),
+        ("做一个四连杆", "four_bar"),
+        ("做一个手机支架", "phone_stand"),
+        ("做一个机械臂", "robot_arm"),
+        ("做一个无线鼠标", "mouse"),
+    ]:
+        pid, body = match_design_playbook(prompt)
+        assert pid == expected_id
+        assert len(body) > 80
+
+    # MockLLM must NOT inject SCA playbooks; baseline infra also skips playbook injection
+    s_mock = AgentSession(settings=Settings(provider="mock", runs_dir=tmp_path / "r1", project_root=PROJECT_ROOT))
+    assert "自动领域工程设计蓝图" not in s_mock._messages("plan", "做一个手机支架")[0]["content"]
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "optimized")
+    s_live = AgentSession(
+        settings=Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test", runs_dir=tmp_path / "r2", project_root=PROJECT_ROOT)
+    )
+    sys_msg = s_live._messages("plan", "做一个山地自行车")[0]["content"]
+    assert "自动领域工程设计蓝图（bicycle" in sys_msg
+    assert "chain_link.py" in sys_msg
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "baseline")
+    sys_base = s_live._messages("plan", "做一个山地自行车")[0]["content"]
+    assert "自动领域工程设计蓝图" not in sys_base
+
+
+def test_agents_harness_recovers_from_length_behavior_error(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from cadagent.agents_harness import run_openai_agents_harness
+
+    class FakeModelBehaviorError(Exception):
+        pass
+
+    class FakeMaxTurnsExceeded(Exception):
+        pass
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            pass
+
+        async def close(self):
+            return None
+
+    attempts = {"count": 0}
+    prompts_seen = []
+
+    class FakeRunner:
+        @staticmethod
+        def run_streamed(agent, *, input, max_turns=48):
+            prompts_seen.append(input)
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise FakeModelBehaviorError(
+                    "Chat Completions stream terminated with finish_reason='length' but produced no assistant text, tool call, or refusal."
+                )
+
+            class _Res:
+                final_output = '{"part": "recovered_part", "summary": "ok", "params": {"W": 20.0}, "code": "RESULT = scad.make_box_rsolid(P[\'W\'], 10.0, 5.0)", "checks": []}'
+                context_wrapper = SimpleNamespace(usage=SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15, requests=1))
+                raw_responses = []
+
+                async def stream_events(self):
+                    if False:
+                        yield None
+
+            return _Res()
+
+    fake_agents = ModuleType("agents")
+    fake_agents.Agent = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.ModelSettings = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.OpenAIChatCompletionsModel = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.RawResponsesStreamEvent = type("RawResponsesStreamEvent", (), {})
+    fake_agents.Runner = FakeRunner
+    fake_agents.ToolsToFinalOutputResult = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.function_tool = lambda fn: fn
+    fake_agents.set_tracing_disabled = lambda flag: None
+
+    fake_exc = ModuleType("agents.exceptions")
+    fake_exc.MaxTurnsExceeded = FakeMaxTurnsExceeded
+    fake_exc.ModelBehaviorError = FakeModelBehaviorError
+
+    fake_openai = ModuleType("openai")
+    fake_openai.AsyncOpenAI = FakeAsyncOpenAI
+
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+    monkeypatch.setitem(sys.modules, "agents.exceptions", fake_exc)
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    traces = []
+    settings = Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT)
+    plan = run_openai_agents_harness(
+        settings=settings,
+        system_instructions="sys",
+        user_prompt="做一个山地自行车",
+        workspace_dir=tmp_path / "ws",
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        on_trace=traces.append,
+    )
+    assert attempts["count"] == 2
+    assert plan["part"] == "recovered_part"
+    assert any(t["action"] == "length_retry" for t in traces)
+    assert "续接执行指令" in prompts_seen[1]
+
+
+def test_diagnostic_hints_cover_std_gear_and_forbidden_import():
+    from cadagent.harness import _diagnostic_hint_from_stderr
+
+    gear_hint = _diagnostic_hint_from_stderr("AttributeError: module 'simplecadapi' has no attribute 'make_spur_gear_rsolid'")
+    assert "scad.std.gear.make_spur_gear_rsolid" in gear_hint
+
+    imp_hint = _diagnostic_hint_from_stderr("source rejected: forbidden import: time")
+    assert "禁止导入" in imp_hint
+
+
+
 
 
 

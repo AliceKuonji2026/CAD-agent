@@ -171,10 +171,11 @@
 - **零件局部坐标正则化**：每个运动零件（齿轮、曲柄、连杆、摇杆、踏板、轮毂等）在其自身 `.py` 中**围绕局部原点/局部转轴建模**（不要把 `crank_angle` / `drive_angle` 传进零件几何体内部重新拉伸/旋转），只接收尺寸参数。
 - **在总装 `product.py` 中通过 `Placement` 驱动运动**：
   - **啮合齿轮副**：主齿轮绕自身轴线转 `drive_angle`，从动齿轮转 `-drive_angle * z1 / z2 + phase_offset_deg`（其中 `phase_offset_deg = 180.0 / z2` 让齿峰对齿槽准确啮合）；
-  - **完整自行车**：必须包含**车头（头管 + 把立 + 车把 + 左右把套）**、**座管 + 人体工学坐垫**、**闭合双链板滚子链条（左右两侧链板在 Y 向跨骑于 `chainline ± (gear_t/2 + 0.4..2.0)` 夹住牙盘/飞轮厚度的两侧并向内包络至 `pitch_r - 3.5` 齿根深处，再由沿上下公切线及前后分度圆齿槽分布的圆柱滚子连接，严禁做成悬在齿顶外 `tip + 1.5mm` 的空心光面飘带，同时保证链条与齿体布尔零穿模且视觉上真实咬合齿圈！）**、三角车架与双前叉、前后辐条轮胎轮组、前牙盘与左右曲柄、左右脚踏板、后飞轮；其中牙盘/曲柄转 `crank_angle`，踏板在曲柄末端位姿反向保平，后飞轮与后轮按齿数比 `crank_angle * z_front / z_rear` 转动，前轮按相同线速度同步转动；
+  - **完整自行车**：必须包含**车头（头管 + 把立 + 车把 + 左右把套）**、**座管 + 人体工学坐垫**、**可动分节滚子链条（在 `chain_link.py` 建单节滚子+双侧跨骑链板 `chainline ± 3.3`，再在 `product.py` 中围绕前后公切线与齿槽包角循环 `add_component_rassembly` 生成 `chain_link_0..N-1` 并随 `ds = rp1 * th` 沿着环路同步推进；严禁做成一整条固定不动或浮在齿顶外的飘带！）**、三角车架与双前叉、前后辐条轮胎轮组、前牙盘（须用 `scad.std.gear.make_spur_gear_rsolid(n_teeth=..., module=..., gear_height=...)`）与左右曲柄、左右脚踏板、后飞轮；其中牙盘/曲柄转 `crank_angle`，踏板在曲柄末端位姿反向保平，后飞轮与后轮按齿数比 `crank_angle * z_front / z_rear` 转动，前轮按相同线速度同步转动；
   - **多轴工业机械臂（如六轴机械臂）**：
     - 拆分为 7 个独立 Marimo 零件笔记本：`arm_base.py`（四孔安装底座）、`arm_turret.py`（回转腰座 J1）、`arm_upper.py`（大臂 J2）、`arm_forearm.py`（小臂 J3）、`arm_wrist_pitch.py`（腕部俯仰 J4/J5）、`arm_wrist_roll.py`（腕部旋转法兰 J6）、`arm_gripper.py`（双指平行夹爪）与 `product.py` 总装；
     - 每个连杆零件须以**自身输入关节轴心为局部原点**建模；
     - 在 `product.py` 中把所有静态 `scad.use(...)` 放在独立 `@app.cell`，并在独立 cell 暴露 `demo_phase`（0~360° 联动演示周期，内部用三角函数平滑驱动 `j1_deg..j6_deg` 摆动）以及各独立关节角 `j1_deg..j6_deg` 与 `gripper_open`，通过逐级刚体正运动学 `Placement` 组合精确铰接（零悬空、零错位）；
     - **全行程避让规范**：对带转动/摆动关节的装配体（如机械臂、四连杆），须用 `run_notebook(..., overrides_json='{"demo_phase": 90}')` / `180` / `270` 检查全程关键姿态无碰撞干涉。
-  - **四连杆机构**：机架固定，通过闭环三角公式 (`atan2` / 余弦定理) 算出连杆角与摇杆角后，用 `make_placement_rplacement(origin=..., x_axis=(cos(th), sin(th), 0), y_axis=(-sin(th), cos(th), 0))` 定位各连杆与销轴。
+  - **四连杆机构**：机架固定，通过闭环三角公式 (`atan2` / 余弦定理) 算出连杆角与摇杆角后，用 `make_placement_rplacement(origin=..., x_axis=(cos(th), sin(th), 0), y_axis=(-sin(th), cos(th), 0))` 定位各连杆与销轴；固定铰销轴头部朝下置于机架底面下方、顶面止于中层杆顶面 `-0.1mm`，严禁固定销轴头部凸入上层连杆引发扫掠穿模。
+  - **效率与工具规则**：`probe` 代码禁止 `import time` / `os` / `sys`；多文件装配先快速写入零件模块并尽早 `run_notebook` 验证，避免单轮超长思考导致长度截断。

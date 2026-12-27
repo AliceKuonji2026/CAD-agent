@@ -102,9 +102,12 @@ def run_openai_agents_harness(
     )
     from openai import AsyncOpenAI
     try:
-        from agents.exceptions import MaxTurnsExceeded
+        from agents.exceptions import MaxTurnsExceeded, ModelBehaviorError
     except Exception:
         class MaxTurnsExceeded(Exception):
+            pass
+
+        class ModelBehaviorError(Exception):
             pass
 
     set_tracing_disabled(True)
@@ -445,7 +448,7 @@ def run_openai_agents_harness(
             return ToolsToFinalOutputResult(is_final_output=True, final_output="SUBMITTED_OK")
         return ToolsToFinalOutputResult(is_final_output=False)
 
-    async def _run_async() -> str:
+    async def _run_async(prompt_text: str) -> str:
         t_run = time.perf_counter()
         result: Any = None
         client = AsyncOpenAI(
@@ -461,9 +464,14 @@ def run_openai_agents_harness(
                 should_replay_reasoning_content=True if is_reasoner else None,
             )
             model_settings = ModelSettings() if is_reasoner else ModelSettings(temperature=settings.temperature)
+            concise_instructions = (
+                system_instructions
+                + "\n\n【执行效率纪律】保持单轮推理简明扼要，避免在思考中冗长推导导致长度截断；"
+                "直接分步调用 write_file、run_notebook、render_preview 与 submit_workspace 完成建模。"
+            )
             agent = Agent(
                 name="SimpleCADAgent",
-                instructions=system_instructions,
+                instructions=concise_instructions,
                 model=model,
                 model_settings=model_settings,
                 tools=[
@@ -480,7 +488,7 @@ def run_openai_agents_harness(
                 ],
                 tool_use_behavior=_stop_when_submitted,
             )
-            result = Runner.run_streamed(agent, input=user_prompt, max_turns=max_turns)
+            result = Runner.run_streamed(agent, input=prompt_text, max_turns=max_turns)
             async for event in result.stream_events():
                 if on_stream is None:
                     continue
@@ -534,29 +542,60 @@ def run_openai_agents_harness(
         except ValueError:
             pass
 
-    try:
-        final_text = asyncio.run(_run_async())
-    except MaxTurnsExceeded as exc:
-        _emit_trace("max_turns", f"达到最大轮次上限 ({max_turns})，尝试自动提交已验证工作区", False, 0)
-        final_text = ""
-        if submitted.get("plan") is None and not last_good_notebook:
-            files = list_workspace_files(workspace_dir)
-            candidates = [
-                str(f["path"])
-                for f in files
-                if f.get("kind") == "assembly" or f.get("path") == "product.py"
-            ] + [str(f["path"]) for f in files if str(f.get("path", "")).endswith(".py")]
-            seen: set[str] = set()
-            for cand in candidates:
-                if cand in seen:
-                    continue
-                seen.add(cand)
-                chk = run_workspace_notebook(workspace_dir, cand, timeout_s=min(int(timeout_s or 120), 120))
-                if chk.get("ok"):
-                    last_good_notebook.append((cand, str(chk.get("kind") or "")))
-                    break
-        if submitted.get("plan") is None and not last_good_notebook:
-            raise exc
+    def _try_recover_workspace() -> bool:
+        if submitted.get("plan") is not None or last_good_notebook:
+            return True
+        files = list_workspace_files(workspace_dir)
+        candidates = [
+            str(f["path"])
+            for f in files
+            if f.get("kind") == "assembly" or f.get("path") == "product.py"
+        ] + [str(f["path"]) for f in files if str(f.get("path", "")).endswith(".py")]
+        seen: set[str] = set()
+        for cand in candidates:
+            if cand in seen:
+                continue
+            seen.add(cand)
+            chk = run_workspace_notebook(workspace_dir, cand, timeout_s=min(int(timeout_s or 120), 120))
+            if chk.get("returncode") == 0 and chk.get("product_kind") in {"Assembly", "Part"}:
+                last_good_notebook.append((cand, str(chk.get("product_kind") or "")))
+                return True
+        return False
+
+    final_text = ""
+    current_prompt = user_prompt
+    for attempt in range(3):
+        try:
+            final_text = asyncio.run(_run_async(current_prompt))
+            break
+        except MaxTurnsExceeded as exc:
+            _emit_trace("max_turns", f"达到最大轮次上限 ({max_turns})，尝试自动提交已验证工作区", False, 0)
+            final_text = ""
+            if not _try_recover_workspace():
+                raise exc
+            break
+        except ModelBehaviorError as exc:
+            msg = str(exc)
+            is_len = ("length" in msg.lower()) or ("no assistant text" in msg.lower())
+            if is_len and attempt < 2:
+                _emit_trace("length_retry", f"单轮输出超出长度上限，续接重试 ({attempt + 1}/2)", False, 0)
+                existing = [str(f.get("path") or "") for f in list_workspace_files(workspace_dir)]
+                existing_note = f"当前工作区已有文件：{existing}。" if existing else "当前工作区尚未写入零件文件。"
+                current_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"【续接执行指令（第 {attempt + 1} 次恢复）】上一轮因单次思考/输出过长触发 length 中断。"
+                    f"{existing_note}"
+                    "请不要再在思考中做冗长推导或总结，立即精简推理并分步调用工具："
+                    "用 write_file 写入各零件和 product.py -> 用 run_notebook 验证通过 -> 立即 submit_workspace。"
+                )
+                continue
+            _emit_trace("length_retry", f"续接失败: {msg[:120]}", False, 0)
+            if _try_recover_workspace():
+                final_text = ""
+                break
+            raise ValueError(
+                "模型单轮推理超出输出长度上限，未能完成提交；建议点击「继续自动修复」或「简化特征重试」。"
+            ) from exc
 
     if submitted.get("plan") is not None:
         return submitted["plan"]

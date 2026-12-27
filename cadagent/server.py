@@ -107,7 +107,7 @@ class MotionBakeRequest(BaseModel):
     param: str
     start: float
     end: float
-    steps: int = Field(default=24, ge=4, le=48)
+    steps: int = Field(default=36, ge=4, le=96)
     loop: bool | None = None
 
 

@@ -15,6 +15,7 @@ import {
 } from './live-feedback.js';
 import { describeModel, collectPartGroups, parametersForGroups, spokeParameter } from './model-inspector.js';
 import { invalidParameter, setupParamPanel, validParameterValue } from './param-panel.js';
+import { catmullRomScalar } from './motion-math.js';
 
 const state = {
   sessionId: null,
@@ -158,6 +159,7 @@ class CadViewport {
       lastTs: 0,
       baseOrigins: null,
       analytic: null,
+      tracks: null,
       rigidKeyframes: null,
       meshFrames: [],
       activeMeshIdx: -1,
@@ -473,6 +475,16 @@ class CadViewport {
       }
       this.motion.baseOrigins = baseOrigins;
 
+      const tracks = {};
+      for (const [tid, tdesc] of Object.entries(seq.tracks || {})) {
+        if (!tdesc || !Array.isArray(tdesc.origins) || !Array.isArray(tdesc.quats)) continue;
+        const origins = tdesc.origins.map((pt) => new THREE.Vector3(pt[0], pt[1], pt[2]));
+        const quats = tdesc.quats.map((qt) => new THREE.Quaternion(qt[0], qt[1], qt[2], qt[3]).normalize());
+        const invQuats = quats.map((q) => q.clone().conjugate());
+        tracks[tid] = { origins, quats, invQuats };
+      }
+      this.motion.tracks = tracks;
+
       const analytic = {};
       for (const [cid, desc] of Object.entries(seq.analytic || {})) {
         if (!desc) continue;
@@ -494,6 +506,14 @@ class CadViewport {
             base_origin: new THREE.Vector3(...desc.base_origin),
             self_axis: new THREE.Vector3(...desc.self_axis).normalize(),
             self_rate: Number(desc.self_rate) || 0,
+            q0: Number(desc.q0) || 0,
+          };
+        } else if (desc.type === 'track') {
+          analytic[cid] = {
+            type: 'track',
+            track_id: String(desc.track_id || ''),
+            index: Number(desc.index) || 0,
+            rate: Number(desc.rate) || 0,
             q0: Number(desc.q0) || 0,
           };
         }
@@ -562,22 +582,46 @@ class CadViewport {
       j = seq.loop ? (i + 1) % n : Math.min(n - 1, i + 1);
       alpha = scaled - Math.floor(scaled);
     }
+    const kfPrev = n > 0 ? kfs[seq.loop ? (i - 1 + n) % n : Math.max(0, i - 1)] : null;
     const kfA = n > 0 ? kfs[i] : null;
     const kfB = n > 0 ? kfs[j] : null;
+    const kfNext = n > 0 ? kfs[seq.loop ? (j + 1) % n : Math.min(n - 1, j + 1)] : null;
     const pos = new THREE.Vector3();
     const quat = new THREE.Quaternion();
+    const tmpQuat = new THREE.Quaternion();
     const curOrigin = new THREE.Vector3();
     const rotatedBase = new THREE.Vector3();
+    const useAnalytic = Boolean(seq.analytic_all) || n === 0;
 
     for (const item of this.partMeshes) {
       const pid = item.partId || '';
-      const desc = this._resolvePartMotionEntry(this.motion.analytic, pid);
+      const desc = useAnalytic ? this._resolvePartMotionEntry(this.motion.analytic, pid) : null;
       if (desc) {
         const dq = this.motion.q - desc.q0;
         if (desc.type === 'spin') {
           quat.setFromAxisAngle(desc.axis, desc.rate * dq);
           rotatedBase.copy(desc.pivot).applyQuaternion(quat);
           pos.copy(desc.pivot).sub(rotatedBase);
+        } else if (desc.type === 'track') {
+          const tr = this.motion.tracks?.[desc.track_id];
+          if (!tr || !tr.origins.length) continue;
+          const nt = tr.origins.length;
+          const u = (((desc.index + desc.rate * dq) % nt) + nt) % nt;
+          const i0 = Math.floor(u) % nt;
+          const frac = u - Math.floor(u);
+          const ip = (i0 - 1 + nt) % nt;
+          const i1 = (i0 + 1) % nt;
+          const i2 = (i0 + 2) % nt;
+          const oPrev = tr.origins[ip], o0 = tr.origins[i0], o1 = tr.origins[i1], o2 = tr.origins[i2];
+          curOrigin.set(
+            catmullRomScalar(oPrev.x, o0.x, o1.x, o2.x, frac),
+            catmullRomScalar(oPrev.y, o0.y, o1.y, o2.y, frac),
+            catmullRomScalar(oPrev.z, o0.z, o1.z, o2.z, frac),
+          );
+          tmpQuat.slerpQuaternions(tr.quats[i0], tr.quats[i1], frac);
+          quat.copy(tmpQuat).multiply(tr.invQuats[desc.index]);
+          rotatedBase.copy(tr.origins[desc.index]).applyQuaternion(quat);
+          pos.copy(curOrigin).sub(rotatedBase);
         } else {
           if (Math.abs(desc.self_rate) > 1e-9) {
             quat.setFromAxisAngle(desc.self_axis, desc.self_rate * dq);
@@ -595,7 +639,17 @@ class CadViewport {
         quat.slerpQuaternions(a.quat, b.quat, alpha);
         const baseOrigin = this._resolvePartMotionEntry(this.motion.baseOrigins, pid);
         if (baseOrigin && a.origin && b.origin) {
-          curOrigin.lerpVectors(a.origin, b.origin, alpha);
+          const pEntry = kfPrev ? this._resolvePartMotionEntry(kfPrev, pid) : null;
+          const nEntry = kfNext ? this._resolvePartMotionEntry(kfNext, pid) : null;
+          if (pEntry?.origin && nEntry?.origin) {
+            curOrigin.set(
+              catmullRomScalar(pEntry.origin.x, a.origin.x, b.origin.x, nEntry.origin.x, alpha),
+              catmullRomScalar(pEntry.origin.y, a.origin.y, b.origin.y, nEntry.origin.y, alpha),
+              catmullRomScalar(pEntry.origin.z, a.origin.z, b.origin.z, nEntry.origin.z, alpha),
+            );
+          } else {
+            curOrigin.lerpVectors(a.origin, b.origin, alpha);
+          }
           rotatedBase.copy(baseOrigin).applyQuaternion(quat);
           pos.copy(curOrigin).sub(rotatedBase);
         } else {
@@ -645,6 +699,7 @@ class CadViewport {
     this.motion.lastTs = 0;
     this.motion.baseOrigins = null;
     this.motion.analytic = null;
+    this.motion.tracks = null;
     this.motion.rigidKeyframes = null;
     this.motion.activeMeshIdx = -1;
     this.motion.seq = null;
@@ -2348,7 +2403,7 @@ el('motionPlayBtn').onclick = async () => {
         param: el('motionParam').value,
         start: Number(el('motionStart').value),
         end: Number(el('motionEnd').value),
-        steps: 18,
+        steps: 72,
       }),
     });
     const data = await res.json();

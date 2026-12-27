@@ -20,6 +20,7 @@ from .agents_harness import is_agents_sdk_available, run_openai_agents_harness
 from .cadlib import GENERIC_OPS, OPS
 from .compiler import CompileError, compile_plan, eval_expression, find_referenced_params
 from .config import Settings
+from .design_playbooks import match_design_playbook
 from .feature_graphs import GENERIC_PLAN_BUILDERS, PART_GRAPH_BUILDERS
 from .harness import HARNESS_TOOL_SCHEMAS, run_sca_harness
 from .llm import (
@@ -2023,6 +2024,10 @@ class AgentSession:
             )
             if docs:
                 system_content += "\n\n## 已验证的 SimpleCADAPI 参考签名（Rule R13）\n\n" + docs
+            if not baseline:
+                pb_id, pb_body = match_design_playbook(f"{self._last_request}\n{text}", self._part_type())
+                if pb_body:
+                    system_content += f"\n\n## 自动领域工程设计蓝图（{pb_id}，无需用户手写专业提示词）\n\n{pb_body}"
         return [
             {
                 "role": "system",

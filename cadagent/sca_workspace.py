@@ -350,7 +350,7 @@ def check_dynamic_assembly_interference(
     base_overrides: dict[str, Any] | None,
     drive_param: str,
     *,
-    poses: tuple[float, ...] = (90.0, 180.0, 270.0),
+    poses: tuple[float, ...] = (60.0, 120.0, 180.0, 240.0, 300.0),
     time_budget_s: float = 8.0,
 ) -> list[dict[str, Any]]:
     """Sweep key motion poses within a strict time budget to catch mid-stroke collisions."""

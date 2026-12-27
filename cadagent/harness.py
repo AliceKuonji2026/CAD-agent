@@ -242,6 +242,14 @@ def run_probe(
 
 def _diagnostic_hint_from_stderr(err_text: str) -> str:
     err_low = (err_text or "").lower()
+    if "make_spur_gear_rsolid" in err_low or "make_helical_gear_rsolid" in err_low or "make_ball_bearing" in err_low:
+        return (
+            "\n提示（标准件命名空间）：齿轮与轴承位于 `scad.std.*`，请调用 "
+            "`scad.std.gear.make_spur_gear_rsolid(n_teeth=z, module=m, pressure_angle=20.0, gear_height=h)` "
+            "或 `scad.std.bearing.make_ball_bearing_rassembly(...)`。"
+        )
+    if "forbidden import" in err_low:
+        return "\n提示（沙箱规则）：探针和脚本仅可使用预置的 `scad`、`math`、`ql`、`cad_helpers`，禁止导入 `time`、`os`、`sys` 等模块。"
     if "get_faces" in err_low or "get_edges" in err_low or "get_wires" in err_low:
         return "\n提示（Rule R6）：复数 getter（get_faces/get_edges/get_wires）不支持无参调用，请改用 ql.faces().resolve(shape) / ql.edges().resolve(shape)。"
     if "translate_rsolid" in err_low or "rotate_rsolid" in err_low:

@@ -818,17 +818,12 @@ def is_vision_configured(settings: Settings) -> bool:
     return bool(_VISION_MODEL_RE.search(settings.model or ""))
 
 
-def review_render_with_vlm(
+def _resolve_vision_endpoint(
     settings: Settings,
-    image_path: str | Path,
-    request_text: str,
-    part_summary: str = "",
-) -> dict[str, Any]:
-    """Optional Role 3/4 multimodal VLM visual inspection of rendered 4-view/viewport PNG."""
-    path = Path(image_path)
-    if not path.is_file() or not is_vision_configured(settings):
-        return {"enabled": False, "ok": True, "summary": "视觉审图未启用", "issues": [], "fix_hint": ""}
-
+) -> tuple[str, str, str, providers.ProviderPreset] | None:
+    """Resolve ``(base_url, api_key, model_id, preset)`` for multimodal VLM calls."""
+    if not is_vision_configured(settings):
+        return None
     v_provider = settings.vision_provider or settings.provider
     preset = providers.get_provider(v_provider)
     saved_entry = settings.provider_configs.get(preset.key, {})
@@ -840,7 +835,104 @@ def review_render_with_vlm(
     if not v_key and not settings.preset.codex_cli:
         v_key = settings.api_key
     if not v_base or (preset.needs_key and not v_key):
-        return {"enabled": False, "ok": True, "summary": "视觉审图缺少 Key/URL", "issues": [], "fix_hint": ""}
+        return None
+    return v_base, v_key, v_model, preset
+
+
+def _image_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in {".jpg", ".jpeg"}:
+        return "image/jpeg"
+    if ext == ".webp":
+        return "image/webp"
+    return "image/png"
+
+
+def extract_features_from_images(
+    settings: Settings,
+    image_paths: list[Path],
+    user_text: str = "",
+) -> dict[str, Any]:
+    """Extract geometric structure, holes, proportions, and colors from user reference images."""
+    paths = [Path(p) for p in image_paths if Path(p).is_file()]
+    resolved = _resolve_vision_endpoint(settings) if paths else None
+    if not paths or resolved is None:
+        return {
+            "enabled": False,
+            "shape_family": "",
+            "visual_features": [],
+            "proportions": {},
+            "color_palette": [],
+            "modeling_brief": "",
+            "usage": {},
+            "latency_ms": 0,
+        }
+    v_base, v_key, v_model, preset = resolved
+    prompt = (
+        "你是工业设计 & CAD 特征识图工程师。用户上传了一组参考图片与简要文字需求。\n"
+        f"文字需求：{user_text or '无额外文字说明，请完全依据图片推断零件/装配结构'}\n"
+        "请仔细观察图片中**文字没有明说**的关键三维几何细节，仅输出严格 JSON：\n"
+        "{\n"
+        '  "shape_family": "英文类别，如 flange_plate / bracket / cup / gear_pair / enclosure",\n'
+        '  "visual_features": ["从图片看出的特征1（如：方形底座四角共4个沉头通孔）", "特征2（如：顶部带1条贯通U形槽与两侧加强筋）", ...],\n'
+        '  "proportions": {"approx_aspect_ratio": "长:宽:高比例", "hole_count": 数值或0, "estimated_dims_mm": "参考合理工业尺寸(如未标注则按图片比例估算)"},\n'
+        '  "color_palette": ["主要部件颜色描述"],\n'
+        '  "modeling_brief": "给 SimpleCADAPI 建模智能体的清晰中文建模指示（明确底面/孔位分布/凹凸台阶/开口方向/特征参数名）"\n'
+        "}"
+    )
+    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for p in paths[:4]:
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        content.append({"type": "image_url", "image_url": {"url": f"data:{_image_mime(p)};base64,{b64}"}})
+
+    payload: dict[str, Any] = {
+        "model": v_model,
+        "temperature": 0.1,
+        "messages": [{"role": "user", "content": content}],
+    }
+    if preset.json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    headers = {"Content-Type": "application/json"}
+    if v_key:
+        headers["Authorization"] = f"Bearer {v_key}"
+
+    started = time.perf_counter()
+    req = urllib.request.Request(
+        v_base + "/chat/completions",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=max(20, int(settings.timeout_s or 60))) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    raw = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "{}"
+    parsed = parse_json(raw)
+    return {
+        "enabled": True,
+        "shape_family": str(parsed.get("shape_family") or ""),
+        "visual_features": [str(x) for x in (parsed.get("visual_features") or [])],
+        "proportions": parsed.get("proportions") if isinstance(parsed.get("proportions"), dict) else {},
+        "color_palette": [str(x) for x in (parsed.get("color_palette") or [])],
+        "modeling_brief": str(parsed.get("modeling_brief") or ""),
+        "model": body.get("model", v_model),
+        "usage": body.get("usage") or {},
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+    }
+
+
+def review_render_with_vlm(
+    settings: Settings,
+    image_path: str | Path,
+    request_text: str,
+    part_summary: str = "",
+) -> dict[str, Any]:
+    """Optional Role 3/4 multimodal VLM visual inspection of rendered 4-view/viewport PNG."""
+    path = Path(image_path)
+    resolved = _resolve_vision_endpoint(settings) if path.is_file() else None
+    if not path.is_file() or resolved is None:
+        return {"enabled": False, "ok": True, "summary": "视觉审图未启用或缺少 Key/URL", "issues": [], "fix_hint": ""}
+
+    v_base, v_key, v_model, preset = resolved
 
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
     prompt = (
@@ -890,5 +982,6 @@ def review_render_with_vlm(
         "issues": [str(x) for x in (parsed.get("issues") or [])],
         "fix_hint": str(parsed.get("fix_hint") or ""),
         "model": body.get("model", v_model),
+        "usage": body.get("usage") or {},
         "latency_ms": int((time.perf_counter() - started) * 1000),
     }

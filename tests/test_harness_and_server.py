@@ -2147,6 +2147,445 @@ def test_mid_run_steering_api_and_harness_injection(tmp_path):
     assert any(t["action"] == "steer_applied" for t in traces)
 
 
+def test_clarify_conflict_detection_and_missing_slot_followup(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [
+                {
+                    "updates": {"part_type": {"value": "flange_plate", "source": "user", "status": "confirmed"}},
+                    "conflicts": [],
+                    "questions": [{"slot": "dims", "text": "请确认法兰外径、中心孔径与厚度（mm）。", "options": []}],
+                    "message": "请补充法兰外径、孔径与厚度。",
+                    "ready_to_plan": False,
+                },
+                {
+                    "updates": {"part_type": {"value": "flange_plate", "source": "user", "status": "confirmed"}},
+                    "conflicts": [],
+                    "questions": [],
+                    "message": "收到尺寸，开始生成。",
+                    "ready_to_plan": True,
+                },
+            ],
+            "plan": [
+                {
+                    "action": "submit_model",
+                    "part": "flange_plate",
+                    "summary": "补全尺寸后的法兰盘",
+                    "params": {"R": 30.0, "T": 8.0, "bore_r": 6.0},
+                    "code": (
+                        "body = scad.cut_rsolid("
+                        "scad.make_cylinder_rsolid(P['R'], P['T']),"
+                        "scad.make_cylinder_rsolid(P['bore_r'], P['T'] + 2, bottom_face_center=(0, 0, -1))"
+                        ")\n"
+                        "RESULT = scad.make_part_rpart('flange', body, name='法兰盘')\n"
+                    ),
+                    "checks": [
+                        {"id": "solid_valid", "kind": "geometry", "expected": True},
+                        {"id": "through_hole_count", "kind": "geometry", "expected": 1},
+                        {"id": "cyl_diameter:12.0", "kind": "requirement", "expected": 12.0, "tol": 0.2, "unit": "mm"},
+                    ],
+                }
+            ],
+        }
+    )
+    session = AgentSession(settings=settings, llm=llm)
+
+    # Contradictory dimensions must trigger clarification before touching LLM planning
+    bad = session.handle("做一个外径 20mm 内径 30mm 厚度 8mm 的法兰盘")
+    assert bad.status == AgentStatus.NEED_CLARIFICATION
+    assert session.state.conflicts
+    assert "内径/孔径" in bad.message
+
+    # Missing dimensions on flange_plate must not skip clarify via part_type heuristic
+    ask = session.handle("做一个法兰盘")
+    assert ask.status == AgentStatus.NEED_CLARIFICATION
+    assert "外径" in ask.message
+
+    # Follow-up supplies valid dimensions -> completes planning and passes STEP B-Rep checks
+    done = session.handle("外径 60mm，中心通孔直径 12mm，厚度 8mm")
+    assert done.status == AgentStatus.MODEL_READY, done.message
+    assert done.validation is not None and done.validation.passed
+
+
+def test_mixed_size_and_structural_edit_bypasses_zero_token_shortcut(tmp_path):
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    v1_plan = {
+        "action": "submit_model",
+        "part": "bracket_block",
+        "summary": "基础安装块",
+        "params": {"W": 50.0, "D": 40.0, "T": 10.0},
+        "code": "RESULT = scad.make_box_rsolid(P['W'], P['D'], P['T'])\n",
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "bbox_z", "kind": "requirement", "expected": "$T", "tol": 0.2, "unit": "mm"},
+        ],
+    }
+    v2_plan = {
+        "action": "submit_model",
+        "part": "bracket_block",
+        "summary": "加厚并新增 1 个中心通孔的安装块",
+        "params": {"W": 50.0, "D": 40.0, "T": 15.0, "hole_r": 4.0},
+        "code": (
+            "b = scad.make_box_rsolid(P['W'], P['D'], P['T'])\n"
+            "h = scad.make_cylinder_rsolid(P['hole_r'], P['T'] + 2, bottom_face_center=(0, 0, -1))\n"
+            "RESULT = scad.cut_rsolid(b, h)\n"
+        ),
+        "checks": [
+            {"id": "solid_valid", "kind": "geometry", "expected": True},
+            {"id": "bbox_z", "kind": "requirement", "expected": "$T", "tol": 0.2, "unit": "mm"},
+            {"id": "through_hole_count", "kind": "geometry", "expected": 1},
+        ],
+    }
+    llm = SequentialScriptedLLM(
+        {
+            "clarify": [{"updates": {"part_type": {"value": "bracket_block", "status": "confirmed"}}, "questions": [], "ready_to_plan": True}],
+            "plan": [v1_plan, v2_plan],
+        }
+    )
+    session = AgentSession(settings=settings, llm=llm)
+    r1 = session.handle("做一个 50x40x10 的安装块")
+    assert r1.status == AgentStatus.MODEL_READY, r1.message
+
+    # Mixed edit ("厚度改成 15 并增加 1 个直径 8 的通孔") must NOT take pure apply_params shortcut
+    r2 = session.handle("把厚度改成 15mm 并增加一个直径 8mm 的通孔")
+    assert r2.status == AgentStatus.MODEL_READY, r2.message
+    assert r2.plan is not None and "hole_r" in r2.plan.params
+    assert r2.validation is not None and r2.validation.passed
+    m2 = json.loads((session.session_dir / f"v{r2.version}" / "metrics.json").read_text(encoding="utf-8"))
+    assert m2["brep_features"]["through_hole_count"] == 1
+
+
+def test_standalone_notebook_model_py_rebuild_and_brep_hole_checks(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from cadagent.sca_workspace import write_workspace_file
+
+    block_nb = """# /// script
+# [tool.simplecadapi]
+# id = "holed_plate"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _():
+    T = 12.0
+    return (T,)
+@app.cell
+def _(scad, T):
+    b = scad.make_box_rsolid(60.0, 40.0, T)
+    thru = scad.make_cylinder_rsolid(5.0, T + 2.0, bottom_face_center=(-15.0, 0.0, -1.0))
+    blind = scad.make_cylinder_rsolid(3.0, 6.0, bottom_face_center=(15.0, 0.0, 6.0))
+    s = scad.cut_rsolid(scad.cut_rsolid(b, thru), blind)
+    part = scad.set_body_appearance_rpart(scad.make_part_rpart("holed_plate", s, name="多孔板"), color=(0.3, 0.5, 0.7), name="多孔板")
+    return (part,)
+"""
+    pin_nb = """# /// script
+# [tool.simplecadapi]
+# id = "guide_pin"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    sol = scad.make_cylinder_rsolid(4.5, 16.0, bottom_face_center=(-15.0, 0.0, 0.0))
+    part = scad.set_body_appearance_rpart(scad.make_part_rpart("guide_pin", sol, name="定位销"), color=(0.9, 0.4, 0.1), name="定位销")
+    return (part,)
+"""
+    asm_nb = """# /// script
+# [tool.simplecadapi]
+# id = "plate_asm"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    p1 = scad.use("holed_plate.py")
+    p2 = scad.use("guide_pin.py")
+    return p1, p2
+@app.cell
+def _(scad, p1, p2):
+    asm = scad.make_assembly_rassembly("plate_asm", name="孔板配合总成")
+    asm = scad.add_component_rassembly(asm, p1, "plate", scad.identity_placement_rplacement(), name="多孔板")
+    asm = scad.add_component_rassembly(asm, p2, "pin", scad.identity_placement_rplacement(), name="定位销")
+    return (asm,)
+"""
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+
+    class WsLLM(LLMClient):
+        def __init__(self):
+            self.step = 0
+
+        def complete(self, messages, *, task, context=None, temperature=0.2):
+            if task == "clarify":
+                return LLMResult(
+                    text=json.dumps(
+                        {"updates": {"part_type": {"value": "plate_asm", "status": "confirmed"}}, "questions": [], "ready_to_plan": True},
+                        ensure_ascii=False,
+                    ),
+                    model="ws-mock",
+                    usage={"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                    latency_ms=1,
+                )
+            self.step += 1
+            return LLMResult(
+                text=json.dumps(
+                    {
+                        "action": "submit_workspace",
+                        "entry": "product.py",
+                        "part": "plate_asm",
+                        "summary": "通孔+盲孔+定位销装配测试",
+                        "params": {"T": 12.0},
+                        "checks": [
+                            {"id": "solid_valid", "kind": "geometry", "expected": True},
+                            {"id": "part_count", "kind": "geometry", "expected": 2},
+                            {"id": "interference_free", "kind": "geometry", "expected": True},
+                            {"id": "through_hole_count", "kind": "geometry", "expected": 1},
+                            {"id": "blind_hole_count", "kind": "geometry", "expected": 1},
+                            {"id": "cyl_diameter:10.0", "kind": "requirement", "expected": 10.0, "tol": 0.2, "unit": "mm"},
+                            {"id": "part_bbox_z:plate", "kind": "requirement", "expected": 12.0, "tol": 0.2, "unit": "mm"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                model="ws-mock",
+                usage={"prompt_tokens": 120, "completion_tokens": 60, "total_tokens": 180},
+                latency_ms=2,
+            )
+
+    session = AgentSession(settings=settings, llm=WsLLM())
+    ws_dir = session.session_dir / "workspace"
+    write_workspace_file(ws_dir, "holed_plate.py", block_nb)
+    write_workspace_file(ws_dir, "guide_pin.py", pin_nb)
+    write_workspace_file(ws_dir, "product.py", asm_nb)
+
+    resp = session.handle("做一个带 10mm 通孔、6mm 盲孔和定位销的多孔板装配体")
+    assert resp.status == AgentStatus.MODEL_READY, resp.message
+    assert resp.validation is not None and resp.validation.passed
+
+    v1_dir = session.session_dir / f"v{resp.version}"
+    assert (v1_dir / "workspace" / "product.py").is_file()
+    model_code = (v1_dir / "model.py").read_text(encoding="utf-8")
+    assert 'workspace_dir=\'workspace\'' in model_code or 'workspace_dir="workspace"' in model_code
+
+    # Copy v1 package to an isolated folder outside runs/ and delete original workspace to prove standalone rebuild
+    standalone = tmp_path / "delivered_pkg"
+    shutil.copytree(v1_dir / "workspace", standalone / "workspace")
+    shutil.copy2(v1_dir / "model.py", standalone / "model.py")
+    shutil.rmtree(ws_dir)
+
+    proc = subprocess.run(
+        [sys.executable, "-s", "model.py"],
+        cwd=standalone,
+        env={**dict(os.environ), "PYTHONPATH": str(PROJECT_ROOT)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (standalone / "model.step").stat().st_size > 0
+    standalone_metrics = json.loads((standalone / "metrics.json").read_text(encoding="utf-8"))
+    assert standalone_metrics["brep_features"]["through_hole_count"] == 1
+    assert standalone_metrics["brep_features"]["blind_hole_count"] == 1
+
+    # Verify meta.json records sca_invocation & accumulated token usage
+    meta = json.loads((session.session_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["sca_invocation"]["mode"] == "marimo_workspace"
+    assert meta["sca_invocation"]["entry"] == "product.py"
+    assert meta["token_usage"]["total_tokens"] == 250
+
+
+def test_multimodal_image_chat_endpoint_and_swapped_image_changes_geometry(tmp_path):
+    import base64
+
+    # Two distinct valid 1x1 PNG payloads
+    png_a = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    png_b = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    data_a = "data:image/png;base64," + base64.b64encode(png_a).decode("ascii")
+    data_b = "data:image/png;base64," + base64.b64encode(png_b).decode("ascii")
+
+    class MultimodalScriptedLLM(LLMClient):
+        def complete(self, messages, *, task, context=None, temperature=0.2):
+            if task == "clarify":
+                return LLMResult(
+                    text=json.dumps(
+                        {"updates": {"part_type": {"value": "mount_plate", "status": "confirmed"}}, "questions": [], "ready_to_plan": True},
+                        ensure_ascii=False,
+                    ),
+                    model="mm-mock",
+                    usage={"prompt_tokens": 40, "completion_tokens": 15, "total_tokens": 55},
+                    latency_ms=1,
+                )
+            ref = (context or {}).get("reference_images") or {}
+            hole_cnt = int((ref.get("proportions") or {}).get("hole_count", 2))
+            if hole_cnt == 4:
+                code = (
+                    "s = scad.make_box_rsolid(80.0, 60.0, 10.0)\n"
+                    "for cx, cy in [(-25,-18),(25,-18),(-25,18),(25,18)]:\n"
+                    "    s = scad.cut_rsolid(s, scad.make_cylinder_rsolid(4.0, 12.0, bottom_face_center=(cx, cy, -1.0)))\n"
+                    "RESULT = s\n"
+                )
+            else:
+                code = (
+                    "s = scad.make_box_rsolid(80.0, 60.0, 10.0)\n"
+                    "for cx in (-22, 22):\n"
+                    "    s = scad.cut_rsolid(s, scad.make_cylinder_rsolid(4.0, 12.0, bottom_face_center=(cx, 0.0, -1.0)))\n"
+                    "RESULT = s\n"
+                )
+            return LLMResult(
+                text=json.dumps(
+                    {
+                        "action": "submit_model",
+                        "part": "mount_plate",
+                        "summary": f"{hole_cnt} 孔参考图安装板",
+                        "params": {"L": 80.0, "W": 60.0, "T": 10.0},
+                        "code": code,
+                        "checks": [
+                            {"id": "solid_valid", "kind": "geometry", "expected": True},
+                            {"id": "through_hole_count", "kind": "geometry", "expected": hole_cnt},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                model="mm-mock",
+                usage={"prompt_tokens": 90, "completion_tokens": 45, "total_tokens": 135},
+                latency_ms=2,
+            )
+
+    def fake_extractor(_settings, img_paths, _text):
+        raw = img_paths[0].read_bytes()
+        cnt = 4 if raw == png_b else 2
+        return {
+            "enabled": True,
+            "shape_family": "mount_plate",
+            "visual_features": [f"平板带 {cnt} 个对称安装通孔"],
+            "proportions": {"hole_count": cnt},
+            "color_palette": ["银灰"],
+            "modeling_brief": f"请生成 80x60x10mm 安装板，按图片开 {cnt} 个通孔",
+            "model": "vlm-mock",
+            "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            "latency_ms": 3,
+        }
+
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    try:
+        session = server.SESSIONS[sid]
+        session.set_llm(Settings(provider="deepseek", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT), llm=MultimodalScriptedLLM())
+        session._image_extractor = fake_extractor
+
+        # Same text prompt + image A -> 2 holes
+        r1 = client.post(
+            f"/api/session/{sid}/chat",
+            json={"message": "按参考图做一个安装板", "images": [{"name": "two_holes.png", "data_url": data_a}]},
+        )
+        assert r1.status_code == 200, r1.text
+        s1 = r1.json()
+        assert s1["status"] == "model_ready"
+        m1 = json.loads((session.session_dir / f"v{s1['version']}" / "metrics.json").read_text(encoding="utf-8"))
+        assert m1["brep_features"]["through_hole_count"] == 2
+        assert any(t["action"] == "vision_extract" and t["ok"] for t in s1["trace"])
+
+        # Same prompt concept + swapped image B -> 4 holes
+        r2 = client.post(
+            f"/api/session/{sid}/chat",
+            json={"message": "按参考图重新做一个安装板", "images": [{"name": "four_holes.png", "data_url": data_b}]},
+        )
+        assert r2.status_code == 200, r2.text
+        s2 = r2.json()
+        assert s2["status"] == "model_ready"
+        m2 = json.loads((session.session_dir / f"v{s2['version']}" / "metrics.json").read_text(encoding="utf-8"))
+        assert m2["brep_features"]["through_hole_count"] == 4
+        assert len(list((session.session_dir / "inputs").glob("*.png"))) >= 2
+    finally:
+        server.SESSIONS.pop(sid, None)
+
+
+def test_infra_mode_toggle_and_verify_deliverables_script(tmp_path, monkeypatch):
+    from cadagent.compiler import compile_plan
+    from cadagent.sca_docs import is_baseline_infra, load_all_teacher_skills, load_teacher_skill_batch
+    from cadagent.sca_workspace import write_workspace_file
+    from cadagent.schemas import ModelPlan
+    from scripts.verify_deliverables import audit_session_dir
+
+    # Optimized skill routing must stay substantially smaller than unrouted full-skill baseline
+    full_skills = load_all_teacher_skills(max_chars=18000)
+    routed_skills = load_teacher_skill_batch("做一个四连杆机构装配体", task="plan")
+    assert len(full_skills) > len(routed_skills)
+
+    ws_dir = tmp_path / "ws"
+    write_workspace_file(
+        ws_dir,
+        "product.py",
+        "# /// script\n# [tool.simplecadapi]\n# id = \"demo\"\n# ///\nimport marimo\napp = marimo.App()\n",
+    )
+    plan = ModelPlan.model_validate(
+        {
+            "part": "demo",
+            "summary": "demo",
+            "params": {"W": 20.0},
+            "features": [{"id": "nb", "op": "sca_notebook", "args": {"entry": "product.py", "workspace": str(ws_dir)}}],
+            "checks": [],
+        }
+    )
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "baseline")
+    assert is_baseline_infra() is True
+    c_base = compile_plan(plan, tmp_path / "v_base")
+    assert "cache=False" in c_base.code
+
+    monkeypatch.setenv("CADAGENT_INFRA_MODE", "optimized")
+    assert is_baseline_infra() is False
+    c_opt = compile_plan(plan, tmp_path / "v_opt")
+    assert "cache=True" in c_opt.code
+
+    # Deliverable audit smoke check against a real MockLLM session
+    s = AgentSession(settings=Settings(provider="mock", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT))
+    resp = s.handle("做个正常大小的手机支架")
+    assert resp.status == AgentStatus.MODEL_READY
+    audit = audit_session_dir(s.session_dir)
+    assert audit["ok"] is True
+    assert audit["standalone_rebuild_ok"] is True
+    assert audit["vol_diff_pct"] <= 0.5
+
+
+
+
 
 
 

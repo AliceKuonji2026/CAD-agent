@@ -930,9 +930,15 @@ def run_and_export_notebook(
     params: dict[str, Any] | None = None,
     out_dir: str | Path = ".",
     cache: bool = True,
+    caller_file: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute entry Marimo notebook and export AP242DIS STEP, STL, PNGs, and bounded ``.scadpkg``."""
-    ws_root = Path(workspace_dir).resolve()
+    ws_candidate = Path(workspace_dir)
+    if caller_file is not None and not ws_candidate.is_absolute():
+        rel_ws = (Path(caller_file).resolve().parent / ws_candidate).resolve()
+        ws_root = rel_ws if rel_ws.exists() else ws_candidate.resolve()
+    else:
+        ws_root = ws_candidate.resolve()
     entry_path = _safe_workspace_path(ws_root, entry_rel)
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)

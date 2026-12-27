@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .sandbox import execute
-from .sca_docs import _DOCS_DIRS, list_catalog_ops, read_skill_page
+from .sca_docs import _DOCS_DIRS, is_baseline_infra, list_catalog_ops, read_skill_page
 from .sca_workspace import (
     list_workspace_files,
     read_workspace_file,
@@ -537,7 +537,7 @@ def run_sca_harness(
                     rel_path,
                     overrides=overrides,
                     through=int(through) if isinstance(through, int) else None,
-                    cache=True,
+                    cache=not is_baseline_infra(),
                     timeout_s=timeout_s,
                     project_root=project_root,
                     live_preview_dir=live_preview_dir,
@@ -594,12 +594,17 @@ def run_sca_harness(
                         + json.dumps(severe_hits, ensure_ascii=False)
                         + "，请调整零件间距或切除避让槽！"
                     )
+            llm_payload = (
+                {k: v for k, v in nb_res.items() if k not in {"live_parts", "live_preview_updated"}}
+                if not is_baseline_infra()
+                else nb_res
+            )
             messages.append(
                 {
                     "role": "user",
                     "content": (
                         "Notebook 运行结果（含 Cell 缓存状态、分件包围盒与干涉检测）：\n"
-                        + json.dumps(nb_res, ensure_ascii=False, indent=2)
+                        + json.dumps(llm_payload, ensure_ascii=False, indent=2)
                         + hint
                         + "\n若所有零件与总成验证通过，请调用 submit_workspace 提交；若有问题请用 write_file 修正对应模块后再 run_notebook。"
                         + _deadline_note(llm_turns)

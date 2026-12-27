@@ -145,7 +145,10 @@
    - 多边形拉伸（如加强筋、六角螺母）优先用 `make_polyline_rwire(points, closed=True)` → `make_face_from_wire_rface(wire, normal=...)` → `extrude_rsolid`；若使用 `make_sketch_rsketch`，**必须**先 `add_point_rsketch(sk, "p1", x, y)` 注册点 ID，再传入字符串 ID：`add_line_rsketch(sk, "l1", "p1", "p2")`，不能直接传坐标元组！
    - `shell_rsolid(solid, [top_face], thickness)`：`thickness > 0`，向内抽壳；`top_face = max(ql.faces().resolve(solid), key=lambda f: f.get_center().z)`。
    - `loft_rsolid([w1, w2, w3])`：建议至少 3 个截面圆/多边形线框以保证抽壳稳定性。
-   - `checks`：仅放 `solid_valid`、`volume_positive`，以及用户**明确指定**的尺寸（如 `bbox_x/y/z` 或 `solid_count` / `constraint_solved`），不要自己瞎猜未指定的外包络 `bbox_*`。
+   - `checks`：包含 `solid_valid`、`volume_positive`，以及用户**明确指定**的尺寸、孔位或位置关系验收项，可使用的独立 STEP 复测 ID 包括：
+     - 外包络与计数：`bbox_x`、`bbox_y`、`bbox_z`、`part_count`、`interference_free`（布尔 `true`）、`constraint_solved`；
+     - B-Rep 孔特征复测：`through_hole_count`、`blind_hole_count`、`cylinder_count`、`cyl_diameter:<目标孔径>`（如 `cyl_diameter:10.0`）；
+     - 装配体分件位置与尺寸复测：`part_bbox_x:<part_id>`、`part_xy_dist:<part_a>:<part_b>`（用于中心距/同轴 `0.0` 检查）、`part_center_dist:<part_a>:<part_b>`。不要自己瞎猜未指定的外包络 `bbox_*`。
 
 ## 自主设计与造型纪律（禁止退化为粗糙方块）
 

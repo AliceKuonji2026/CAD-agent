@@ -56,6 +56,7 @@
 <symbol id="ico-wire" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12L3 7m9 5 9-5"/><path d="M12 2v10L3 17m9-5 9 5" stroke-dasharray="2 2"/></symbol>
 <symbol id="ico-ruler" viewBox="0 0 24 24"><path d="m2 16 14-14 6 6L8 22zm4-4 2 2m1-5 3 3m0-6 2 2"/></symbol>
 <symbol id="ico-send" viewBox="0 0 24 24"><path d="M2 11 22 3l-8 19-3-8zM11 14 22 3"/></symbol>
+<symbol id="ico-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-6 6-2-2-5 5"/></symbol>
 <symbol id="ico-front" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" opacity=".5" d="M3 8h13v13H3z"/></symbol>
 <symbol id="ico-top" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" d="m3 8 5-5h13l-5 5z"/></symbol>
 <symbol id="ico-right" viewBox="0 0 24 24"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5m0-13 5-5"/><path fill="currentColor" stroke="none" d="m16 8 5-5v13l-5 5z"/></symbol>
@@ -119,8 +120,14 @@
         </div>
         <div class="chat-input-area">
           <div class="chat-input-row">
-            <textarea id="chatInput" aria-label="建模需求或修改意见" rows="2" placeholder="描述想创建的模型，或输入修改意见…"></textarea>
-            <div class="send-row"><span><span>Enter 发送 · </span>Shift + Enter 换行</span><button id="sendBtn" class="primary"><svg class="icon" aria-hidden="true"><use href="#ico-send"/></svg>发送</button></div>
+            <div id="chatImagePreview" class="chat-image-preview" hidden></div>
+            <textarea id="chatInput" aria-label="建模需求或修改意见" rows="2" placeholder="描述想创建的模型，或输入修改意见（支持粘贴/拖入参考图）…"></textarea>
+            <div class="send-row">
+              <input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+              <button id="attachImageBtn" type="button" class="sm" title="上传参考图用于图文联合建模"><svg class="icon" aria-hidden="true"><use href="#ico-image"/></svg>参考图</button>
+              <span><span>Enter 发送 · </span>Shift + Enter 换行</span>
+              <button id="sendBtn" class="primary"><svg class="icon" aria-hidden="true"><use href="#ico-send"/></svg>发送</button>
+            </div>
           </div>
         </div>
       </div>

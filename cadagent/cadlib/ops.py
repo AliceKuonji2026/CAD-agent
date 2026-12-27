@@ -497,6 +497,167 @@ def _export_step_native(
     return "STEP"
 
 
+def _extract_brep_features(inspection: Any) -> dict[str, Any]:
+    """Summarize canonical cylinder/hole geometry and B-Rep counts from STEP inspection."""
+    bbox = [float(v) for v in (getattr(inspection, "bounding_box", None) or [])]
+    raw_faces = list(getattr(inspection, "faces", None) or [])
+    grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    for face in raw_faces:
+        if not isinstance(face, dict):
+            continue
+        surf = face.get("surface") or {}
+        if surf.get("type") != "Cylinder":
+            continue
+        radius = float(surf.get("radius") or 0.0)
+        axis_raw = [float(v) for v in (surf.get("axis") or [0.0, 0.0, 1.0])]
+        loc = [float(v) for v in (surf.get("location") or [0.0, 0.0, 0.0])]
+        uv = [float(v) for v in (face.get("uv_bounds") or [0.0, 0.0, 0.0, 0.0])]
+        if radius <= 0.0 or len(axis_raw) != 3 or len(loc) != 3 or len(uv) != 4:
+            continue
+        norm = math.sqrt(sum(v * v for v in axis_raw))
+        if norm <= 1e-9:
+            continue
+        ax = [v / norm for v in axis_raw]
+        canon = list(ax)
+        for comp in canon:
+            if abs(comp) > 1e-6:
+                if comp < 0:
+                    canon = [-c for c in canon]
+                break
+        dot_ax_canon = sum(ax[i] * canon[i] for i in range(3))
+        dot_loc_canon = sum(loc[i] * canon[i] for i in range(3))
+        perp = [loc[i] - dot_loc_canon * canon[i] for i in range(3)]
+        t_a = dot_loc_canon + uv[2] * dot_ax_canon
+        t_b = dot_loc_canon + uv[3] * dot_ax_canon
+        u_span = abs(uv[1] - uv[0])
+        key = (
+            round(radius, 2),
+            round(canon[0], 3),
+            round(canon[1], 3),
+            round(canon[2], 3),
+            round(perp[0], 2),
+            round(perp[1], 2),
+            round(perp[2], 2),
+        )
+        bucket = grouped.get(key)
+        if bucket is None:
+            bucket = {
+                "radius": radius,
+                "axis": canon,
+                "perp": perp,
+                "u_span": 0.0,
+                "t_min": float("inf"),
+                "t_max": float("-inf"),
+            }
+            grouped[key] = bucket
+        bucket["u_span"] += u_span
+        bucket["t_min"] = min(bucket["t_min"], t_a, t_b)
+        bucket["t_max"] = max(bucket["t_max"], t_a, t_b)
+
+    cylinders: list[dict[str, Any]] = []
+    if len(bbox) == 6:
+        bx0, by0, bz0, bx1, by1, bz1 = bbox
+        corners = [
+            (x, y, z)
+            for x in (bx0, bx1)
+            for y in (by0, by1)
+            for z in (bz0, bz1)
+        ]
+        bcenter = ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0, (bz0 + bz1) / 2.0)
+    else:
+        corners = []
+        bcenter = (0.0, 0.0, 0.0)
+
+    for bucket in grouped.values():
+        if bucket["u_span"] < 3.0 or not math.isfinite(bucket["t_min"]):
+            continue
+        ax = bucket["axis"]
+        perp = bucket["perp"]
+        t0, t1 = float(bucket["t_min"]), float(bucket["t_max"])
+        mid_t = 0.5 * (t0 + t1)
+        center = [round(perp[i] + mid_t * ax[i], 3) for i in range(3)]
+        diam = round(2.0 * float(bucket["radius"]), 3)
+        through_bbox = False
+        is_outer = False
+        if corners:
+            projs = [sum(c[i] * ax[i] for i in range(3)) for c in corners]
+            pmin, pmax = min(projs), max(projs)
+            through_bbox = abs(t0 - pmin) <= 0.35 and abs(t1 - pmax) <= 0.35
+            dc = [center[i] - bcenter[i] for i in range(3)]
+            dc_par = sum(dc[i] * ax[i] for i in range(3))
+            perp_offset = math.sqrt(max(0.0, sum((dc[i] - dc_par * ax[i]) ** 2 for i in range(3))))
+            if abs(ax[2]) > 0.98:
+                span_u, span_v = bbox[3] - bbox[0], bbox[4] - bbox[1]
+            elif abs(ax[1]) > 0.98:
+                span_u, span_v = bbox[3] - bbox[0], bbox[5] - bbox[2]
+            else:
+                span_u, span_v = bbox[4] - bbox[1], bbox[5] - bbox[2]
+            is_outer = perp_offset <= 0.8 and abs(diam - span_u) <= 0.8 and abs(diam - span_v) <= 0.8
+
+        cylinders.append(
+            {
+                "diameter": diam,
+                "radius": round(float(bucket["radius"]), 3),
+                "axial_span": round(abs(t1 - t0), 3),
+                "axis": [round(v, 3) for v in ax],
+                "center": center,
+                "t_range": [round(t0, 3), round(t1, 3)],
+                "through_bbox": through_bbox,
+                "is_outer_cylinder": is_outer,
+            }
+        )
+
+    hole_cyls = [c for c in cylinders if not c["is_outer_cylinder"]]
+    through_holes = [c for c in hole_cyls if c["through_bbox"]]
+    blind_holes = [c for c in hole_cyls if not c["through_bbox"]]
+    diams = [c["diameter"] for c in cylinders]
+    return {
+        "surface_type_counts": dict(getattr(inspection, "surface_type_counts", {}) or {}),
+        "center_of_mass": [round(float(v), 3) for v in (getattr(inspection, "center_of_mass", None) or [])],
+        "cylinders": cylinders,
+        "cylinder_count": len(cylinders),
+        "through_hole_count": len(through_holes),
+        "blind_hole_count": len(blind_holes),
+        "min_cylinder_diameter": min(diams) if diams else 0.0,
+        "max_cylinder_diameter": max(diams) if diams else 0.0,
+    }
+
+
+def _extract_brep_features_multi(
+    solids: list[Any],
+    overall_inspection: Any,
+) -> dict[str, Any]:
+    """Aggregate canonical B-Rep cylinder/hole features per solid so assemblies keep local bboxes."""
+    if len(solids) <= 1:
+        return _extract_brep_features(overall_inspection)
+    all_cyls: list[dict[str, Any]] = []
+    for sol in solids:
+        try:
+            s_insp = inspect_shape_rbrepinspection(sol.wrapped)
+            sub = _extract_brep_features(s_insp)
+            all_cyls.extend(sub.get("cylinders") or [])
+        except Exception:
+            continue
+    hole_cyls = [c for c in all_cyls if not c.get("is_outer_cylinder")]
+    through_holes = [c for c in hole_cyls if c.get("through_bbox")]
+    blind_holes = [c for c in hole_cyls if not c.get("through_bbox")]
+    diams = [float(c["diameter"]) for c in all_cyls if c.get("diameter") is not None]
+    return {
+        "surface_type_counts": dict(getattr(overall_inspection, "surface_type_counts", {}) or {}),
+        "center_of_mass": [
+            round(float(v), 3)
+            for v in (getattr(overall_inspection, "center_of_mass", None) or [])
+        ],
+        "cylinders": all_cyls,
+        "cylinder_count": len(all_cyls),
+        "through_hole_count": len(through_holes),
+        "blind_hole_count": len(blind_holes),
+        "min_cylinder_diameter": min(diams) if diams else 0.0,
+        "max_cylinder_diameter": max(diams) if diams else 0.0,
+    }
+
+
 def export_model(
     shape,
     out_dir: str | Path = ".",
@@ -565,6 +726,7 @@ def export_model(
 
     inspection = inspect_step_rbrepinspection(str(step_path))
     assembly_diag = _assembly_spatial_diagnostics(parts_info)
+    brep_features = _extract_brep_features_multi(solids, inspection)
     p = meta or {}
     metrics: dict[str, Any] = {
         "valid": bool(inspection.valid),
@@ -575,6 +737,7 @@ def export_model(
         "counts": inspection.counts,
         "parts": parts_info,
         "assembly_diagnostics": assembly_diag,
+        "brep_features": brep_features,
         "views_4panel": str(views_4panel_path) if views_4panel_path.exists() else None,
         "constraint_solved": constraint_solved,
         "constraint_residuals": constraint_residuals,

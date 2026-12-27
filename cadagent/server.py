@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -76,9 +78,15 @@ class EditRequest(BaseModel):
     expected_version: int | None = Field(default=None, ge=0)
 
 
+class ChatImagePayload(BaseModel):
+    name: str = Field(default="image.png", max_length=128)
+    data_url: str = Field(min_length=16, max_length=8_000_000)
+
+
 class ChatRequest(EditRequest):
-    message: str
+    message: str = ""
     operation_id: str | None = Field(default=None, max_length=64)
+    images: list[ChatImagePayload] = Field(default_factory=list, max_length=4)
 
 
 class SteerRequest(BaseModel):
@@ -715,18 +723,46 @@ def get_live_preview_file(session_id: str, filepath: str) -> FileResponse:
     )
 
 
+def _save_chat_images(session_dir: Path, images: list[ChatImagePayload]) -> list[Path]:
+    if not images:
+        return []
+    inputs_dir = session_dir / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for idx, item in enumerate(images[:4], start=1):
+        m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$", item.data_url.strip(), re.I)
+        if not m:
+            raise HTTPException(status_code=400, detail=f"参考图 {item.name} 格式无效，仅支持 PNG/JPEG/WEBP。")
+        fmt = m.group(1).lower()
+        ext = ".jpg" if fmt == "jpeg" else f".{fmt}"
+        try:
+            raw = base64.b64decode(m.group(2), validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"参考图 {item.name} 解码失败。") from exc
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"参考图 {item.name} 大小需在 5MB 以内。")
+        sha8 = hashlib.sha256(raw).hexdigest()[:8]
+        target = inputs_dir / f"upload_{idx}_{sha8}{ext}"
+        target.write_bytes(raw)
+        saved.append(target)
+    return saved
+
+
 @app.post("/api/session/{session_id}/chat")
 async def chat(session_id: str, req: ChatRequest) -> dict[str, Any]:
     text = (req.message or "").strip()
-    if not text:
+    if not text and not req.images:
         raise HTTPException(status_code=400, detail="empty message")
+    if not text and req.images:
+        text = "请根据上传的参考图创建对应的三维参数化 CAD 模型。"
     session, sid = _get_or_create_session(session_id)
+    saved_images = _save_chat_images(session.session_dir, req.images)
 
     def respond() -> dict[str, Any]:
         with session.lock, session.track_operation(req.operation_id, "received"):
             _check_edit_version(session, req)
             with session.append_build():
-                response = session.handle(text)
+                response = session.handle(text, images=saved_images) if saved_images else session.handle(text)
             if response.status == AgentStatus.MODEL_READY:
                 session.set_stage("preview")
             return _session_snapshot(session, sid, response)

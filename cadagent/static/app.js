@@ -32,6 +32,7 @@ const state = {
   canSteer: false,
   codeActiveFile: '__model_py__',
   codeAutoFollow: true,
+  pendingImages: [],
   config: null,
 };
 
@@ -832,7 +833,7 @@ function setBusy(message = '', { showPreview = false, allowSteer = false } = {})
   const hint = el('busyHint');
   hint.hidden = !keepPreview;
   hint.textContent = keepPreview ? '正在显示更新前的模型' : '';
-  for (const control of document.querySelectorAll('#newSessionBtn, #applyModelBtn, #recoveryBar button, #paramsList input')) {
+  for (const control of document.querySelectorAll('#newSessionBtn, #applyModelBtn, #recoveryBar button, #paramsList input, #attachImageBtn')) {
     control.disabled = state.busy;
   }
   const sendBtn = el('sendBtn');
@@ -856,6 +857,7 @@ function setBusy(message = '', { showPreview = false, allowSteer = false } = {})
 
 const progressLabels = {
   received: '正在读取建模需求…',
+  vision_extract: '正在从参考图提取三维造型特征…',
   clarify: '正在分析建模条件…',
   plan: '正在制定建模方案…',
   verify_gate: '正在执行复杂模型探针门禁…',
@@ -880,6 +882,7 @@ const progressLabels = {
 
 const stepLabels = {
   received: '接收需求',
+  vision_extract: '视觉识图',
   clarify: '需求分析',
   plan: '模型规划',
   verify_gate: 'Verify-First 门禁',
@@ -1290,10 +1293,21 @@ function renderTrace(trace = []) {
   if (state.busy && nearBottom) traceList.scrollTop = traceList.scrollHeight;
 }
 
-function appendChat(role, text, isErr = false, { record = true, badge = '' } = {}) {
+function appendChat(role, text, isErr = false, { record = true, badge = '', images = null } = {}) {
   const box = el('chatMessages');
   const div = document.createElement('div');
   div.className = `msg ${role}${isErr ? ' err' : ''}${badge ? ' steer' : ''}`;
+  if (images?.length) {
+    const gallery = document.createElement('div');
+    gallery.className = 'msg-images';
+    for (const img of images) {
+      const pic = document.createElement('img');
+      pic.src = img.data_url;
+      pic.alt = img.name || '参考图';
+      gallery.appendChild(pic);
+    }
+    div.appendChild(gallery);
+  }
   if (badge) {
     const tag = document.createElement('span');
     tag.className = 'steer-tag';
@@ -1317,7 +1331,9 @@ function appendChat(role, text, isErr = false, { record = true, badge = '' } = {
     };
     div.appendChild(repeat);
   } else {
-    div.textContent = text;
+    const body = document.createElement('div');
+    body.textContent = text;
+    div.appendChild(body);
   }
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
@@ -1791,23 +1807,71 @@ async function sendSteering(msg, { retry = false } = {}) {
   }
 }
 
+function renderPendingImages() {
+  const box = el('chatImagePreview');
+  if (!box) return;
+  box.hidden = !state.pendingImages.length;
+  box.replaceChildren();
+  state.pendingImages.forEach((img, idx) => {
+    const chip = document.createElement('div');
+    chip.className = 'chat-image-chip';
+    const thumb = document.createElement('img');
+    thumb.src = img.data_url;
+    thumb.alt = img.name;
+    const name = document.createElement('span');
+    name.textContent = img.name;
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'chat-image-remove';
+    rm.setAttribute('aria-label', '移除参考图');
+    rm.textContent = '×';
+    rm.onclick = () => {
+      state.pendingImages.splice(idx, 1);
+      renderPendingImages();
+    };
+    chip.append(thumb, name, rm);
+    box.appendChild(chip);
+  });
+}
+
+async function addPendingImages(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    if (state.pendingImages.length >= 4) break;
+    if (!/^image\/(png|jpeg|webp)$/i.test(file.type || '')) continue;
+    if (file.size > 5 * 1024 * 1024) continue;
+    const data_url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    }).catch(() => '');
+    if (data_url) state.pendingImages.push({ name: file.name || 'image.png', data_url });
+  }
+  renderPendingImages();
+}
+
 async function sendChat(text) {
-  const msg = (text || '').trim();
+  const raw = (text || '').trim();
+  const images = state.busy ? [] : state.pendingImages.slice();
+  const msg = raw || (images.length ? '请根据上传的参考图创建对应的三维参数化 CAD 模型。' : '');
   if (!msg) return;
   if (state.busy) {
     if (state.canSteer) return sendSteering(msg);
     return;
   }
+  state.pendingImages = [];
+  renderPendingImages();
   state.codeActiveFile = null;
   state.codeAutoFollow = true;
   setBusy('正在建模…', { showPreview: true, allowSteer: true });
   let card = null;
   try {
     if (!state.sessionId) await initSession();
-    appendChat('user', msg);
+    appendChat('user', msg, false, { images });
     el('chatInput').value = '';
     card = createProgressCard('正在读取建模需求…');
-    const snap = await requestModel('chat', { message: msg }, { card });
+    const body = images.length ? { message: msg, images } : { message: msg };
+    const snap = await requestModel('chat', body, { card });
     finalizeProgressCard(card, snap, snap.status === 'failed');
     let reply = replyText(snap);
     if (snap.questions && snap.questions.length) {
@@ -2070,6 +2134,26 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 });
 
 el('sendBtn').onclick = () => sendChat(el('chatInput').value);
+el('attachImageBtn')?.addEventListener('click', () => el('chatImageInput')?.click());
+el('chatImageInput')?.addEventListener('change', async (e) => {
+  await addPendingImages(e.target.files);
+  e.target.value = '';
+});
+el('chatInput').addEventListener('paste', async (e) => {
+  const files = Array.from(e.clipboardData?.items || [])
+    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (files.length) await addPendingImages(files);
+});
+const chatInputBox = el('chatInput').closest('.chat-input-row');
+chatInputBox?.addEventListener('dragover', (e) => { e.preventDefault(); });
+chatInputBox?.addEventListener('drop', async (e) => {
+  if (e.dataTransfer?.files?.length) {
+    e.preventDefault();
+    await addPendingImages(e.dataTransfer.files);
+  }
+});
 el('chatInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();

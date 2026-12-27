@@ -18,7 +18,7 @@ from typing import Any, Callable
 from .config import Settings
 from .harness import _diagnostic_hint_from_stderr, read_full_api_docs, run_probe
 from .llm import parse_json
-from .sca_docs import list_catalog_ops
+from .sca_docs import is_baseline_infra, list_catalog_ops
 from .sca_workspace import (
     list_workspace_files,
     read_workspace_file,
@@ -83,6 +83,7 @@ def run_openai_agents_harness(
     on_trace: Callable[[dict[str, Any]], None] | None = None,
     on_stage: Callable[[str | None], None] | None = None,
     on_stream: Callable[[str, str], None] | None = None,
+    on_usage: Callable[[dict[str, Any]], None] | None = None,
     visual_review_fn: Callable[[Path, str], dict[str, Any]] | None = None,
     consume_steering_fn: Callable[[], list[str]] | None = None,
     on_live_update: Callable[[dict[str, Any]], None] | None = None,
@@ -228,7 +229,7 @@ def run_openai_agents_harness(
             workspace_dir,
             path,
             overrides=overrides,
-            cache=True,
+            cache=not is_baseline_infra(),
             timeout_s=max(timeout_s, 90),
             project_root=project_root,
             live_preview_dir=live_preview_dir,
@@ -270,7 +271,12 @@ def run_openai_agents_harness(
                 hint += "\n警告：检测到严重实体干涉：" + json.dumps(severe_hits, ensure_ascii=False)
             if dyn_hits:
                 hint += "\n警告：检测到运动行程中发生碰撞干涉：" + json.dumps(dyn_hits, ensure_ascii=False)
-        return json.dumps(nb_res, ensure_ascii=False, indent=2) + hint + _drain_steering_suffix()
+        llm_payload = (
+            {k: v for k, v in nb_res.items() if k not in {"live_parts", "live_preview_updated"}}
+            if not is_baseline_infra()
+            else nb_res
+        )
+        return json.dumps(llm_payload, ensure_ascii=False, indent=2) + hint + _drain_steering_suffix()
 
     @function_tool
     def render_preview(path: str, overrides_json: str = "") -> str:
@@ -440,6 +446,8 @@ def run_openai_agents_harness(
         return ToolsToFinalOutputResult(is_final_output=False)
 
     async def _run_async() -> str:
+        t_run = time.perf_counter()
+        result: Any = None
         client = AsyncOpenAI(
             api_key=settings.api_key or "no-key",
             base_url=settings.base_url.rstrip("/"),
@@ -487,6 +495,36 @@ def run_openai_agents_harness(
                             on_stream("content", str(delta))
             return str(result.final_output or "")
         finally:
+            if on_usage is not None and result is not None:
+                try:
+                    u = getattr(getattr(result, "context_wrapper", None), "usage", None)
+                    inp = int(getattr(u, "input_tokens", 0) or 0)
+                    out = int(getattr(u, "output_tokens", 0) or 0)
+                    tot = int(getattr(u, "total_tokens", 0) or (inp + out))
+                    reqs = int(getattr(u, "requests", 0) or 0)
+                    if tot == 0 and getattr(result, "raw_responses", None):
+                        for rr in result.raw_responses:
+                            ru = getattr(rr, "usage", None)
+                            if ru is not None:
+                                reqs += 1
+                                inp += int(getattr(ru, "input_tokens", 0) or getattr(ru, "prompt_tokens", 0) or 0)
+                                out += int(getattr(ru, "output_tokens", 0) or getattr(ru, "completion_tokens", 0) or 0)
+                        tot = inp + out
+                    on_usage(
+                        {
+                            "model": settings.model,
+                            "harness": "openai-agents",
+                            "latency_ms": int((time.perf_counter() - t_run) * 1000),
+                            "usage": {
+                                "requests": reqs,
+                                "input_tokens": inp,
+                                "output_tokens": out,
+                                "total_tokens": tot,
+                            },
+                        }
+                    )
+                except Exception:
+                    pass
             await client.close()
 
     env_max_turns = os.environ.get("CADAGENT_HARNESS_MAX_TURNS", "").strip()

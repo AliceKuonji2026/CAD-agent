@@ -20,10 +20,13 @@ from .harness import _diagnostic_hint_from_stderr, read_full_api_docs, run_probe
 from .llm import parse_json
 from .sca_docs import is_baseline_infra, list_catalog_ops
 from .sca_workspace import (
+    count_part_families,
+    is_scratch_notebook_name,
     list_workspace_files,
     read_workspace_file,
     render_workspace_preview,
     run_workspace_notebook,
+    select_best_workspace_entry,
     write_workspace_file,
 )
 
@@ -88,6 +91,8 @@ def run_openai_agents_harness(
     consume_steering_fn: Callable[[], list[str]] | None = None,
     on_live_update: Callable[[dict[str, Any]], None] | None = None,
     live_preview_dir: Path | None = None,
+    preferred_entry: str = "",
+    min_part_families: int = 0,
 ) -> dict[str, Any]:
     """Execute the modeling/repair loop via ``openai-agents`` ``Runner.run_streamed``."""
     from agents import (
@@ -114,8 +119,9 @@ def run_openai_agents_harness(
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
     submitted: dict[str, Any] = {}
-    last_good_notebook: list[tuple[str, str]] = []
+    last_good_notebook: list[tuple[str, str, int]] = []
     last_written_files: dict[str, str] = {}
+    entry_families: dict[str, int] = {}
     counters = {"step": 0, "probe": 0, "preview": 0}
 
     def _emit_trace(action: str, detail: str, ok: bool, latency_ms: int, **extra: Any) -> None:
@@ -238,9 +244,12 @@ def run_openai_agents_harness(
             live_preview_dir=live_preview_dir,
         )
         ok = nb_res["returncode"] == 0 and nb_res["product_kind"] != "None"
+        summary_nb = nb_res.get("summary") or {}
+        fam_count = count_part_families([str(pt.get("id") or "") for pt in (summary_nb.get("parts") or [])])
         if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
-            if not last_good_notebook or nb_res["product_kind"] == "Assembly" or last_good_notebook[-1][1] != "Assembly":
-                last_good_notebook.append((path, nb_res["product_kind"]))
+            entry_families[path] = fam_count
+            if not is_scratch_notebook_name(path):
+                last_good_notebook.append((path, nb_res["product_kind"], fam_count))
         if on_live_update:
             summary = nb_res.get("summary") or {}
             on_live_update(
@@ -306,8 +315,10 @@ def run_openai_agents_harness(
                 vrev = {"enabled": False, "ok": True}
         if prev_res["returncode"] == 0:
             pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
-            if not last_good_notebook or pkind == "Assembly" or last_good_notebook[-1][1] != "Assembly":
-                last_good_notebook.append((path, pkind))
+            pfams = count_part_families([str(pt.get("id") or "") for pt in ((prev_res.get("summary") or {}).get("parts") or [])])
+            entry_families[path] = pfams
+            if not is_scratch_notebook_name(path):
+                last_good_notebook.append((path, pkind, pfams))
         if on_live_update:
             on_live_update(
                 {
@@ -383,6 +394,25 @@ def run_openai_agents_harness(
         if not entry_clean or not (workspace_dir / entry_clean).is_file():
             avail = [f["path"] for f in list_workspace_files(workspace_dir)]
             return f"入口文件 `{entry_clean}` 不存在（当前文件：{avail}），请先 write_file 后再提交。"
+        main_target = str(preferred_entry or "product.py").strip() or "product.py"
+        if is_scratch_notebook_name(entry_clean) and (workspace_dir / main_target).is_file():
+            return (
+                f"拒绝提交：`{entry_clean}` 是临时调试/二分文件，禁止作为最终成品提交。"
+                f"请直接修复主装配入口 `{main_target}` 并运行 run_notebook 验证后再提交。"
+            )
+        if min_part_families > 0:
+            fam_cnt = entry_families.get(entry_clean)
+            if fam_cnt is None:
+                chk_sub = run_workspace_notebook(workspace_dir, entry_clean, cache=True, timeout_s=min(int(timeout_s or 90), 90), project_root=project_root)
+                sub_parts = ((chk_sub.get("summary") or {}).get("parts") or [])
+                fam_cnt = count_part_families([str(pt.get("id") or "") for pt in sub_parts])
+                entry_families[entry_clean] = fam_cnt
+            if fam_cnt > 0 and fam_cnt < min_part_families:
+                return (
+                    f"拒绝提交：当前入口 `{entry_clean}` 仅包含 {fam_cnt} 类部件，"
+                    f"较之前版本大幅删减了核心结构（至少应保留 {min_part_families} 类部件）。"
+                    f"请修复主装配入口 `{main_target}` 而非删除零件！"
+                )
         checks = _parse_json_list(checks_json) or [
             {"id": "solid_valid", "kind": "geometry", "expected": True},
             {"id": "volume_positive", "kind": "geometry", "expected": True},
@@ -543,22 +573,24 @@ def run_openai_agents_harness(
             pass
 
     def _try_recover_workspace() -> bool:
-        if submitted.get("plan") is not None or last_good_notebook:
+        if submitted.get("plan") is not None:
             return True
-        files = list_workspace_files(workspace_dir)
-        candidates = [
+        best = select_best_workspace_entry(workspace_dir, last_good_notebook, preferred_entry=preferred_entry)
+        candidates = ([best] if best else []) + [
             str(f["path"])
-            for f in files
-            if f.get("kind") == "assembly" or f.get("path") == "product.py"
-        ] + [str(f["path"]) for f in files if str(f.get("path", "")).endswith(".py")]
+            for f in list_workspace_files(workspace_dir)
+            if not is_scratch_notebook_name(str(f.get("path") or ""))
+            and (f.get("kind") == "assembly" or f.get("path") == "product.py")
+        ]
         seen: set[str] = set()
         for cand in candidates:
-            if cand in seen:
+            if not cand or cand in seen:
                 continue
             seen.add(cand)
-            chk = run_workspace_notebook(workspace_dir, cand, timeout_s=min(int(timeout_s or 120), 120))
+            chk = run_workspace_notebook(workspace_dir, cand, timeout_s=min(int(timeout_s or 120), 120), project_root=project_root)
             if chk.get("returncode") == 0 and chk.get("product_kind") in {"Assembly", "Part"}:
-                last_good_notebook.append((cand, str(chk.get("product_kind") or "")))
+                fam = count_part_families([str(pt.get("id") or "") for pt in ((chk.get("summary") or {}).get("parts") or [])])
+                last_good_notebook.append((cand, str(chk.get("product_kind") or ""), fam))
                 return True
         return False
 
@@ -608,32 +640,26 @@ def run_openai_agents_harness(
         except Exception:
             pass
 
-    if last_good_notebook:
-        entry, kind = last_good_notebook[-1]
-        if kind != "Assembly":
-            for item in list_workspace_files(workspace_dir):
-                if item.get("kind") == "assembly" or item.get("path") == "product.py":
-                    entry = str(item["path"])
-                    break
-        if (workspace_dir / entry).is_file():
-            _emit_trace("submit_workspace", f"{Path(entry).stem} ({entry}) [auto-submit]", True, 0)
-            return {
-                "part": Path(entry).stem,
-                "summary": f"SimpleCADAPI 多文件工作区：{entry}",
-                "params": {},
-                "features": [
-                    {
-                        "id": "sca_notebook",
-                        "op": "sca_notebook",
-                        "args": {"entry": entry, "workspace": str(workspace_dir.resolve())},
-                        "note": f"SimpleCADAPI Marimo 工作区入口 ({entry})",
-                    }
-                ],
-                "checks": [
-                    {"id": "solid_valid", "kind": "geometry", "expected": True},
-                    {"id": "volume_positive", "kind": "geometry", "expected": True},
-                ],
-                "assumptions": [],
-            }
+    best_entry = select_best_workspace_entry(workspace_dir, last_good_notebook, preferred_entry=preferred_entry)
+    if best_entry and (workspace_dir / best_entry).is_file():
+        _emit_trace("submit_workspace", f"{Path(best_entry).stem} ({best_entry}) [auto-submit]", True, 0)
+        return {
+            "part": Path(best_entry).stem,
+            "summary": f"SimpleCADAPI 多文件工作区：{best_entry}",
+            "params": {},
+            "features": [
+                {
+                    "id": "sca_notebook",
+                    "op": "sca_notebook",
+                    "args": {"entry": best_entry, "workspace": str(workspace_dir.resolve())},
+                    "note": f"SimpleCADAPI Marimo 工作区入口 ({best_entry})",
+                }
+            ],
+            "checks": [
+                {"id": "solid_valid", "kind": "geometry", "expected": True},
+                {"id": "volume_positive", "kind": "geometry", "expected": True},
+            ],
+            "assumptions": [],
+        }
 
     raise ValueError("openai-agents Harness 未提交最终模型。")

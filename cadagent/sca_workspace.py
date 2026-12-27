@@ -24,6 +24,7 @@ warnings.filterwarnings("ignore", message=".*marimo.*")
 import simplecadapi as scad
 from simplecadapi.exporter.step import export_product_package_to_step
 from simplecadapi.exporter.stl import export_product_package_to_stl
+from simplecadapi.kernel.ocp_export import export_stl_shape
 from simplecadapi.inspect.brep import (
     inspect_shape_rbrepinspection,
     inspect_step_rbrepinspection,
@@ -38,7 +39,60 @@ from .sandbox import check_source
 
 _JSON_START = "__SCA_NB_JSON_START__"
 _JSON_END = "__SCA_NB_JSON_END__"
+_INTER_PAIR_PREFIX = "__INTER_PAIR__:"
+_DYN_HIT_PREFIX = "__DYN_HIT__:"
 _IGNORED_DIRS = {".simplecad", "__pycache__", "__marimo__"}
+_SCRATCH_NB_RE = re.compile(
+    r"^(?:t|p|q|tmp|temp|test|dbg|debug|check|probe|bisect)(?:[_-]?[a-z0-9]{1,6})?\.py$",
+    re.I,
+)
+
+
+def _base_part_family(part_id: str) -> str:
+    return re.sub(r"(?:[_.#-]\d+)$", "", str(part_id or "").strip().lower()) or "part"
+
+
+def count_part_families(part_ids: list[str]) -> int:
+    """Count distinct structural component families (collapsing numbered links/spokes/keys)."""
+    return len({_base_part_family(pid) for pid in part_ids if str(pid or "").strip()})
+
+
+def is_scratch_notebook_name(path: str) -> bool:
+    """Return True for temporary bisect/debug notebook filenames like q2.py, p1.py, t_a.py."""
+    name = Path(str(path or "").strip()).name
+    if not name or name.lower() == "product.py":
+        return False
+    return bool(_SCRATCH_NB_RE.match(name))
+
+
+def select_best_workspace_entry(
+    workspace_dir: Path,
+    last_good: list[tuple[str, str, int]],
+    preferred_entry: str = "",
+) -> str | None:
+    """Pick the most complete non-scratch entry notebook for fallback auto-submit."""
+    pref = str(preferred_entry or "").strip()
+    if pref and not is_scratch_notebook_name(pref) and (workspace_dir / pref).is_file():
+        return pref
+    if (workspace_dir / "product.py").is_file():
+        return "product.py"
+    non_scratch = [
+        (p, k, fam)
+        for (p, k, fam) in last_good
+        if p and not is_scratch_notebook_name(p) and (workspace_dir / p).is_file()
+    ]
+    if non_scratch:
+        non_scratch.sort(key=lambda item: (1 if item[1] == "Assembly" else 0, int(item[2])), reverse=True)
+        return non_scratch[0][0]
+    for item in list_workspace_files(workspace_dir):
+        p = str(item.get("path") or "")
+        if p and not is_scratch_notebook_name(p) and item.get("kind") == "assembly" and (workspace_dir / p).is_file():
+            return p
+    if last_good:
+        p = last_good[-1][0]
+        if (workspace_dir / p).is_file():
+            return p
+    return None
 
 
 def _safe_workspace_path(workspace_dir: Path, rel_path: str) -> Path:
@@ -285,34 +339,58 @@ def list_workspace_files(workspace_dir: Path) -> list[dict[str, Any]]:
     return items
 
 
+def _workspace_sub_env(ws_root: Path, project_root: Path | None = None) -> dict[str, str]:
+    root = (project_root or Path(__file__).resolve().parents[1]).resolve()
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": os.pathsep.join([str(root), str(ws_root)]),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONWARNINGS": "ignore::RuntimeWarning",
+        "PYTHONHASHSEED": "0",
+        "MPLBACKEND": "Agg",
+        "HOME": os.environ.get("HOME", ""),
+    }
+    if os.name == "nt":
+        for key in ("TEMP", "TMP", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    return env
+
+
 def check_assembly_interference(
-    entries: list[dict[str, Any]], *, max_pairs: int = 40, time_budget_s: float = 6.0
+    entries: list[dict[str, Any]],
+    *,
+    max_pairs: int = 40,
+    time_budget_s: float = 6.0,
+    stream_prefix: str = "",
 ) -> list[dict[str, Any]]:
-    """Pairwise solid-solid volume interference check via ``scad.intersect_rsolid``."""
+    """Pairwise solid-solid volume interference check ordered simplest-first."""
     if len(entries) < 2:
         return []
     started = time.perf_counter()
-    inspected: list[tuple[dict[str, Any], list[float], float]] = []
+    inspected: list[tuple[dict[str, Any], list[float], float, int]] = []
     for entry in entries:
         sol = entry.get("solid")
         if sol is None:
             continue
         try:
             insp = inspect_shape_rbrepinspection(sol.wrapped)
-            inspected.append((entry, [float(v) for v in insp.bounding_box], float(insp.volume)))
+            fc = len(getattr(insp, "faces", ()) or ())
+            inspected.append((entry, [float(v) for v in insp.bounding_box], float(insp.volume), fc))
         except Exception:
             continue
 
-    pairs: list[dict[str, Any]] = []
-    checked = 0
+    raw_intersect = getattr(scad.intersect_rsolid, "__wrapped__", scad.intersect_rsolid)
+    skip_same_family = len(inspected) > 25
+    candidates: list[tuple[int, int, int]] = []
     n = len(inspected)
     for i in range(n):
-        ea, ba, va = inspected[i]
+        ea, ba, va, fa = inspected[i]
+        fam_a = _base_part_family(str(ea.get("id", f"part_{i+1}")))
         for j in range(i + 1, n):
-            if checked >= max_pairs or (time.perf_counter() - started) > time_budget_s:
-                return pairs
-            eb, bb, vb = inspected[j]
-            # Fast AABB overlap rejection
+            eb, bb, vb, fb = inspected[j]
+            if skip_same_family and _base_part_family(str(eb.get("id", f"part_{j+1}"))) == fam_a:
+                continue
             if (
                 ba[3] < bb[0] - 1e-3
                 or bb[3] < ba[0] - 1e-3
@@ -322,26 +400,156 @@ def check_assembly_interference(
                 or bb[5] < ba[2] - 1e-3
             ):
                 continue
-            checked += 1
-            try:
-                inter = scad.intersect_rsolid(ea["solid"], eb["solid"])
-                iv = float(inspect_shape_rbrepinspection(inter.wrapped).volume)
-            except Exception:
-                continue
-            if iv > 0.05:
-                min_v = max(1e-6, min(va, vb))
-                pairs.append(
-                    {
-                        "a": str(ea.get("id", f"part_{i+1}")),
-                        "b": str(eb.get("id", f"part_{j+1}")),
-                        "a_name": str(ea.get("name", ea.get("id", ""))),
-                        "b_name": str(eb.get("name", eb.get("id", ""))),
-                        "volume_mm3": round(iv, 2),
-                        "ratio": round(iv / min_v, 4),
-                        "severe": iv > max(5.0, 0.02 * min_v),
-                    }
-                )
+            candidates.append((fa + fb, i, j))
+    candidates.sort(key=lambda item: item[0])
+
+    pairs: list[dict[str, Any]] = []
+    for idx, (_, i, j) in enumerate(candidates):
+        if idx >= max_pairs or (time.perf_counter() - started) > time_budget_s:
+            return pairs
+        ea, _, va, _ = inspected[i]
+        eb, _, vb, _ = inspected[j]
+        try:
+            inter = raw_intersect(ea["solid"], eb["solid"])
+            sol_out = getattr(inter, "solid", inter)
+            iv = float(inspect_shape_rbrepinspection(sol_out.wrapped).volume)
+        except Exception:
+            continue
+        if iv > 0.05:
+            min_v = max(1e-6, min(va, vb))
+            pair = {
+                "a": str(ea.get("id", f"part_{i+1}")),
+                "b": str(eb.get("id", f"part_{j+1}")),
+                "a_name": str(ea.get("name", ea.get("id", ""))),
+                "b_name": str(eb.get("name", eb.get("id", ""))),
+                "volume_mm3": round(iv, 2),
+                "ratio": round(iv / min_v, 4),
+                "severe": iv > max(5.0, 0.02 * min_v),
+            }
+            pairs.append(pair)
+            if stream_prefix:
+                print(stream_prefix + json.dumps(pair, ensure_ascii=False), flush=True)
     return pairs
+
+
+def _parse_streamed_interference_pairs(stdout_text: str, prefix: str = _INTER_PAIR_PREFIX) -> list[dict[str, Any]]:
+    pairs: list[dict[str, Any]] = []
+    for line in (stdout_text or "").splitlines():
+        if not line.startswith(prefix):
+            continue
+        try:
+            obj = json.loads(line[len(prefix):])
+            if isinstance(obj, dict) and "a" in obj and "b" in obj:
+                pairs.append(obj)
+        except Exception:
+            continue
+    return pairs
+
+
+def check_notebook_interference_safe(
+    workspace_dir: Path,
+    entry_rel: str,
+    overrides: dict[str, Any] | None = None,
+    *,
+    max_pairs: int = 40,
+    time_budget_s: float = 8.0,
+    project_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Run interference checking inside a hard-timeout child subprocess.
+
+    OpenCASCADE boolean intersections on certain multi-tube unions can hang
+    indefinitely in C++ (uninterruptible by Python wall-clock checks). Isolating
+    this check ensures any hung pair terminates cleanly while returning all
+    pairs streamed prior to the hang.
+    """
+    ws_root = Path(workspace_dir).resolve()
+    entry_path = _safe_workspace_path(ws_root, entry_rel)
+    if not entry_path.is_file():
+        return []
+    driver = (
+        "from pathlib import Path; "
+        "from simplecadapi.runtime import run_notebook; "
+        "from cadagent.cadlib import ops; "
+        "from cadagent.sca_workspace import _expand_overrides_for_notebook, check_assembly_interference, _INTER_PAIR_PREFIX; "
+        f"ep = Path({str(entry_path)!r}); "
+        f"eff = _expand_overrides_for_notebook(ep, {dict(overrides or {})!r}); "
+        "r = run_notebook(ep, overrides=eff or None, cache=True); "
+        "entries = ops._normalize_export_target(r.product)[1] if r.product is not None else []; "
+        f"check_assembly_interference(entries, max_pairs={int(max_pairs)}, time_budget_s={float(time_budget_s)}, stream_prefix=_INTER_PAIR_PREFIX)"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-s", "-u", "-c", driver],
+            cwd=ws_root,
+            env=_workspace_sub_env(ws_root, project_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(16.0, float(time_budget_s) + 12.0),
+        )
+        return _parse_streamed_interference_pairs(proc.stdout or "")
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return _parse_streamed_interference_pairs(partial)
+    except Exception:
+        return []
+
+
+_DYN_INTERFERENCE_RUNNER = r"""
+import json, sys, time
+from pathlib import Path
+import simplecadapi as scad
+from simplecadapi.runtime import run_notebook
+from cadagent.cadlib import ops
+from cadagent.sca_workspace import (
+    _DYN_HIT_PREFIX,
+    _expand_overrides_for_notebook,
+    check_assembly_interference,
+)
+
+# Memoize static sub-parts across poses within this warm child process
+_orig_use = scad.use
+_use_cache = {}
+def _cached_use(path, **kwargs):
+    key = (str(path), tuple(sorted((k, repr(v)) for k, v in kwargs.items())))
+    if key not in _use_cache:
+        _use_cache[key] = _orig_use(path, **kwargs)
+    return _use_cache[key]
+scad.use = _cached_use
+
+ep = Path(sys.argv[1]).resolve()
+base_overrides = json.loads(sys.argv[2])
+drive_param = sys.argv[3]
+values = json.loads(sys.argv[4])
+budget_s = float(sys.argv[5])
+started = time.perf_counter()
+seen_pairs = set()
+
+for val in values:
+    elapsed = time.perf_counter() - started
+    if elapsed > budget_s:
+        break
+    ov_raw = dict(base_overrides)
+    ov_raw[drive_param] = float(val)
+    eff = _expand_overrides_for_notebook(ep, ov_raw)
+    try:
+        run = run_notebook(ep, overrides=eff or None, cache=False)
+        if run.product is None:
+            continue
+        _, entries, _, _ = ops._normalize_export_target(run.product)
+        rem = max(1.0, min(3.0, budget_s - (time.perf_counter() - started)))
+        for h in check_assembly_interference(entries, max_pairs=24, time_budget_s=rem):
+            if not h.get("severe"):
+                continue
+            pk = (min(h["a"], h["b"]), max(h["a"], h["b"]))
+            if pk in seen_pairs:
+                continue
+            seen_pairs.add(pk)
+            print(_DYN_HIT_PREFIX + json.dumps({"param": drive_param, "value": float(val), **h}, ensure_ascii=False), flush=True)
+    except Exception:
+        continue
+"""
 
 
 def check_dynamic_assembly_interference(
@@ -350,43 +558,45 @@ def check_dynamic_assembly_interference(
     base_overrides: dict[str, Any] | None,
     drive_param: str,
     *,
-    poses: tuple[float, ...] = (60.0, 120.0, 180.0, 240.0, 300.0),
+    poses: tuple[float, ...] = (90.0, 180.0, 270.0, 60.0, 240.0),
     time_budget_s: float = 8.0,
 ) -> list[dict[str, Any]]:
-    """Sweep key motion poses within a strict time budget to catch mid-stroke collisions."""
-    entry_path = Path(workspace_dir).resolve() / entry
+    """Sweep key motion poses inside a single warm, hard-timeout subprocess."""
+    ws_root = Path(workspace_dir).resolve()
+    entry_path = ws_root / entry
     if not entry_path.is_file():
         return []
-    started = time.perf_counter()
     defaults, _ = describe_notebook_params(entry_path)
     base_val = float((base_overrides or {}).get(drive_param, defaults.get(drive_param, 0.0)) or 0.0)
-    dynamic_hits: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[str, str]] = set()
-    for offset in poses:
-        if (time.perf_counter() - started) > time_budget_s:
-            break
-        val = float(base_val + offset)
-        ov_raw = dict(base_overrides or {})
-        ov_raw[drive_param] = val
-        eff = _expand_overrides_for_notebook(entry_path, ov_raw)
-        try:
-            run = run_notebook(entry_path, overrides=eff or None, cache=True)
-            if run.product is None:
-                continue
-            _, entries, _, _ = ops._normalize_export_target(run.product)
-            rem = max(0.5, min(2.5, time_budget_s - (time.perf_counter() - started)))
-            hits = check_assembly_interference(entries, time_budget_s=rem)
-            for h in hits:
-                if not h.get("severe"):
-                    continue
-                pair_key = (min(h["a"], h["b"]), max(h["a"], h["b"]))
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-                dynamic_hits.append({"param": drive_param, "value": val, **h})
-        except Exception:
-            continue
-    return dynamic_hits
+    values = [float(base_val + offset) for offset in poses]
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-s",
+                "-u",
+                "-c",
+                _DYN_INTERFERENCE_RUNNER,
+                str(entry_path),
+                json.dumps(dict(base_overrides or {})),
+                drive_param,
+                json.dumps(values),
+                str(float(time_budget_s)),
+            ],
+            cwd=ws_root,
+            env=_workspace_sub_env(ws_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(16.0, float(time_budget_s) + 12.0),
+        )
+        return _parse_streamed_interference_pairs(proc.stdout or "", prefix=_DYN_HIT_PREFIX)
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return _parse_streamed_interference_pairs(partial, prefix=_DYN_HIT_PREFIX)
+    except Exception:
+        return []
 
 
 def _summarize_notebook_cells(cells: Any) -> list[dict[str, Any]]:
@@ -450,13 +660,17 @@ def _update_live_preview(
             manifest["parts"] = {}
 
         entry_slug = _safe_slug(Path(entry_name).stem)
+        fast_preview = len(entries) > 25
         exported_recs: list[dict[str, Any]] = []
         for idx, (ent, pinfo) in enumerate(zip(entries, parts_info)):
             safe_id = _safe_slug(str(ent.get("id") or f"part_{idx + 1}"))
             prefix = "asm" if product_kind == "Assembly" else entry_slug
             rel_stl = f"parts/{prefix}_{idx}_{safe_id}.stl"
             stl_path = live_preview_dir / rel_stl
-            ops._export_stl_fine(ent["solid"].wrapped, str(stl_path))
+            if fast_preview:
+                export_stl_shape(ent["solid"].wrapped, str(stl_path))
+            else:
+                ops._export_stl_fine(ent["solid"].wrapped, str(stl_path))
             exported_recs.append(
                 {
                     "id": str(ent.get("id") or f"part_{idx + 1}"),
@@ -592,7 +806,12 @@ def _execute_notebook_probe_inproc(
                 parts_info,
             )
         diag = ops._assembly_spatial_diagnostics(parts_info)
-        interference_pairs = check_assembly_interference(entries)
+        interference_pairs = check_notebook_interference_safe(
+            entry_path.parent,
+            entry_path.name,
+            eff_overrides,
+            time_budget_s=8.0,
+        )
         if (
             product_kind == "Assembly"
             and through is None
@@ -773,7 +992,12 @@ def _render_notebook_preview_inproc(
         }
         for p in (metrics.get("parts") or [])
     ]
-    interference_pairs = check_assembly_interference(entries, time_budget_s=6.0)
+    interference_pairs = check_notebook_interference_safe(
+        entry_path.parent,
+        entry_path.name,
+        eff_overrides,
+        time_budget_s=8.0,
+    )
     return {
         "entry": entry_path.name,
         "product_kind": type(run.product).__name__,
@@ -955,9 +1179,7 @@ def run_and_export_notebook(
     p = dict(params or {})
     metrics = ops.export_model(run.product, out, meta=p)
 
-    solids, entries, _, _ = ops._normalize_export_target(run.product)
     assembly_diag = metrics.get("assembly_diagnostics") or {}
-    assembly_diag["interference_pairs"] = check_assembly_interference(entries, time_budget_s=6.0)
     metrics["assembly_diagnostics"] = assembly_diag
     metrics["notebook_entry"] = entry_rel
     metrics["notebook_cells"] = _summarize_notebook_cells(run.cells)
@@ -968,7 +1190,18 @@ def run_and_export_notebook(
     else:
         metrics["scadpkg"] = None
 
+    # Save initial metrics before interference checks so an OCCT timeout cannot lose exported artifacts
     (out / "metrics.json").write_text(
         json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    try:
+        assembly_diag["interference_pairs"] = check_notebook_interference_safe(
+            ws_root, entry_rel, overrides, time_budget_s=10.0
+        )
+        metrics["assembly_diagnostics"] = assembly_diag
+        (out / "metrics.json").write_text(
+            json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
     return metrics

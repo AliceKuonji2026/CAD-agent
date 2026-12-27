@@ -42,7 +42,7 @@ _COMPLEX_REQUEST_RE = re.compile(
 )
 from .sandbox import execute
 from .sca_docs import is_baseline_infra, load_all_teacher_skills, load_teacher_skill_batch, retrieve_api_docs
-from .sca_workspace import describe_notebook_params, list_workspace_files
+from .sca_workspace import count_part_families, describe_notebook_params, is_scratch_notebook_name, list_workspace_files
 from .schemas import (
     AgentResponse,
     AgentStatus,
@@ -2326,6 +2326,20 @@ class AgentSession:
                 if is_vision_configured(self.settings)
                 else None
             )
+            preferred_entry = ""
+            min_part_families = 0
+            if task == "repair" and self.plan and self.plan.features and self.plan.features[0].op == "sca_notebook":
+                cand_entry = str(self.plan.features[0].args.get("entry") or "product.py")
+                preferred_entry = cand_entry if not is_scratch_notebook_name(cand_entry) else "product.py"
+                prev_metrics_p = self.session_dir / f"v{self.version}" / "metrics.json"
+                if prev_metrics_p.is_file():
+                    try:
+                        prev_m = json.loads(prev_metrics_p.read_text(encoding="utf-8"))
+                        prev_fams = count_part_families([str(pt.get("id") or "") for pt in (prev_m.get("parts") or [])])
+                        if prev_fams >= 5:
+                            min_part_families = max(3, prev_fams // 2)
+                    except Exception:
+                        pass
             if isinstance(self.llm, OpenAICompatClient) and is_agents_sdk_available():
                 raw_turns = os.environ.get("CADAGENT_HARNESS_MAX_TURNS", "48").strip()
                 try:
@@ -2358,6 +2372,8 @@ class AgentSession:
                     consume_steering_fn=self.consume_steering,
                     on_live_update=self.update_live_workspace,
                     live_preview_dir=self.session_dir / "live",
+                    preferred_entry=preferred_entry,
+                    min_part_families=min_part_families,
                 )
             pending_actions: deque[tuple[dict[str, Any], dict[str, Any]]] = deque()
             tools = HARNESS_TOOL_SCHEMAS if isinstance(self.llm, OpenAICompatClient) else None
@@ -2377,6 +2393,8 @@ class AgentSession:
                 consume_steering_fn=self.consume_steering,
                 on_live_update=self.update_live_workspace,
                 live_preview_dir=self.session_dir / "live",
+                preferred_entry=preferred_entry,
+                min_part_families=min_part_families,
             )
         payload, meta = self._single_json_call(messages, task, text)
         self._record_trace(

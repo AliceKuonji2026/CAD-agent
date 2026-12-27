@@ -16,10 +16,13 @@ from typing import Any, Callable
 from .sandbox import execute
 from .sca_docs import _DOCS_DIRS, is_baseline_infra, list_catalog_ops, read_skill_page
 from .sca_workspace import (
+    count_part_families,
+    is_scratch_notebook_name,
     list_workspace_files,
     read_workspace_file,
     render_workspace_preview,
     run_workspace_notebook,
+    select_best_workspace_entry,
     write_workspace_file,
 )
 
@@ -290,6 +293,8 @@ def run_sca_harness(
     consume_steering_fn: Callable[[], list[str]] | None = None,
     on_live_update: Callable[[dict[str, Any]], None] | None = None,
     live_preview_dir: Path | None = None,
+    preferred_entry: str = "",
+    min_part_families: int = 0,
 ) -> dict[str, Any]:
     """Execute up to ``MAX_HARNESS_STEPS`` of doc-read / workspace / probe before model submission.
 
@@ -304,7 +309,8 @@ def run_sca_harness(
     preview_idx = 0
     probe_nudged = False
     last_written_files: dict[str, str] = {}
-    last_good_notebook: tuple[str, str] | None = None
+    last_good_notebook: list[tuple[str, str, int]] = []
+    entry_families: dict[str, int] = {}
 
     def _deadline_note(cur_turn: int) -> str:
         if cur_turn >= MAX_HARNESS_STEPS - 2:
@@ -551,13 +557,12 @@ def run_sca_harness(
                     live_preview_dir=live_preview_dir,
                 )
             ok = nb_res["returncode"] == 0 and nb_res["product_kind"] != "None"
+            summary_nb = nb_res.get("summary") or {}
+            fam_cnt = count_part_families([str(pt.get("id") or "") for pt in (summary_nb.get("parts") or [])])
             if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
-                if (
-                    last_good_notebook is None
-                    or nb_res["product_kind"] == "Assembly"
-                    or last_good_notebook[1] != "Assembly"
-                ):
-                    last_good_notebook = (rel_path, nb_res["product_kind"])
+                entry_families[rel_path] = fam_cnt
+                if not is_scratch_notebook_name(rel_path):
+                    last_good_notebook.append((rel_path, nb_res["product_kind"], fam_cnt))
             if on_live_update:
                 summary = nb_res.get("summary") or {}
                 on_live_update(
@@ -658,8 +663,10 @@ def run_sca_harness(
                     vrev = {"enabled": False, "ok": True}
             if prev_res["returncode"] == 0:
                 pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
-                if last_good_notebook is None or pkind == "Assembly" or last_good_notebook[1] != "Assembly":
-                    last_good_notebook = (rel_path, pkind)
+                pfams = count_part_families([str(pt.get("id") or "") for pt in ((prev_res.get("summary") or {}).get("parts") or [])])
+                entry_families[rel_path] = pfams
+                if not is_scratch_notebook_name(rel_path):
+                    last_good_notebook.append((rel_path, pkind, pfams))
             if on_live_update:
                 on_live_update(
                     {
@@ -797,6 +804,38 @@ def run_sca_harness(
                     }
                 )
                 continue
+            main_target = str(preferred_entry or "product.py").strip() or "product.py"
+            if is_scratch_notebook_name(entry) and (workspace_dir / main_target).is_file():
+                messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"拒绝提交：`{entry}` 是临时调试文件，禁止作为最终成品提交。"
+                            f"请修复主装配入口 `{main_target}` 并调用 submit_workspace 提交。"
+                        ),
+                    }
+                )
+                continue
+            if min_part_families > 0:
+                fam_cnt = entry_families.get(entry)
+                if fam_cnt is None:
+                    chk_sub = run_workspace_notebook(workspace_dir, entry, cache=True, timeout_s=min(int(timeout_s or 90), 90), project_root=project_root)
+                    fam_cnt = count_part_families([str(pt.get("id") or "") for pt in ((chk_sub.get("summary") or {}).get("parts") or [])])
+                    entry_families[entry] = fam_cnt
+                if fam_cnt > 0 and fam_cnt < min_part_families:
+                    messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"拒绝提交：当前入口 `{entry}` 仅包含 {fam_cnt} 类部件，"
+                                f"较之前版本大幅删减了核心结构（至少应保留 {min_part_families} 类部件）。"
+                                f"请修复主装配入口 `{main_target}` 而非删除零件！"
+                            ),
+                        }
+                    )
+                    continue
             if require_probe and (probe_idx + notebook_runs) == 0 and not probe_nudged:
                 probe_nudged = True
                 if on_stage:
@@ -918,27 +957,22 @@ def run_sca_harness(
             )
         return payload
 
-    if workspace_dir is not None and last_good_notebook is not None:
-        entry, kind = last_good_notebook
-        if kind != "Assembly":
-            for item in list_workspace_files(workspace_dir):
-                if item.get("kind") == "assembly" or item.get("path") == "product.py":
-                    entry = str(item["path"])
-                    break
-        if (workspace_dir / entry).is_file():
+    if workspace_dir is not None:
+        best_entry = select_best_workspace_entry(workspace_dir, last_good_notebook, preferred_entry=preferred_entry)
+        if best_entry and (workspace_dir / best_entry).is_file():
             ws_plan = {
-                "part": Path(entry).stem,
-                "summary": f"SimpleCADAPI 多文件工作区：{entry}",
+                "part": Path(best_entry).stem,
+                "summary": f"SimpleCADAPI 多文件工作区：{best_entry}",
                 "params": {},
                 "features": [
                     {
                         "id": "sca_notebook",
                         "op": "sca_notebook",
                         "args": {
-                            "entry": entry,
+                            "entry": best_entry,
                             "workspace": str(workspace_dir.resolve()),
                         },
-                        "note": f"SimpleCADAPI Marimo 工作区入口 ({entry})",
+                        "note": f"SimpleCADAPI Marimo 工作区入口 ({best_entry})",
                     }
                 ],
                 "checks": [
@@ -952,7 +986,7 @@ def run_sca_harness(
                     {
                         "step": MAX_HARNESS_STEPS,
                         "action": "submit_workspace",
-                        "detail": f"{Path(entry).stem} ({entry}) [auto-submit]",
+                        "detail": f"{Path(best_entry).stem} ({best_entry}) [auto-submit]",
                         "ok": True,
                         "latency_ms": 0,
                         "model": "",

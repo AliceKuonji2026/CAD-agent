@@ -2971,6 +2971,156 @@ def test_diagnostic_hints_cover_std_gear_and_forbidden_import():
     assert "禁止导入" in imp_hint
 
 
+def test_check_notebook_interference_safe_survives_hung_worker(tmp_path, monkeypatch):
+    import subprocess
+    from cadagent import sca_workspace
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "product.py").write_text("# dummy", encoding="utf-8")
+
+    def _fake_hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd=["python"],
+            timeout=6.0,
+            output=(
+                b'random stdout\n'
+                b'__INTER_PAIR__:{"a":"crankset","b":"cog","a_name":"c","b_name":"g","volume_mm3":12.5,"ratio":0.03,"severe":true}\n'
+            ),
+        )
+
+    monkeypatch.setattr(sca_workspace.subprocess, "run", _fake_hang)
+    hits = sca_workspace.check_notebook_interference_safe(ws, "product.py", time_budget_s=2.0)
+    assert len(hits) == 1
+    assert hits[0]["a"] == "crankset"
+    assert hits[0]["b"] == "cog"
+    assert hits[0]["severe"] is True
+
+
+def test_agents_harness_blocks_scratch_file_and_part_collapse(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from cadagent import agents_harness
+    from cadagent.sca_workspace import (
+        count_part_families,
+        is_scratch_notebook_name,
+        select_best_workspace_entry,
+        write_workspace_file,
+    )
+
+    assert is_scratch_notebook_name("q2.py") is True
+    assert is_scratch_notebook_name("t_a.py") is True
+    assert is_scratch_notebook_name("p1.py") is True
+    assert is_scratch_notebook_name("product.py") is False
+    assert count_part_families(["frame", "fork", "chain_link_0", "chain_link_1", "chain_link_2"]) == 3
+
+    ws = tmp_path / "ws"
+    box_nb = """# /// script
+# [tool.simplecadapi]
+# id = "part_box"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    part = scad.make_part_rpart("part_box", scad.make_box_rsolid(10.0, 10.0, 10.0), name="块")
+    return (part,)
+"""
+    asm_small = """# /// script
+# [tool.simplecadapi]
+# id = "small_main"
+# ///
+import marimo
+app = marimo.App()
+@app.cell
+def _():
+    import simplecadapi as scad
+    return (scad,)
+@app.cell
+def _(scad):
+    b = scad.use("part_box.py")
+    asm = scad.make_assembly_rassembly("small_main", name="精简版")
+    asm = scad.add_component_rassembly(asm, b, "fork", scad.identity_placement_rplacement(), name="前叉")
+    asm = scad.add_component_rassembly(asm, b, "wheel_f", scad.make_placement_rplacement(origin=(25.0, 0.0, 0.0)), name="前轮")
+    return (asm,)
+"""
+    write_workspace_file(ws, "part_box.py", box_nb)
+    write_workspace_file(ws, "product.py", asm_small)
+    write_workspace_file(ws, "small_main.py", asm_small)
+    write_workspace_file(ws, "q2.py", asm_small)
+
+    assert select_best_workspace_entry(ws, [("q2.py", "Assembly", 2)], preferred_entry="product.py") == "product.py"
+
+    class FakeModelBehaviorError(Exception):
+        pass
+
+    class FakeMaxTurnsExceeded(Exception):
+        pass
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            pass
+
+        async def close(self):
+            return None
+
+    tool_feedback = {}
+
+    class FakeRunner:
+        @staticmethod
+        def run_streamed(agent, *, input, max_turns=24):
+            tools_by_name = {fn.__name__: fn for fn in agent.tools}
+            tool_feedback["scratch"] = tools_by_name["submit_workspace"](
+                entry="q2.py", part="q2", summary="temp"
+            )
+            tool_feedback["collapse"] = tools_by_name["submit_workspace"](
+                entry="small_main.py", part="small_main", summary="collapsed"
+            )
+            raise FakeMaxTurnsExceeded("max turns")
+
+    fake_agents = ModuleType("agents")
+    fake_agents.Agent = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.ModelSettings = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.OpenAIChatCompletionsModel = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.RawResponsesStreamEvent = type("RawResponsesStreamEvent", (), {})
+    fake_agents.Runner = FakeRunner
+    fake_agents.ToolsToFinalOutputResult = lambda **kw: SimpleNamespace(**kw)
+    fake_agents.function_tool = lambda fn: fn
+    fake_agents.set_tracing_disabled = lambda flag: None
+
+    fake_exc = ModuleType("agents.exceptions")
+    fake_exc.MaxTurnsExceeded = FakeMaxTurnsExceeded
+    fake_exc.ModelBehaviorError = FakeModelBehaviorError
+
+    fake_openai = ModuleType("openai")
+    fake_openai.AsyncOpenAI = FakeAsyncOpenAI
+
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+    monkeypatch.setitem(sys.modules, "agents.exceptions", fake_exc)
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    settings = Settings(provider="deepseek", model="deepseek-chat", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT)
+    recovered = agents_harness.run_openai_agents_harness(
+        settings=settings,
+        system_instructions="sys",
+        user_prompt="修复自行车",
+        workspace_dir=ws,
+        probe_root=tmp_path / "probes",
+        project_root=PROJECT_ROOT,
+        timeout_s=30,
+        preferred_entry="product.py",
+        min_part_families=5,
+    )
+    assert "临时调试" in tool_feedback["scratch"]
+    assert "大幅删减了核心结构" in tool_feedback["collapse"]
+    assert recovered["features"][0]["args"]["entry"] == "product.py"
+
+
+
 
 
 

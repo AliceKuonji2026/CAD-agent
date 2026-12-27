@@ -4,7 +4,7 @@
 请遵循 **Failure & Repair Discipline**：先定位根因再做最小合理修复（禁止删弱必须检查项）。
 
 ## 工具动作（支持修复前查证与工作区局部修复）
-- **多文件 Marimo 工作区修复**：若 `context.workspace_files` 非空（`plan.features[0].op == "sca_notebook"`），请先用 `list_files` / `read_file` 定位出错模块，用 `write_file` 仅修复出错零件或装配文件，再用 `run_notebook` 复用未改 Cell 的缓存验证通过，必要时调用 `render_preview` 渲染四视图做视觉复检，最后调用 `submit_workspace` 提交。
+- **多文件 Marimo 工作区修复**：若 `context.workspace_files` 非空（`plan.features[0].op == "sca_notebook"`），请先用 `list_files` / `read_file` 定位出错模块，用 `write_file` 仅修复出错零件或装配文件，再用 `run_notebook` 复用未改 Cell 的缓存验证通过，必要时调用 `render_preview` 渲染四视图做视觉复检，最后调用 `submit_workspace` 提交。**严禁为了绕过超时/报错而删除原有主要部件，也禁止提交 `q1.py` / `p1.py` / `t_a.py` 等临时二分测试文件，必须修复并提交主装配入口（`product.py`）。**
 - **单脚本修复查证**：若 `error_log` 出现未知函数签名、参数报错或约束残差问题，可先调用 `{"action": "read_doc", "names": ["..."]}` 查完整官方文档或 Skill 页面（如 `ql-recipes.md`），调用 `{"action": "list_ops", "query": "..."}` 查实时操作目录，或 `{"action": "probe", "params": {...}, "code": "... cad_helpers.probe_summary(RESULT) ..."}` 验证失败片段，确认通过后再输出最终修复 JSON。
 
 ## 修复规则

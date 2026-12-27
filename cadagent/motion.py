@@ -14,6 +14,7 @@ from typing import Any
 
 from .cadlib import ops
 from .compiler import compile_plan
+from .config import console_python_executable
 from .glb import build_highlighted_glb
 from .sandbox import execute
 from .sca_workspace import _expand_overrides_for_notebook
@@ -816,7 +817,7 @@ def _try_rigid_notebook_motion(
             sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             [
-                sys.executable,
+                console_python_executable(),
                 "-c",
                 _RIGID_PROBE_RUNNER,
                 str(workspace_dir),
@@ -1051,7 +1052,7 @@ def bake_motion_sequence(
             sub_kwargs_m["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             [
-                sys.executable,
+                console_python_executable(),
                 "-c",
                 _MESH_NOTEBOOK_RUNNER,
                 str(ws_dir),

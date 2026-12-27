@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,17 @@ def _win_no_window() -> dict[str, Any]:
     if os.name == "nt":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
+
+
+def console_python_executable() -> str:
+    """Return python.exe sibling when running under pythonw.exe so child probes have stdio."""
+    exe = sys.executable or "python"
+    p = Path(exe)
+    if p.name.lower() == "pythonw.exe":
+        sibling = p.with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return exe
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:

@@ -13,7 +13,7 @@ entryPath = rootDir & "\CAD_Studio.pyw"
 
 If fso.FileExists(pywPath) And fso.FileExists(entryPath) Then
     cmdLine = """" & pywPath & """ """ & entryPath & """"
-    shell.Run cmdLine, 0, False
+    shell.Run cmdLine, 1, False
 Else
     cmdLine = "cmd.exe /c """ & rootDir & "\run_desktop.cmd"""
     shell.Run cmdLine, 1, False

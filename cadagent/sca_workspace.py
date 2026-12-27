@@ -34,6 +34,7 @@ from simplecadapi.runtime import run_notebook
 from simplecadapi.runtime.workspace import describe_notebook, scan_workspace
 
 from .cadlib import ops
+from .config import console_python_executable
 from .glb import build_highlighted_glb
 from .sandbox import check_source
 
@@ -484,7 +485,7 @@ def check_notebook_interference_safe(
             else {}
         )
         proc = subprocess.run(
-            [sys.executable, "-s", "-u", "-c", driver],
+            [console_python_executable(), "-s", "-u", "-c", driver],
             cwd=ws_root,
             env=_workspace_sub_env(ws_root, project_root),
             capture_output=True,
@@ -583,7 +584,7 @@ def check_dynamic_assembly_interference(
         )
         proc = subprocess.run(
             [
-                sys.executable,
+                console_python_executable(),
                 "-s",
                 "-u",
                 "-c",
@@ -959,7 +960,7 @@ def run_workspace_notebook(
             else {}
         )
         proc = subprocess.run(
-            [sys.executable, "-s", "-c", driver],
+            [console_python_executable(), "-s", "-c", driver],
             cwd=ws_root,
             env=env,
             capture_output=True,
@@ -1111,7 +1112,7 @@ def render_workspace_preview(
             else {}
         )
         proc = subprocess.run(
-            [sys.executable, "-s", "-c", driver],
+            [console_python_executable(), "-s", "-c", driver],
             cwd=ws_root,
             env=env,
             capture_output=True,
@@ -1189,7 +1190,7 @@ def _try_capture_scadpkg(
             else {}
         )
         proc = subprocess.run(
-            [sys.executable, "-s", "-c", driver],
+            [console_python_executable(), "-s", "-c", driver],
             cwd=ws_root,
             env=env,
             capture_output=True,

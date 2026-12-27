@@ -3231,6 +3231,52 @@ def test_runs_stats_cleanup_and_enriched_history_with_chat_json(tmp_path):
         srv.ACTIVE_SETTINGS = old_settings
 
 
+def test_desktop_console_python_executable_and_windowless_import(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from pathlib import Path
+    from cadagent.config import console_python_executable
+
+    fake_dir = tmp_path / "Scripts"
+    fake_dir.mkdir()
+    py_exe = fake_dir / "python.exe"
+    pyw_exe = fake_dir / "pythonw.exe"
+    py_exe.write_bytes(b"")
+    pyw_exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(pyw_exe))
+    assert console_python_executable() == str(py_exe)
+
+    # Simulate windowless pythonw.exe startup where stdout/stderr are None and import marimo via server.
+    if sys.platform == "win32":
+        real_pyw = Path(PROJECT_ROOT) / ".venv" / "Scripts" / "pythonw.exe"
+        if real_pyw.is_file():
+            flag_file = tmp_path / "windowless_ok.txt"
+            code = (
+                "import sys, traceback\n"
+                "from pathlib import Path\n"
+                "sys.stdin = None; sys.__stdin__ = None; sys.stdout = None; sys.stderr = None; sys.__stdout__ = None; sys.__stderr__ = None\n"
+                "try:\n"
+                "    import cadagent.desktop, cadagent.server\n"
+                f"    Path({str(flag_file)!r}).write_text('OK:' + str(sys.stdout.encoding), encoding='utf-8')\n"
+                "except BaseException:\n"
+                f"    Path({str(flag_file)!r}).write_text(traceback.format_exc(), encoding='utf-8')\n"
+            )
+            subprocess.run(
+                [str(real_pyw), "-c", code],
+                cwd=PROJECT_ROOT,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                check=False,
+            )
+            import time
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline and not flag_file.is_file():
+                time.sleep(0.2)
+            assert flag_file.is_file(), "pythonw windowless import test did not write flag"
+            result = flag_file.read_text(encoding="utf-8")
+            assert result.startswith("OK:"), result
+
+
 
 
 

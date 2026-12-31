@@ -49,15 +49,19 @@ def audit_session_dir(session_dir: Path) -> dict[str, Any]:
     bbox_diff_mm = 999.0
     rebuild_err = ""
 
-    with tempfile.TemporaryDirectory(prefix="cad_audit_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cad_audit_", ignore_cleanup_errors=True) as tmp:
         td = Path(tmp)
         shutil.copy2(model_py, td / "model.py")
         if (chosen / "workspace").is_dir():
             shutil.copytree(chosen / "workspace", td / "workspace")
+        # For standalone-capable model.py files, run with empty PYTHONPATH to prove zero cadagent dependency.
+        model_text = model_py.read_text(encoding="utf-8", errors="replace")
+        is_standalone = "except ImportError:" in model_text
+        sub_env = {**dict(os.environ), "PYTHONPATH": "" if is_standalone else str(PROJECT_ROOT)}
         proc = subprocess.run(
             [sys.executable, "-s", "model.py"],
             cwd=td,
-            env={**dict(os.environ), "PYTHONPATH": str(PROJECT_ROOT)},
+            env=sub_env,
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -53,6 +53,12 @@ def select_version(session: AgentSession, number: int) -> None:
     if not isinstance(raw, dict) or not raw.get("part") or not isinstance(raw.get("params"), dict):
         raise ValueError("missing plan")
     plan = ModelPlan.model_validate(raw)
+    if plan.features and plan.features[0].op == "sca_notebook":
+        from .compiler import resolve_notebook_workspace
+
+        relocated = resolve_notebook_workspace(plan.features[0].args, folder, session.session_dir)
+        if relocated:
+            plan.features[0].args["workspace"] = relocated
     report_file = folder / "validation.json"
     report = ValidationReport.model_validate_json(report_file.read_bytes()) if report_file.is_file() else None
     if report and not report.passed:

@@ -1,0 +1,118 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "id": "process_exit",
+      "kind": "process",
+      "ok": true,
+      "expected": 0,
+      "actual": 0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "step_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STEP",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v2\\model.step",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "stl_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STL",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v2\\model.stl",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_count",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 8,
+      "actual": 8,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "interference_free",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_xy_dist:pin_o2:pin_o4",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 50.0,
+      "actual": 50.0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_xy_dist:pin_o2:pin_a",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 20.0,
+      "actual": 20.0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_xy_dist:pin_a:pin_b",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 60.0,
+      "actual": 60.00000686041628,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_xy_dist:pin_o4:pin_b",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 40.0,
+      "actual": 39.999885290460526,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    }
+  ],
+  "failures": [],
+  "suggested_fix": null,
+  "runtime_ms": 26750
+}

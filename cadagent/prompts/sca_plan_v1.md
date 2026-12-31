@@ -136,6 +136,7 @@
    - **Rule R4 & 工业美学**：不要用粗糙方块糊弄工业产品。鼠标/手柄/流线型壳体用 `loft_rsolid` 多截面放样或 `make_interpolated_spline_rwire`；有明确分件的产品（如鼠标、手机支架、带盖马克杯、齿轮传动、轴承座、四连杆、机械臂）**按物理分件拆成多个 `Part` 并用 `make_assembly_rassembly` 组合**，每个 `Part` 只包裹**1 个闭合法 `Solid`** 并用 `set_body_appearance_rpart(part, color=(r, g, b), name="中文名")` 赋予有区分度的 RGB 配色（`0.0~1.0`），前端即可分件高亮、爆炸与剖切！
    - **特征排序（Feature Ordering）**：`基体 → 加法特征 → 穿透切除（刀具两端超出目标面 ≥ 1~2 mm，避免共面相切） → shell_rsolid → 通孔 → fillet_rsolid / chamfer_rsolid（最后执行）`。
    - **布尔边界**：`union_rsolid` 要求能合成为**单个闭合流形体**（接触面有重叠 ≥ 0.5 mm 才稳，纯边/点相切必报 `separated solids`）；不相连的实体禁止强行 `union_rsolid`，应分拆成多个 `Part` 放入 `Assembly`！
+   - **装配配合与关联约束联动纪律（关键！）**：凡涉及两个及以上零件套装、插接或盖合的装配体（如轴与轴套、销与孔、盒与盖、轴承与支座），必须只暴露主配合尺寸（如 `shaft_d`、`pin_d`、`box_w`）和配合间隙 `clearance`（默认 `0.2~0.4mm`）；被配合零件的内孔、外径、止口高度**必须通过参数表达式联动推导**并经 `scad.use(...)` 传入（严禁把配合孔径写死成独立常数），确保改主尺寸时关联零件自动随动且零穿模。
    - **多部件/机构装配**：用 `scad.make_part_rpart(part_id="...", body=solid, name="中文名")` + `scad.make_assembly_rassembly` + `scad.add_component_rassembly`。按逻辑分段注释 `# ---- part: <part_id> ----` 编写各部件。
    - 若用 `solve_assembly_constraints_rassembly` 求解闭环机构，需先用 `math` 算好闭环各杆角度并传入 `drive_angle_degrees`，保证互连 connector 的轴向与共面坐标一致；否则直接用 `make_placement_rplacement(origin=(x, y, z), x_axis=(cos(th), sin(th), 0), y_axis=(-sin(th), cos(th), 0))` 精确定位各零件，零残差无过约束风险。
 

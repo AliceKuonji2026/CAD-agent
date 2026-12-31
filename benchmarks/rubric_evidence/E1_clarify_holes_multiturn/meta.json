@@ -1,0 +1,27 @@
+{
+  "run_id": "s_20261231_104013_d4d80d-v3",
+  "started_at": "2026-12-31T10:40:13",
+  "versions": {
+    "python": "3.12.4",
+    "simplecadapi": "2.3.0.post1",
+    "llm_provider": "deepseek",
+    "llm_model": "deepseek-v4-flash",
+    "prompt_version": "v1",
+    "git_commit": "a38929c"
+  },
+  "sca_invocation": {
+    "mode": "sca_script",
+    "entry": "",
+    "harness": "openai-agents",
+    "runner": "cadlib.ops.export_model"
+  },
+  "infra_mode": "optimized",
+  "token_usage": {
+    "requests": 6,
+    "input_tokens": 48044,
+    "output_tokens": 4845,
+    "total_tokens": 52889
+  },
+  "status": true,
+  "repair_count": 0
+}

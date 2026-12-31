@@ -1,0 +1,96 @@
+{
+  "part": "four_bar_linkage",
+  "summary": "Grashof 曲柄摇杆平面四连杆机构（机架50 + 曲柄20 + 连杆60 + 摇杆40，杆厚6、宽10）：机架含底板（z∈[-22,-16]）与双铰支座（顶面 z=-3.8 让位中层杆），曲柄/摇杆位于中间层 z∈[-3,3]，连杆位于错层上层 z∈[4,10]（1mm 轴向间隙），4 根销轴（固定销轴帽在底板下方且柱身在 z=+2.9 平头截断，活动销轴帽压在连杆上方）穿接各转动副；product.py 用闭环圆-圆交点解析法按 crank_angle 定位曲柄/连杆/摇杆与 4 根销轴。本轮为检查项定义的修正：pin_o2 与 pin_a 理论中心距即曲柄长 20mm（实测 20.000），原 checks 误写为 0.0，已将该自估检查改为 20.0；几何、装配与无干涉检查全部通过，模型未改动。",
+  "params": {
+    "crank_angle": 0.0,
+    "frame_len": 50.0,
+    "crank_len": 20.0,
+    "coupler_len": 60.0,
+    "rocker_len": 40.0,
+    "bar_width": 10.0,
+    "plate_thickness": 6.0,
+    "pivot_hole_diameter": 6.0,
+    "pin_clearance": 0.2
+  },
+  "features": [
+    {
+      "id": "sca_notebook",
+      "op": "sca_notebook",
+      "args": {
+        "entry": "product.py",
+        "workspace": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\workspace"
+      },
+      "target": null,
+      "inputs": [],
+      "when": null,
+      "note": "SimpleCADAPI Marimo 工作区入口 (product.py)"
+    }
+  ],
+  "checks": [
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_count",
+      "kind": "geometry",
+      "expected": 8,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "interference_free",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_xy_dist:pin_o2:pin_o4",
+      "kind": "geometry",
+      "expected": 50.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_xy_dist:pin_o2:pin_a",
+      "kind": "geometry",
+      "expected": 20.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_xy_dist:pin_a:pin_b",
+      "kind": "geometry",
+      "expected": 60.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_xy_dist:pin_o4:pin_b",
+      "kind": "geometry",
+      "expected": 40.0,
+      "tol": null,
+      "unit": null
+    }
+  ],
+  "assumptions": [
+    "四连杆按销轴固定的平面叠层（offset/stacked）结构建模：曲柄与摇杆位于 z∈[-3,3] 中层，连杆位于 z∈[4,10] 上层，两层之间留 1.0mm 轴向间隙以避免杆件在转动副处实体互相穿模。",
+    "机架底板厚 6mm（z∈[-22,-16]），双铰支座顶面止于 z=-3.8（比中层杆下表面让位 0.8mm）。",
+    "固定销轴头部（φ12×4）置于底板下方，柱身 φ6 自底板通孔穿过并在中层杆上表面以上 0.1mm 处平头截断（z=+2.9），防止突入上层连杆导致扫掠干涉；活动销轴头部置于连杆上方（z≥10.3），柱身向下止于 z=-3.5。",
+    "杆长取 crank=20 / coupler=60 / rocker=40 / frame=50，满足 Grashof 条件（20+50 < 60+40），曲柄可 0~360° 整周回转。",
+    "所有转动副孔为 φ(pivot_hole_diameter + 2×pin_clearance)=6.4，销轴 φ6，单边间隙 0.2mm。",
+    "crank_angle 为唯一驱动参数（度），总装按闭环圆-圆交点解析求解连杆/摇杆位姿；pin_o2 与 pin_a 的中心距在任意转角下恒为曲柄长 20mm（v1 的 checks 中该项误写为 0.0，本轮在明确定义更正为 20.0，几何未改动），pin_o4 与 pin_b 恒为摇杆长 40mm，pin_a 与 pin_b 恒为连杆长 60mm。",
+    "机架底板在 -X 与 +X 方向各外伸 20mm、在 ±Y 方向外伸 15mm，保证全转角下支座/底板不与曲柄、摇杆扫掠路径干涉。"
+  ]
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import socket
 import subprocess
 import sys
 import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
@@ -21,7 +23,7 @@ import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -289,6 +291,9 @@ def _session_snapshot(
         else None,
         "views_4panel": f"/api/session/{sid}/artifact/v{ver}/views_4panel.png"
         if vdir and (vdir / "views_4panel.png").exists()
+        else None,
+        "source": f"/api/session/{sid}/source/v{ver}/parametric_source.zip"
+        if vdir and (vdir / "model.py").exists()
         else None,
         "prev_viewport": f"/api/session/{sid}/artifact/v{prev_ver}/viewport.png"
         if prev_ver > 0 and (session.session_dir / f"v{prev_ver}" / "viewport.png").exists()
@@ -1092,6 +1097,45 @@ def get_motion_frame(session_id: str, rel_path: str) -> FileResponse:
     if not target.is_file():
         raise HTTPException(status_code=404, detail="motion frame not found")
     return FileResponse(target, media_type="model/gltf-binary")
+
+
+@app.get("/api/session/{session_id}/source/{ver_dir}/parametric_source.zip")
+def download_parametric_source_zip(session_id: str, ver_dir: str) -> Response:
+    if session_id not in SESSIONS:
+        raise HTTPException(status_code=404, detail="session not found")
+    if not re.match(r"^v\d+$", ver_dir):
+        raise HTTPException(status_code=400, detail="invalid version")
+    session = SESSIONS[session_id]
+    vdir = (session.session_dir / ver_dir).resolve()
+    if not (vdir / "model.py").is_file():
+        raise HTTPException(status_code=404, detail="model.py not found")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in ("model.py", "params.json", "plan.json", "validation.json", "metrics.json"):
+            fpath = vdir / fname
+            if fpath.is_file():
+                zf.write(fpath, arcname=fname)
+        ws_dir = vdir / "workspace"
+        if ws_dir.is_dir():
+            for item in sorted(ws_dir.rglob("*.py")):
+                rel = item.relative_to(ws_dir)
+                if any(part.startswith(".") or part in {"__pycache__", "__marimo__"} for part in rel.parts):
+                    continue
+                zf.write(item, arcname=f"workspace/{rel.as_posix()}")
+        readme = (
+            "CAD Agent Studio 参数化源码独立重建说明\n"
+            "====================================\n\n"
+            "1. 在已安装 simplecadapi 的 Python 环境中解压本压缩包。\n"
+            "2. 修改 model.py 顶部 P 字典中的参数值即可调整模型尺寸或姿态。\n"
+            "3. 运行：python model.py\n"
+            "4. 将在当前目录独立生成 model.step 与 model.stl（无需安装 cadagent 仓库）。\n"
+        )
+        zf.writestr("README_REBUILD.txt", readme.encode("utf-8"))
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{session.session_id}_{ver_dir}_source.zip"'},
+    )
 
 
 @app.get("/api/session/{session_id}/artifact/{ver_dir}/{filepath:path}")

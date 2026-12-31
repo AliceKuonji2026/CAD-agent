@@ -1,0 +1,13 @@
+{
+  "shaft_d": 28.0,
+  "clearance": 0.4,
+  "bushing_wall": 8.0,
+  "flange_margin": 12.0,
+  "flange_t": 8.0,
+  "journal_len": 60.0,
+  "shoulder_d": 28.0,
+  "shoulder_len": 18.0,
+  "tail_d": 16.0,
+  "tail_len": 20.0,
+  "axial_gap": 0.5
+}

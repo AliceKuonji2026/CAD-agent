@@ -1,0 +1,300 @@
+{
+  "valid": true,
+  "step_schema": "AP242DIS",
+  "volume": 96852.10100637459,
+  "surface_area": 25277.864604794853,
+  "bbox": [
+    -30.2,
+    -30.2,
+    -8.0,
+    30.2,
+    30.2,
+    98.0
+  ],
+  "counts": {
+    "solid": 2,
+    "shell": 2,
+    "face_occurrences": 15,
+    "edge_occurrences": 44,
+    "vertex_occurrences": 88,
+    "unique_faces": 15,
+    "unique_edges": 22,
+    "unique_vertices": 14,
+    "open_shell": 0,
+    "closed_shell": 2
+  },
+  "parts": [
+    {
+      "id": "flange_bushing",
+      "name": "法兰轴套",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v1\\parts\\flange_bushing.stl",
+      "volume": 62776.56104109267,
+      "bbox": [
+        -30.2,
+        -30.237,
+        -8.049,
+        30.249,
+        30.237,
+        59.549
+      ],
+      "color": [
+        0.72,
+        0.52,
+        0.25
+      ]
+    },
+    {
+      "id": "stepped_shaft",
+      "name": "台阶轴",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v1\\parts\\stepped_shaft.stl",
+      "volume": 34075.53996528161,
+      "bbox": [
+        -14.048,
+        -14.0,
+        -0.061,
+        14.048,
+        14.0,
+        98.06
+      ],
+      "color": [
+        0.72,
+        0.75,
+        0.8
+      ]
+    }
+  ],
+  "assembly_diagnostics": {
+    "floating_parts": [],
+    "disconnected_count": 1,
+    "max_min_gap_mm": 0.0,
+    "float_threshold_mm": 16.35,
+    "interference_pairs": []
+  },
+  "brep_features": {
+    "surface_type_counts": {
+      "Cylinder": 6,
+      "Plane": 7,
+      "Cone": 2
+    },
+    "center_of_mass": [
+      0.0,
+      0.0,
+      29.678
+    ],
+    "cylinders": [
+      {
+        "diameter": 36.4,
+        "radius": 18.2,
+        "axial_span": 59.5,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          29.75
+        ],
+        "t_range": [
+          0.0,
+          59.5
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 60.4,
+        "radius": 30.2,
+        "axial_span": 8.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          -4.0
+        ],
+        "t_range": [
+          -8.0,
+          0.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": true
+      },
+      {
+        "diameter": 20.4,
+        "radius": 10.2,
+        "axial_span": 67.5,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          25.75
+        ],
+        "t_range": [
+          -8.0,
+          59.5
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 16.0,
+        "radius": 8.0,
+        "axial_span": 19.36,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          87.68
+        ],
+        "t_range": [
+          78.0,
+          97.36
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 28.0,
+        "radius": 14.0,
+        "axial_span": 18.5,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          68.75
+        ],
+        "t_range": [
+          59.5,
+          78.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": true
+      },
+      {
+        "diameter": 20.0,
+        "radius": 10.0,
+        "axial_span": 58.7,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          30.15
+        ],
+        "t_range": [
+          0.8,
+          59.5
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      }
+    ],
+    "cylinder_count": 6,
+    "through_hole_count": 1,
+    "blind_hole_count": 3,
+    "min_cylinder_diameter": 16.0,
+    "max_cylinder_diameter": 60.4
+  },
+  "views_4panel": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v1\\views_4panel.png",
+  "constraint_solved": true,
+  "constraint_residuals": [],
+  "angle": null,
+  "notch_w": null,
+  "params": {
+    "shaft_d": 20.0,
+    "clearance": 0.4,
+    "bushing_wall": 8.0,
+    "flange_margin": 12.0,
+    "flange_t": 8.0,
+    "journal_len": 60.0,
+    "shoulder_d": 28.0,
+    "shoulder_len": 18.0,
+    "tail_d": 16.0,
+    "tail_len": 20.0,
+    "axial_gap": 0.5
+  },
+  "notebook_entry": "product.py",
+  "notebook_cells": [
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    }
+  ],
+  "scadpkg": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v1\\model.scadpkg"
+}

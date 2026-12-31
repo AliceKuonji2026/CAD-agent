@@ -1,0 +1,39 @@
+{
+  "part": "limit_demo_block",
+  "summary": "执行限制验证：故意设置不可同时满足的包围盒目标以验证达到重试上限后自动停止并报错。",
+  "params": {
+    "L": 40.0,
+    "W": 40.0,
+    "H": 20.0
+  },
+  "features": [
+    {
+      "id": "body",
+      "op": "sca_script",
+      "args": {
+        "code": "RESULT = scad.make_box_rsolid(P['L'], P['W'], P['H'])"
+      },
+      "target": null,
+      "inputs": [],
+      "when": null,
+      "note": null
+    }
+  ],
+  "checks": [
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_x",
+      "kind": "geometry",
+      "expected": 999.0,
+      "tol": 1.0,
+      "unit": "mm"
+    }
+  ],
+  "assumptions": []
+}

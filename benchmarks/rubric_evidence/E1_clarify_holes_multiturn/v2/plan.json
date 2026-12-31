@@ -1,0 +1,81 @@
+{
+  "part": "square_mounting_plate",
+  "summary": "100×100×16mm 方形安装板，中心 Ø30mm 贯穿通孔（板底 z=0，XY 中心在原点），孔圆柱面自 z=0 贯通至 z=16",
+  "params": {
+    "plate_w": 100.0,
+    "plate_h": 100.0,
+    "plate_t": 16.0,
+    "hole_d": 30.0,
+    "cut_overshoot": 2.0
+  },
+  "features": [
+    {
+      "id": "sca_model",
+      "op": "sca_script",
+      "args": {
+        "code": "# ---- datum & layout ----\n# 板底面 z=0（贴地），XY 几何中心位于原点；+Z=上方, Y=0 为对称面\nw = P[\"plate_w\"]\nh = P[\"plate_h\"]\nt = P[\"plate_t\"]\nd = P[\"hole_d\"]\nover = P[\"cut_overshoot\"]\n\n# ---- feature: base plate (base solid) ----\nplate = scad.make_box_rsolid(w, h, t, bottom_face_center=(0.0, 0.0, 0.0))\n\n# ---- feature: center through hole (subtractive) ----\n# 刀具两端超出板面 over mm，避免与板面共面相切导致布尔失败；\n# 不做孔口倒角，保证 Ø30 圆柱面贯穿全板厚（through_hole_count = 1）\nhole_tool = scad.make_cylinder_rsolid(\n    d / 2.0,\n    t + 2.0 * over,\n    bottom_face_center=(0.0, 0.0, -over),\n    axis=(0.0, 0.0, 1.0),\n)\nbody = scad.cut_rsolid(plate, hole_tool, skip_non_intersecting=False)\n\npart = cad_helpers.color_part(\"mounting_plate\", body, color=(0.55, 0.60, 0.68), name=\"方形安装板\")\nRESULT = part"
+      },
+      "target": null,
+      "inputs": [],
+      "when": null,
+      "note": "SimpleCADAPI 参数化脚本"
+    }
+  ],
+  "checks": [
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_x",
+      "kind": "geometry",
+      "expected": 100.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_y",
+      "kind": "geometry",
+      "expected": 100.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_z",
+      "kind": "geometry",
+      "expected": 16.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "through_hole_count",
+      "kind": "geometry",
+      "expected": 1,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "cyl_diameter:30.0",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    }
+  ],
+  "assumptions": [
+    "按用户最新修改：板尺寸 100×100×16mm，中心通孔 Ø30mm",
+    "通孔轴线垂直板面且位于板 XY 几何中心",
+    "切除刀具上下各超出台面 2mm，避免共面导致布尔失败",
+    "已移除孔口 0.8mm 倒角：该倒角截短了圆柱面轴向高度，使贯穿孔检测判为 0（through_hole_count=0）；用户规格未要求倒角，为保证 Ø30 孔真正贯穿全厚而去除"
+  ]
+}

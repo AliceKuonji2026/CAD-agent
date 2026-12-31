@@ -1,0 +1,40 @@
+{
+  "schema": "cadagent-chat-v1",
+  "id": "s_20261231_111443_67855f",
+  "updated_at": 1798686974935,
+  "part": "stepped_shaft_flange_bushing_assembly",
+  "version": 2,
+  "llm_model": "deepseek-v4-flash",
+  "messages": [
+    {
+      "role": "user",
+      "text": "做一根带台阶的轴和配套的法兰轴套，套在一起，轴粗 20 毫米",
+      "error": false,
+      "time": 1798686885742
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v1）。",
+      "error": false,
+      "time": 1798686958917
+    },
+    {
+      "role": "user",
+      "text": "把轴加粗到 28 毫米",
+      "error": false,
+      "time": 1798686958944
+    },
+    {
+      "role": "user",
+      "text": "调整参数 shaft_d=28.0",
+      "error": false,
+      "time": 1798686958968
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v2）。",
+      "error": false,
+      "time": 1798686974935
+    }
+  ]
+}

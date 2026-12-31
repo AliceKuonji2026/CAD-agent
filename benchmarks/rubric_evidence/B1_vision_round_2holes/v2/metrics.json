@@ -1,0 +1,146 @@
+{
+  "valid": true,
+  "step_schema": "AP242DIS",
+  "volume": 73316.20030137656,
+  "surface_area": 18692.086982860346,
+  "bbox": [
+    -50.0,
+    -50.0,
+    0.0,
+    50.0000001,
+    50.0,
+    10.0
+  ],
+  "counts": {
+    "solid": 1,
+    "shell": 1,
+    "face_occurrences": 7,
+    "edge_occurrences": 26,
+    "vertex_occurrences": 52,
+    "unique_faces": 7,
+    "unique_edges": 13,
+    "unique_vertices": 8,
+    "open_shell": 0,
+    "closed_shell": 1
+  },
+  "parts": [
+    {
+      "id": "flange_plate",
+      "name": "金属法兰安装盘",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111629_564890\\v2\\parts\\flange_plate.stl",
+      "volume": 73316.20030137677,
+      "bbox": [
+        -50.273,
+        -50.309,
+        -0.321,
+        50.321,
+        50.309,
+        10.321
+      ],
+      "color": [
+        0.72,
+        0.74,
+        0.78
+      ]
+    }
+  ],
+  "assembly_diagnostics": {
+    "floating_parts": [],
+    "disconnected_count": 1,
+    "max_min_gap_mm": 0.0
+  },
+  "brep_features": {
+    "surface_type_counts": {
+      "Cylinder": 3,
+      "Torus": 2,
+      "Plane": 2
+    },
+    "center_of_mass": [
+      -0.0,
+      -0.0,
+      5.0
+    ],
+    "cylinders": [
+      {
+        "diameter": 100.0,
+        "radius": 50.0,
+        "axial_span": 8.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          5.0
+        ],
+        "t_range": [
+          1.0,
+          9.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": true
+      },
+      {
+        "diameter": 18.0,
+        "radius": 9.0,
+        "axial_span": 10.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -22.5,
+          0.0,
+          5.0
+        ],
+        "t_range": [
+          0.0,
+          10.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 18.0,
+        "radius": 9.0,
+        "axial_span": 10.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          22.5,
+          0.0,
+          5.0
+        ],
+        "t_range": [
+          0.0,
+          10.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      }
+    ],
+    "cylinder_count": 3,
+    "through_hole_count": 2,
+    "blind_hole_count": 0,
+    "min_cylinder_diameter": 18.0,
+    "max_cylinder_diameter": 100.0
+  },
+  "views_4panel": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111629_564890\\v2\\views_4panel.png",
+  "constraint_solved": null,
+  "constraint_residuals": [],
+  "angle": null,
+  "notch_w": null,
+  "params": {
+    "outer_diameter": 100.0,
+    "plate_thickness": 10.0,
+    "hole_diameter": 18.0,
+    "hole_spacing": 45.0,
+    "edge_fillet": 1.0
+  }
+}

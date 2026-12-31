@@ -999,8 +999,10 @@ def bake_motion_sequence(
             pass
 
     if is_notebook:
+        from .compiler import resolve_notebook_workspace
+
         args = plan.features[0].args
-        ws_dir = Path(str(args.get("workspace") or (session_dir / "workspace"))).resolve()
+        ws_dir = Path(resolve_notebook_workspace(args, run_dir, session_dir)).resolve()
         entry_name = str(args.get("entry") or "product.py")
         rigid = _try_rigid_notebook_motion(
             ws_dir,
@@ -1041,8 +1043,10 @@ def bake_motion_sequence(
     cache_dir.mkdir(parents=True, exist_ok=True)
     ok_frames: list[dict[str, Any]] = []
     if is_notebook:
+        from .compiler import resolve_notebook_workspace
+
         args = plan.features[0].args
-        ws_dir = Path(str(args.get("workspace") or (session_dir / "workspace"))).resolve()
+        ws_dir = Path(resolve_notebook_workspace(args, run_dir, session_dir)).resolve()
         entry_name = str(args.get("entry") or "product.py")
         exp_base = _expand_overrides_for_notebook(ws_dir / entry_name, dict(plan.params))
         if param not in exp_base:

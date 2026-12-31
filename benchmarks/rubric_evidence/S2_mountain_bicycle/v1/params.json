@@ -1,0 +1,22 @@
+{
+  "crank_angle": 0.0,
+  "wheel_r": 330.0,
+  "wheelbase": 1050.0,
+  "bb_x": 430.0,
+  "bb_z": 285.0,
+  "chainline": 45.0,
+  "gear_module": 4.0,
+  "z_front": 32.0,
+  "z_rear": 16.0,
+  "crank_len": 170.0,
+  "seat_angle_deg": 73.0,
+  "head_angle_deg": 71.0,
+  "seat_tube_len": 470.0,
+  "seatpost_len": 170.0,
+  "tire_minor": 26.0,
+  "n_spokes_side": 8.0,
+  "grip_len": 100.0,
+  "pedal_len": 98.0,
+  "pedal_w": 56.0,
+  "pedal_y": 63.5
+}

@@ -1,0 +1,190 @@
+{
+  "valid": true,
+  "step_schema": "AP242DIS",
+  "volume": 147081.7710084384,
+  "surface_area": 27298.495498926844,
+  "bbox": [
+    -50.0,
+    -50.0,
+    0.0,
+    50.0,
+    50.0,
+    16.0
+  ],
+  "counts": {
+    "solid": 1,
+    "shell": 1,
+    "face_occurrences": 15,
+    "edge_occurrences": 54,
+    "vertex_occurrences": 108,
+    "unique_faces": 15,
+    "unique_edges": 27,
+    "unique_vertices": 18,
+    "open_shell": 0,
+    "closed_shell": 1
+  },
+  "parts": [
+    {
+      "id": "mounting_plate",
+      "name": "方形安装板",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104013_d4d80d\\v3\\parts\\mounting_plate.stl",
+      "volume": 147081.77100843872,
+      "bbox": [
+        -50.0,
+        -50.0,
+        -0.049,
+        50.0,
+        50.0,
+        16.049
+      ],
+      "color": [
+        0.55,
+        0.6,
+        0.68
+      ]
+    }
+  ],
+  "assembly_diagnostics": {
+    "floating_parts": [],
+    "disconnected_count": 1,
+    "max_min_gap_mm": 0.0
+  },
+  "brep_features": {
+    "surface_type_counts": {
+      "Plane": 10,
+      "Cylinder": 5
+    },
+    "center_of_mass": [
+      -0.0,
+      0.0,
+      7.956
+    ],
+    "cylinders": [
+      {
+        "diameter": 8.0,
+        "radius": 4.0,
+        "axial_span": 8.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -35.0,
+          -35.0,
+          12.0
+        ],
+        "t_range": [
+          8.0,
+          16.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 8.0,
+        "radius": 4.0,
+        "axial_span": 8.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          35.0,
+          -35.0,
+          12.0
+        ],
+        "t_range": [
+          8.0,
+          16.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 8.0,
+        "radius": 4.0,
+        "axial_span": 8.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -35.0,
+          35.0,
+          12.0
+        ],
+        "t_range": [
+          8.0,
+          16.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 30.0,
+        "radius": 15.0,
+        "axial_span": 16.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          8.0
+        ],
+        "t_range": [
+          0.0,
+          16.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 8.0,
+        "radius": 4.0,
+        "axial_span": 8.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          35.0,
+          35.0,
+          12.0
+        ],
+        "t_range": [
+          8.0,
+          16.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      }
+    ],
+    "cylinder_count": 5,
+    "through_hole_count": 1,
+    "blind_hole_count": 4,
+    "min_cylinder_diameter": 8.0,
+    "max_cylinder_diameter": 30.0
+  },
+  "views_4panel": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104013_d4d80d\\v3\\views_4panel.png",
+  "constraint_solved": null,
+  "constraint_residuals": [],
+  "angle": null,
+  "notch_w": null,
+  "params": {
+    "plate_w": 100.0,
+    "plate_h": 100.0,
+    "plate_t": 16.0,
+    "hole_d": 30.0,
+    "cut_overshoot": 2.0,
+    "blind_d": 8.0,
+    "blind_depth": 8.0,
+    "edge_margin": 15.0
+  }
+}

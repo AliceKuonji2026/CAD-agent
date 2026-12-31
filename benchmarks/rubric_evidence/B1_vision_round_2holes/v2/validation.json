@@ -1,0 +1,108 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "id": "process_exit",
+      "kind": "process",
+      "ok": true,
+      "expected": 0,
+      "actual": 0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "step_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STEP",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111629_564890\\v2\\model.step",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "stl_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STL",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111629_564890\\v2\\model.stl",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "bbox_x",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 100.0,
+      "actual": 100.0000001,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "bbox_y",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 100.0,
+      "actual": 100.0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "bbox_z",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 10.0,
+      "actual": 10.0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "through_hole_count",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 2,
+      "actual": 2,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "cyl_diameter:18.0",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": 18.0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    }
+  ],
+  "failures": [],
+  "suggested_fix": null,
+  "runtime_ms": 1348
+}

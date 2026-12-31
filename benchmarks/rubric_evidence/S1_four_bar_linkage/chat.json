@@ -1,0 +1,34 @@
+{
+  "schema": "cadagent-chat-v1",
+  "id": "s_20261227_162736_605a95",
+  "updated_at": 1798360567896,
+  "part": "four_bar_linkage",
+  "version": 3,
+  "llm_model": "deepseek-v4-flash",
+  "messages": [
+    {
+      "role": "user",
+      "text": "做一个工作中的四连杆机构",
+      "error": false,
+      "time": 1798360059441
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v2）。；修复 1 次后通过",
+      "error": false,
+      "time": 1798360433319
+    },
+    {
+      "role": "user",
+      "text": "把曲柄长度改成 34 毫米",
+      "error": false,
+      "time": 1798360433337
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v3）。",
+      "error": false,
+      "time": 1798360567896
+    }
+  ]
+}

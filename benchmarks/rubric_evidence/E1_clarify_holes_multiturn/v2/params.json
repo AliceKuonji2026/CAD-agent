@@ -1,0 +1,7 @@
+{
+  "plate_w": 100.0,
+  "plate_h": 100.0,
+  "plate_t": 16.0,
+  "hole_d": 30.0,
+  "cut_overshoot": 2.0
+}

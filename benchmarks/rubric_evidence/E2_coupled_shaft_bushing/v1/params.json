@@ -1,0 +1,8 @@
+{
+  "shaft_d": 20.0,
+  "clearance": 0.4,
+  "bushing_len": 36.0,
+  "bushing_wall": 8.0,
+  "axial_gap": 0.5,
+  "shoulder_len": 12.0
+}

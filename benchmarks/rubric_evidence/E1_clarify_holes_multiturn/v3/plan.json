@@ -1,0 +1,98 @@
+{
+  "part": "square_mounting_plate_4_blind_holes",
+  "summary": "100×100×16mm 方形安装板：保留中心 Ø30mm 贯穿通孔，并在四角距边缘 15mm 处各加一个 Ø8mm×深 8mm 的顶面盲孔（保留 8mm 底面）",
+  "params": {
+    "plate_w": 100.0,
+    "plate_h": 100.0,
+    "plate_t": 16.0,
+    "hole_d": 30.0,
+    "cut_overshoot": 2.0,
+    "blind_d": 8.0,
+    "blind_depth": 8.0,
+    "edge_margin": 15.0
+  },
+  "features": [
+    {
+      "id": "sca_model",
+      "op": "sca_script",
+      "args": {
+        "code": "# ---- datum & layout ----\n# 板底面 z=0（贴地），XY 几何中心位于原点；+Z=上方，板顶面 z=plate_t\n# 盲孔开口在顶面 z=plate_t，向下深 blind_depth，孔底位于 z = plate_t - blind_depth（保留底面）\n# 四角盲孔中心 = (±(plate_w/2 - edge_margin), ±(plate_h/2 - edge_margin))\nw = P[\"plate_w\"]\nh = P[\"plate_h\"]\nt = P[\"plate_t\"]\nd = P[\"hole_d\"]\nover = P[\"cut_overshoot\"]\ndh = P[\"blind_d\"]\ndep = P[\"blind_depth\"]\ne = P[\"edge_margin\"]\n\n# ---- feature: base plate (base solid) ----\nplate = scad.make_box_rsolid(w, h, t, bottom_face_center=(0.0, 0.0, 0.0))\n\n# ---- feature: center through hole (subtractive, 上下各超出 over mm 避免共面) ----\nhole_tool = scad.make_cylinder_rsolid(\n    d / 2.0,\n    t + 2.0 * over,\n    bottom_face_center=(0.0, 0.0, -over),\n    axis=(0.0, 0.0, 1.0),\n)\n\n# ---- feature: 4 corner blind holes (subtractive, 刀具顶面超出板顶 over mm) ----\ntools = [hole_tool]\nfor sx in (-1.0, 1.0):\n    for sy in (-1.0, 1.0):\n        cx = sx * (w / 2.0 - e)\n        cy = sy * (h / 2.0 - e)\n        tools.append(\n            scad.make_cylinder_rsolid(\n                dh / 2.0,\n                dep + over,\n                bottom_face_center=(cx, cy, t - dep),\n                axis=(0.0, 0.0, 1.0),\n            )\n        )\n\nbody = scad.cut_rsolid(plate, *tools, skip_non_intersecting=False)\n\npart = cad_helpers.color_part(\"mounting_plate\", body, color=(0.55, 0.60, 0.68), name=\"方形安装板\")\nRESULT = part"
+      },
+      "target": null,
+      "inputs": [],
+      "when": null,
+      "note": "SimpleCADAPI 参数化脚本"
+    }
+  ],
+  "checks": [
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_x",
+      "kind": "geometry",
+      "expected": 100.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_y",
+      "kind": "geometry",
+      "expected": 100.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_z",
+      "kind": "geometry",
+      "expected": 16.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "through_hole_count",
+      "kind": "geometry",
+      "expected": 1,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "blind_hole_count",
+      "kind": "geometry",
+      "expected": 4,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "cyl_diameter:30.0",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "cyl_diameter:8.0",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    }
+  ],
+  "assumptions": [
+    "盲孔从板顶面（z=16）向下加工，深 8mm，孔底保留 8mm 实体底壁（用户要求“保留底面”）",
+    "四角盲孔中心距相邻两边缘均为 15mm，即位于 (±35, ±35)",
+    "Ø30mm 中心通孔保持不变，未加孔口倒角以保证孔真正贯穿全厚",
+    "切除刀具在开口侧各超出板面 2mm，避免共面布尔失败"
+  ]
+}

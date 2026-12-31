@@ -1,0 +1,73 @@
+{
+  "part": "shaft_bushing_assembly",
+  "summary": "阶梯轴（轴肩 Ø30×12 + 轴颈 Ø20×56）与法兰轴套（内孔 Ø20.4 = shaft_d+clearance，套筒外径 Ø36.4 = 内径+2×壁厚，法兰 Ø48.4×6）同轴装配：轴套下端面与轴肩端面轴向对齐并留 0.5mm 间隙，公共轴线沿 +Z，改 shaft_d 后同轴无干涉。",
+  "params": {
+    "shaft_d": 28.0,
+    "clearance": 0.4,
+    "bushing_len": 36.0,
+    "bushing_wall": 8.0,
+    "axial_gap": 0.5,
+    "shoulder_len": 12.0
+  },
+  "features": [
+    {
+      "id": "sca_notebook",
+      "op": "sca_notebook",
+      "args": {
+        "entry": "product.py",
+        "workspace": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\workspace"
+      },
+      "target": null,
+      "inputs": [],
+      "when": null,
+      "note": "SimpleCADAPI Marimo 工作区入口 (product.py)"
+    }
+  ],
+  "checks": [
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_count",
+      "kind": "geometry",
+      "expected": 2,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "interference_free",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_xy_dist:shaft:bushing",
+      "kind": "geometry",
+      "expected": 0.0,
+      "tol": null,
+      "unit": null
+    }
+  ],
+  "assumptions": [
+    "公共回转轴线沿 +Z，轴肩底面位于 z=0，轴肩端面（配合基准面）位于 z=shoulder_len=12mm",
+    "轴套内径 = shaft_d + clearance，外径 = 内径 + 2*bushing_wall，均为参数化派生（非硬编码）",
+    "轴套沿 +Z 平移 shoulder_len + axial_gap(=0.5mm)，使其下端面与轴肩端面轴向贴合且保持 0.5mm 装配间隙",
+    "轴颈长度取 bushing_len + 20mm，保证轴套外套后轴端外露 20mm",
+    "法兰轴套含端部法兰（法兰外径 = 轴套外径 + 12mm，厚度 6mm），法兰位于贴靠轴肩的一端",
+    "轴肩直径取 shaft_d + 10mm（step 参数），使轴肩明显大于轴颈",
+    "内孔采用两端超出 2mm 的通孔刀具切除，避免共面相切",
+    "未做倒角/圆角（工作区禁止导入 cad_helpers，保持几何稳健）"
+  ]
+}

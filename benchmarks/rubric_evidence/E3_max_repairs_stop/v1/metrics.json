@@ -1,0 +1,58 @@
+{
+  "valid": true,
+  "step_schema": "STEP",
+  "volume": 31999.999999999993,
+  "surface_area": 6399.999999999999,
+  "bbox": [
+    -20.0,
+    -20.0,
+    0.0,
+    20.0,
+    20.0,
+    20.0
+  ],
+  "counts": {
+    "solid": 1,
+    "shell": 1,
+    "face_occurrences": 6,
+    "edge_occurrences": 24,
+    "vertex_occurrences": 48,
+    "unique_faces": 6,
+    "unique_edges": 12,
+    "unique_vertices": 8,
+    "open_shell": 0,
+    "closed_shell": 1
+  },
+  "parts": [],
+  "assembly_diagnostics": {
+    "floating_parts": [],
+    "disconnected_count": 0,
+    "max_min_gap_mm": 0.0
+  },
+  "brep_features": {
+    "surface_type_counts": {
+      "Plane": 6
+    },
+    "center_of_mass": [
+      0.0,
+      0.0,
+      10.0
+    ],
+    "cylinders": [],
+    "cylinder_count": 0,
+    "through_hole_count": 0,
+    "blind_hole_count": 0,
+    "min_cylinder_diameter": 0.0,
+    "max_cylinder_diameter": 0.0
+  },
+  "views_4panel": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104329_21d750\\v1\\views_4panel.png",
+  "constraint_solved": null,
+  "constraint_residuals": [],
+  "angle": null,
+  "notch_w": null,
+  "params": {
+    "L": 40.0,
+    "W": 40.0,
+    "H": 20.0
+  }
+}

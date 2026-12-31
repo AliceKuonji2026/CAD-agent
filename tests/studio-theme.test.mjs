@@ -32,9 +32,9 @@ test('only available exports are offered and old cards keep their version and se
   const snapshot = { session_id: 'session', version: 1, artifacts: { step: '/one.step', stl: null } };
   const old = exportFiles(snapshot);
   snapshot.version = 4;
-  snapshot.artifacts = { step: '/four.step', stl: '/four.stl', scadpkg: '/four.scadpkg', views_4panel: '/four.png' };
+  snapshot.artifacts = { step: '/four.step', stl: '/four.stl', scadpkg: '/four.scadpkg', views_4panel: '/four.png', source: '/four.zip' };
   assert.deepEqual(old, [{ ...formats[0], url: '/one.step', version: 1, session: 'session' }]);
-  assert.deepEqual(exportFiles(snapshot).map(f => f.url), ['/four.step', '/four.stl', '/four.scadpkg', '/four.png']);
+  assert.deepEqual(exportFiles(snapshot).map(f => f.url), ['/four.step', '/four.stl', '/four.scadpkg', '/four.png', '/four.zip']);
   assert.deepEqual(exportFiles(null), []);
   assert.deepEqual(exportFiles({ version: 0, artifacts: snapshot.artifacts }), []);
 });

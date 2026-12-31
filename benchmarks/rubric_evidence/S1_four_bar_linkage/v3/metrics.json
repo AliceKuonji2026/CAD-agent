@@ -1,0 +1,777 @@
+{
+  "valid": true,
+  "step_schema": "AP242DIS",
+  "volume": 29855.986425780575,
+  "surface_area": 16917.0756146231,
+  "bbox": [
+    -20.0,
+    -15.0,
+    -26.0,
+    70.0,
+    45.717749251176,
+    13.3
+  ],
+  "counts": {
+    "solid": 8,
+    "shell": 8,
+    "face_occurrences": 56,
+    "edge_occurrences": 204,
+    "vertex_occurrences": 408,
+    "unique_faces": 56,
+    "unique_edges": 102,
+    "unique_vertices": 68,
+    "open_shell": 0,
+    "closed_shell": 8
+  },
+  "parts": [
+    {
+      "id": "frame",
+      "name": "机架",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\frame.stl",
+      "volume": 17788.590307584825,
+      "bbox": [
+        -20.0,
+        -15.0,
+        -22.023,
+        70.0,
+        15.0,
+        -3.756
+      ],
+      "color": [
+        0.3,
+        0.34,
+        0.4
+      ]
+    },
+    {
+      "id": "crank",
+      "name": "曲柄",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\crank.stl",
+      "volume": 2125.199992765355,
+      "bbox": [
+        -9.961,
+        -5.035,
+        -3.036,
+        5.014,
+        38.673,
+        3.036
+      ],
+      "color": [
+        0.88,
+        0.36,
+        0.22
+      ]
+    },
+    {
+      "id": "rocker",
+      "name": "摇杆",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\rocker.stl",
+      "volume": 2485.199992765355,
+      "bbox": [
+        44.999,
+        -5.036,
+        -3.036,
+        59.745,
+        44.754,
+        3.036
+      ],
+      "color": [
+        0.24,
+        0.55,
+        0.78
+      ]
+    },
+    {
+      "id": "coupler",
+      "name": "连杆",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\coupler.stl",
+      "volume": 3685.1999927653546,
+      "bbox": [
+        -9.983,
+        28.627,
+        3.964,
+        59.779,
+        44.728,
+        10.036
+      ],
+      "color": [
+        0.9,
+        0.76,
+        0.22
+      ]
+    },
+    {
+      "id": "pin_o2",
+      "name": "固定销轴O2",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\pin_o2.stl",
+      "volume": 1156.4202557864028,
+      "bbox": [
+        -6.044,
+        -6.0,
+        -26.044,
+        6.044,
+        6.0,
+        2.922
+      ],
+      "color": [
+        0.62,
+        0.64,
+        0.68
+      ]
+    },
+    {
+      "id": "pin_o4",
+      "name": "固定销轴O4",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\pin_o4.stl",
+      "volume": 1156.4202557864028,
+      "bbox": [
+        43.956,
+        -6.0,
+        -26.044,
+        56.044,
+        6.0,
+        2.922
+      ],
+      "color": [
+        0.62,
+        0.64,
+        0.68
+      ]
+    },
+    {
+      "id": "pin_a",
+      "name": "活动销轴A",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\pin_a.stl",
+      "volume": 729.4778141635499,
+      "bbox": [
+        -10.991,
+        27.638,
+        -3.522,
+        1.096,
+        39.638,
+        13.344
+      ],
+      "color": [
+        0.95,
+        0.62,
+        0.18
+      ]
+    },
+    {
+      "id": "pin_b",
+      "name": "活动销轴B",
+      "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\parts\\pin_b.stl",
+      "volume": 729.47781416355,
+      "bbox": [
+        48.7,
+        33.718,
+        -3.522,
+        60.787,
+        45.718,
+        13.344
+      ],
+      "color": [
+        0.95,
+        0.62,
+        0.18
+      ]
+    }
+  ],
+  "assembly_diagnostics": {
+    "floating_parts": [],
+    "disconnected_count": 1,
+    "max_min_gap_mm": 0.0,
+    "float_threshold_mm": 13.86,
+    "interference_pairs": []
+  },
+  "brep_features": {
+    "surface_type_counts": {
+      "Plane": 32,
+      "Cylinder": 24
+    },
+    "center_of_mass": [
+      25.305,
+      9.17,
+      -10.675
+    ],
+    "cylinders": [
+      {
+        "diameter": 12.0,
+        "radius": 6.0,
+        "axial_span": 12.2,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          -9.9
+        ],
+        "t_range": [
+          -16.0,
+          -3.8
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 12.0,
+        "radius": 6.0,
+        "axial_span": 12.2,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          50.0,
+          0.0,
+          -9.9
+        ],
+        "t_range": [
+          -16.0,
+          -3.8
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 18.2,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          -12.9
+        ],
+        "t_range": [
+          -22.0,
+          -3.8
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 18.2,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          50.0,
+          0.0,
+          -12.9
+        ],
+        "t_range": [
+          -22.0,
+          -3.8
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 10.0,
+        "radius": 5.0,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -4.948,
+          33.638,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 10.0,
+        "radius": 5.0,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -4.948,
+          33.638,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 10.0,
+        "radius": 5.0,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          54.743,
+          39.718,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 10.0,
+        "radius": 5.0,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          50.0,
+          0.0,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          50.0,
+          0.0,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          54.743,
+          39.718,
+          0.0
+        ],
+        "t_range": [
+          -3.0,
+          3.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 10.0,
+        "radius": 5.0,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          54.743,
+          39.718,
+          7.0
+        ],
+        "t_range": [
+          4.0,
+          10.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 10.0,
+        "radius": 5.0,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -4.948,
+          33.638,
+          7.0
+        ],
+        "t_range": [
+          4.0,
+          10.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -4.948,
+          33.638,
+          7.0
+        ],
+        "t_range": [
+          4.0,
+          10.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 6.4,
+        "radius": 3.2,
+        "axial_span": 6.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          54.743,
+          39.718,
+          7.0
+        ],
+        "t_range": [
+          4.0,
+          10.0
+        ],
+        "through_bbox": true,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 12.0,
+        "radius": 6.0,
+        "axial_span": 4.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          -24.0
+        ],
+        "t_range": [
+          -26.0,
+          -22.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": true
+      },
+      {
+        "diameter": 6.0,
+        "radius": 3.0,
+        "axial_span": 24.9,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          0.0,
+          0.0,
+          -9.55
+        ],
+        "t_range": [
+          -22.0,
+          2.9
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 12.0,
+        "radius": 6.0,
+        "axial_span": 4.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          50.0,
+          0.0,
+          -24.0
+        ],
+        "t_range": [
+          -26.0,
+          -22.0
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": true
+      },
+      {
+        "diameter": 6.0,
+        "radius": 3.0,
+        "axial_span": 24.9,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          50.0,
+          0.0,
+          -9.55
+        ],
+        "t_range": [
+          -22.0,
+          2.9
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 12.0,
+        "radius": 6.0,
+        "axial_span": 3.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -4.948,
+          33.638,
+          11.8
+        ],
+        "t_range": [
+          10.3,
+          13.3
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": true
+      },
+      {
+        "diameter": 6.0,
+        "radius": 3.0,
+        "axial_span": 13.8,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          -4.948,
+          33.638,
+          3.4
+        ],
+        "t_range": [
+          -3.5,
+          10.3
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      },
+      {
+        "diameter": 12.0,
+        "radius": 6.0,
+        "axial_span": 3.0,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          54.743,
+          39.718,
+          11.8
+        ],
+        "t_range": [
+          10.3,
+          13.3
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": true
+      },
+      {
+        "diameter": 6.0,
+        "radius": 3.0,
+        "axial_span": 13.8,
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "center": [
+          54.743,
+          39.718,
+          3.4
+        ],
+        "t_range": [
+          -3.5,
+          10.3
+        ],
+        "through_bbox": false,
+        "is_outer_cylinder": false
+      }
+    ],
+    "cylinder_count": 24,
+    "through_hole_count": 14,
+    "blind_hole_count": 6,
+    "min_cylinder_diameter": 6.0,
+    "max_cylinder_diameter": 12.0
+  },
+  "views_4panel": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\views_4panel.png",
+  "constraint_solved": true,
+  "constraint_residuals": [],
+  "angle": null,
+  "notch_w": null,
+  "params": {
+    "crank_angle": 90.0,
+    "frame_len": 50.0,
+    "crank_len": 34.0,
+    "coupler_len": 60.0,
+    "rocker_len": 40.0,
+    "bar_width": 10.0,
+    "plate_thickness": 6.0,
+    "pivot_hole_diameter": 6.0,
+    "pin_clearance": 0.2
+  },
+  "notebook_entry": "product.py",
+  "notebook_cells": [
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    },
+    {
+      "name": "_",
+      "status": "ran"
+    }
+  ],
+  "scadpkg": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_162736_605a95\\v3\\model.scadpkg"
+}

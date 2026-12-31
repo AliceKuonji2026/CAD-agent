@@ -1,0 +1,11 @@
+{
+  "crank_angle": 0.0,
+  "frame_len": 50.0,
+  "crank_len": 20.0,
+  "coupler_len": 60.0,
+  "rocker_len": 40.0,
+  "bar_width": 10.0,
+  "plate_thickness": 6.0,
+  "pivot_hole_diameter": 6.0,
+  "pin_clearance": 0.2
+}

@@ -1,0 +1,34 @@
+{
+  "schema": "cadagent-chat-v1",
+  "id": "s_20261227_161229_1a3a7f",
+  "updated_at": 1798364568028,
+  "part": "bicycle",
+  "version": 3,
+  "llm_model": "deepseek-v4-flash",
+  "messages": [
+    {
+      "role": "user",
+      "text": "帮我建一辆自行车模型",
+      "error": false,
+      "time": 1798359151996
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v1）。",
+      "error": false,
+      "time": 1798360043095
+    },
+    {
+      "role": "user",
+      "text": "转动方向反了，车轮也没转；链条有问题",
+      "error": false,
+      "time": 1798363363153
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v3）。；修复 1 次后通过",
+      "error": false,
+      "time": 1798364568028
+    }
+  ]
+}

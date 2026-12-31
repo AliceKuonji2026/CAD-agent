@@ -1,0 +1,88 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "id": "process_exit",
+      "kind": "process",
+      "ok": true,
+      "expected": 0,
+      "actual": 0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "step_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STEP",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\model.step",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "stl_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STL",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\model.stl",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_count",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 2,
+      "actual": 2,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "interference_free",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_xy_dist:shaft:bushing",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 0.0,
+      "actual": 0.025000000000000355,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    }
+  ],
+  "failures": [],
+  "suggested_fix": null,
+  "runtime_ms": 20513
+}

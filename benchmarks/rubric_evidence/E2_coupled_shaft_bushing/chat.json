@@ -1,0 +1,34 @@
+{
+  "schema": "cadagent-chat-v1",
+  "id": "s_20261231_104109_8097a5",
+  "updated_at": 1798684997396,
+  "part": "shaft_bushing_assembly",
+  "version": 2,
+  "llm_model": "deepseek-v4-flash",
+  "messages": [
+    {
+      "role": "user",
+      "text": "做一个阶梯轴与法兰轴套同轴配合的双零件装配体（使用 Marimo 工作区拆为 shaft.py、bushing.py、product.py），必须暴露参数 shaft_d=20.0、clearance=0.4、bushing_len=36.0、bushing_wall=8.0。轴套内径必须严格由 shaft_d + clearance 计算，轴套外径由内径 + 2*bushing_wall 计算，阶梯轴轴肩端面与轴套端面轴向贴合并保持 0.5mm 装配间隙，确保改 shaft_d 后仍同轴、无干涉。",
+      "error": false,
+      "time": 1798684872395
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v1）。",
+      "error": false,
+      "time": 1798684976561
+    },
+    {
+      "role": "user",
+      "text": "调整参数 shaft_d=28.0",
+      "error": false,
+      "time": 1798684976597
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v2）。",
+      "error": false,
+      "time": 1798684997396
+    }
+  ]
+}

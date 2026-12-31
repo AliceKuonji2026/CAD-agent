@@ -1,0 +1,10 @@
+{
+  "plate_w": 100.0,
+  "plate_h": 100.0,
+  "plate_t": 16.0,
+  "hole_d": 30.0,
+  "cut_overshoot": 2.0,
+  "blind_d": 8.0,
+  "blind_depth": 8.0,
+  "edge_margin": 15.0
+}

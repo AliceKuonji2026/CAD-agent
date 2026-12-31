@@ -1,0 +1,27 @@
+{
+  "run_id": "s_20261231_104109_8097a5-v2",
+  "started_at": "2026-12-31T10:41:09",
+  "versions": {
+    "python": "3.12.4",
+    "simplecadapi": "2.3.0.post1",
+    "llm_provider": "deepseek",
+    "llm_model": "deepseek-v4-flash",
+    "prompt_version": "v1",
+    "git_commit": "a38929c"
+  },
+  "sca_invocation": {
+    "mode": "marimo_workspace",
+    "entry": "product.py",
+    "harness": "openai-agents",
+    "runner": "run_and_export_notebook"
+  },
+  "infra_mode": "optimized",
+  "token_usage": {
+    "requests": 11,
+    "input_tokens": 174809,
+    "output_tokens": 10197,
+    "total_tokens": 185006
+  },
+  "status": true,
+  "repair_count": 0
+}

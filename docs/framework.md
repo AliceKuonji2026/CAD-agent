@@ -1,114 +1,108 @@
-# 系统框架 v0
+# 系统框架与技术说明（CAD Agent Studio）
 
-## 1. 目标与边界
+## 1. 目标与能力边界
 
-将自然语言需求变成**可查看、可改参、可校验、可导出**的单零件 CAD 模型。
-基本任务限定为单零件、单智能体；不训练模型、不自研几何内核、不做复杂装配。
+将自然语言需求（以及可选的参考图片）转化为**可查看、可改参、可运动仿真、可校验、可零依赖独立重建与导出**的参数化 3D CAD 零件与复杂多部件装配体。
 
-当前内置示例：`phone_stand`、`mouse`、`l_bracket`、`flange_plate`、`open_box`；
-接真实模型后**不限于这 5 类**，`part` 为自由字符串（如 `gear`、`cup`、`hex_nut`、`washer` 等），
-全部通过通用 FeatureGraph（基础体、放样 `loft`、扫掠 `sweep`、圆周/线性阵列 `radial_pattern`/`linear_pattern`、
-倒圆角/倒角/抽壳 `fillet`/`chamfer`/`shell`、布尔与变换）从零组合生成。
-MockLLM 用于离线演示与回归测试；真实大模型启用时，即使对内置零件名称也优先保留模型生成的通用特征图。
-用户说“正常大小”时使用常见尺寸，不再追问长宽高；鼠标默认 115×62×38 mm，
-手机支架默认 160×78×12 mm、65°。
+核心架构围绕 **SimpleCADAPI (`simplecadapi==2.3.0.post1`)**、**Marimo 多文件参数化工作区** 与 **OpenAI Agents SDK Harness (`openai-agents`)** 构建，不再局限于早期单零件脚本：
 
-自主实现的部分：
+- **日常自然语言输入**：内置领域工程设计蓝图（`cadagent/design_playbooks.py`），用户只需输入“帮我建一辆自行车模型”“做一个工作中的四连杆机构”“生成一个手机支架”等短句即可自动展开零件拆分、Z 层避让与运动学约束。
+- **多模态图文联合建模**：支持上传/粘贴/拖入参考图，经独立视觉模型（如 Gemini VLM）提取文字未给出的外形、孔位与比例特征后驱动建模；换图后几何结果随之改变。
+- **独立几何与动静态干涉校验**：基于 `inspect_step_rbrepinspection` 与隔离硬超时子进程实测体积、包围盒、通孔/盲孔数量、销轴中心距、悬浮零件及动静态干涉。
+- **实时机构运动仿真**：支持 `rigid_v3` 刚体关键帧、解析旋转与 `track` 闭环轨道插值（四连杆 360° 零穿模、自行车 90+ 节链条与齿轮同步传动）。
 
-| 模块 | 作用 | 文件 |
-|---|---|---|
-| 工具封装 | 把 SCA 调用收束成可复用 op 与 Assembly/Compound 导出 | `cadagent/cadlib/ops.py` |
-| Agent Harness | 按需读取完整 SCA API 文档（`read_doc`）与沙箱试算（`probe`） | `cadagent/harness.py` |
-| 流程控制 | Clarify → Plan(Harness) → Compile → Execute → Validate → Repair | `cadagent/orchestrator.py` |
-| 结果校验 | 进程 / 几何 / 需求 / 装配约束四层检查 | `cadagent/validator.py` |
-| 受限执行 | 子进程、超时、AST 允许列表、最小环境 | `cadagent/sandbox.py` |
-| 参数化编译 | ModelPlan → `model.py` + `params.json` | `cadagent/compiler.py` |
-| 工作室前端 | FastAPI + 离线 Three.js 工作台（GLB 分色/高亮、剖切、测量、Trace） | `cadagent/server.py`, `cadagent/static/*` |
+---
 
-SCA 作为几何与装配内核；LLM 负责澄清、Harness 探针、规划和修复；零 token 参数滑条修改直接覆盖用户已调参数并确定性重编译。
+## 2. 总体架构与数据流
 
-## 2. 数据流
-
+```text
+用户自然语言 / 参考图 / 滑块改参 / 历史会话
+  │
+  ▼
+需求澄清与物理冲突守卫（cadagent/orchestrator.py + prompts/clarify_v1.md）
+  ├─ 提取结构、尺寸（统一为 mm）、位置与配合关系
+  ├─ 检测到物理矛盾（如孔径 ≥ 板宽、内径 ≥ 外径、盲孔深 ≥ 板厚）或关键条件缺失 → 先追问
+  └─ 纯数值改参且无结构修改意图 → 走确定性零 Token 重编译路径
+  │
+  ▼
+OpenAI Agents SDK Harness（cadagent/agents_harness.py + harness.py + sca_docs.py）
+  ├─ 按需路由 SimpleCADAPI 官方 Skill 与已验证 API 参考签名（+ 可选 Playbook）
+  ├─ 工具调用：write_file / read_file / list_files / run_notebook / render_preview / read_doc / list_ops / submit_workspace
+  ├─ 增量 GLB 实时部件预览 + 无锁中途反馈干预（Steering）
+  └─ 守卫：阻断临时调试文件与 >50% 核心零件家族坍缩误提交
+  │
+  ▼
+独立重建编译器与受限执行边界（cadagent/compiler.py + sandbox.py）
+  ├─ 快照冻结工作区至 vN/workspace/，生成零 cadagent 依赖兜底的独立参数化 model.py
+  ├─ AST 导入白名单校验 + 独立工作目录 + 单次执行超时 + 达到重试上限自动停止
+  │
+  ▼
+四层独立校验（cadagent/validator.py + cadlib/ops.py）
+  ├─ 进程层：退出码、非空 STEP/STL 生成
+  ├─ 几何层：STEP 重开实体有效性、体积、包围盒
+  ├─ 特征与需求层：关键尺寸容差、通孔/盲孔（brep_features）、销轴中心距、零件数
+  └─ 装配层：悬浮零件检测 + 隔离硬超时子进程的静态/多姿态动态布尔干涉检测
+  │
+  ▼
+桌面工作台与交付产物（cadagent/server.py + desktop.py + cadagent/static/）
+  ├─ FastAPI + Three.js + pywebview（无命令行一键启动、4 套持久化主题、自适应地面网格）
+  ├─ 部件树分组高亮、三向爆炸视图、实时剖切、两点测距引用、版本并排/叠影对比
+  └─ 导出：STEP / STL / SCADPKG / 四视图 PNG / 参数化源码包 (parametric_source.zip)
 ```
-用户
- │
- ▼
-CLI / FastAPI + Three.js AI-CAD Studio（`cadagent/server.py`）
- │  AgentSession.handle(text) / apply_params(patch)
- ▼
-Clarify ──► RequirementState（槽位 + 来源 + 状态）
- │
-Plan ────► Agent Harness（`read_doc` + 沙箱 `probe`）→ FeatureGraph / `sca_script`
- │
-Compile ─► 拓扑排序 → model.py + params.json
- │
-Execute ─► 子进程执行 model.py（60 s 超时）
- │            └─ SCA：拉伸/布尔/导出 STEP/STL/PNG
-Validate ─► ValidationReport（进程/几何/需求）
- │
- ├─ 通过 ─► AgentResponse(model_ready) + artifacts
- └─ 失败且 < 2 次 ─► Repair（LLM 改 ModelPlan）→ Compile
-      └─ 超限 ─► AgentResponse(failed)
-```
 
-## 3. 状态机
+---
 
-| 状态 | 触发 | 出口 | 失败处理 |
-|---|---|---|---|
-| INTAKE | 用户输入 | 提取槽位 | 解析失败 → 重问 |
-| CLARIFY | 缺必填/冲突 | 用户确认 | 单轮最多 2–3 问 |
-| PLAN | `ready_to_plan` | ModelPlan | JSON 无效 → 重试 1 次 |
-| COMPILE | plan 有效 | model.py | op 未注册 → 回 PLAN |
-| EXECUTE | model.py | ExecutionResult | 超时/异常 → REPAIR |
-| VALIDATE | 执行成功 | ValidationReport | 失败 → REPAIR |
-| REPAIR | 失败且 < 2 次 | 新 plan | 超限 → FAILED |
-| MODIFY | 用户改参数 | 直接重编译（不走 LLM） | 越界 → 拒绝并提示 |
-| DONE | 校验通过 | 导出/记录 | — |
+## 3. 核心工具定义与提示词体系
 
-## 4. 三个关键决策
+### 3.1 Harness 工具列表（`cadagent/agents_harness.py` / `cadagent/harness.py`）
 
-1. **通用 FeatureGraph 编译，而不是让 LLM 直接写任意 Python。**
-   LLM 输出 `params + features`，每个 feature 是 `box`/`cylinder`/`cut` 等通用操作，
-   可引用参数（`$L`）、前序特征（`target`/`inputs`）和编译期表达式（`=L/2`）。
-   编译器做拓扑排序并生成参数化 `model.py`。好处：新零件只需组合特征、可校验、可复现、
-   修复只改图、沙箱风险小。
-
-2. **参数修改走确定性路径。**
-   用户说“角度改成 70°”或在网页“参数微调”面板调整任意零件参数 → 直接更新 `params.json`、
-   重算 checks 表达式并重编译，不经过 LLM；只有结构变化才回 PLAN。
-   这样多轮修改快、稳定，也不会覆盖未修改的需求。
-
-3. **校验不能只看 exit code。**
-   进程层：exit code、STEP/STL 存在且非空。
-   几何层：STEP 独立复测 `solid_valid`、`volume`、`bbox`、面/边计数。
-   需求层：关键尺寸/角度 vs 容差。
-   角度/缺口宽度来自建模脚本写入的 `metrics.json`，报告中标注为“自报值”。
-
-## 5. 两人分工
-
-| 人 | 主责 | 交付 |
+| 工具名 | 作用 | 关键约束 / 优化 |
 |---|---|---|
-| 组长 | `schemas.py`、`orchestrator.py`、`cadlib/`、`compiler.py`、`sandbox.py`、`validator.py`、集成 | 可运行闭环 + 接口 v0 + 测试 |
-| 组员 | `prompts/`、Gradio 展示层、`cases/` 输入与验收、`docs/`、演示视频 | prompt v1、case 验收表、演示脚本、报告素材 |
+| `write_file` | 创建/更新 Marimo 工作区 `.py` 模块 | 静态校验、仅允许工作区内路径 |
+| `read_file` | 读取工作区现有模块源码 | 支持局部修改与保留既有特征 |
+| `list_files` | 列出工作区文件与参数元信息 | 复用 `scan_workspace` / `describe_notebook` |
+| `run_notebook` | 在隔离超时子进程运行指定 `.py` 入口 | 支持 cell 级缓存、实时部件 GLB 预览与静态/动态干涉检测 |
+| `render_preview` | 渲染四视图 BREP 检查图并触发 VLM 视觉自检 | 自动发现悬浮、穿模与比例失真 |
+| `read_doc` | 按需查阅 SimpleCADAPI 官方 Skill 与 API 文档 | 替代全量塞入提示词，显著降低 Token |
+| `list_ops` | 按关键词检索 SimpleCADAPI 函数签名 | 防止大模型编造不存在的 API |
+| `submit_workspace` | 校验并提交总装入口（如 `product.py`） | 拦截临时调试文件与严重零件删减 |
 
-组员不碰几何内核和沙箱；所有工作对着 `AgentResponse` 和 `case.json` 的契约做。
+### 3.2 提示词与领域知识
 
-## 6. 里程碑
+- `cadagent/prompts/clarify_v1.md`：结构/尺寸/单位/位置关系抽取与冲突追问规则。
+- `cadagent/prompts/sca_plan_v1.md` / `sca_repair_v1.md`：SimpleCADAPI 原生建模与报错修复规范。
+- `cadagent/sca_docs.py`：从 `simplecadapi` 包直读官方 Skill 与 API 参考，支持 `CADAGENT_INFRA_MODE=baseline|optimized` 配对对照。
+- `cadagent/design_playbooks.py`：针对自行车、四连杆、机械臂、手机支架、鼠标、齿轮传动的自动工程蓝图。
 
-| 时间 | 目标 | 出口 |
+---
+
+## 4. 三大核心自主研发与改进模块（对应评分标准「二.3 自主开发」）
+
+| 维度 | 自主实现文件 | 解决的核心问题 |
 |---|---|---|
-| T0+2 天 | 环境、repo、接口 v0、mock | 两人都能跑 `demo` |
-| T+7 天 | 单轮手机支架 MVP | 一条命令出 STEP + 校验 + 截图 |
-| T+14 天 | 校验 + 修复 + 澄清 | 2 个 case 通过 |
-| T+21 天 | 多轮修改 + 3 个 case + UI | 3/3 通过或失败原因清楚 |
-| T+28 天 | 报告、视频、buffer | 提交清单核对 |
+| **工具封装** | `cadagent/cadlib/ops.py`、`cadagent/cadlib/sca_helpers.py`、`cadagent/sca_workspace.py` | 封装命名配色装配、安全倒圆/布尔、B-Rep 通孔/盲孔识别、隔离硬超时动静态干涉检查、增量 GLB 实时预览 |
+| **流程控制** | `cadagent/orchestrator.py`、`cadagent/agents_harness.py`、`cadagent/design_playbooks.py`、`cadagent/motion.py` | 物理冲突守卫、Verify-First、Steering 中途干预、防坍缩守卫、零 Token 参数改写、自动领域蓝图、`rigid_v3` + `track` 运动烘焙 |
+| **结果校验** | `cadagent/validator.py`、`cadagent/compiler.py`、`scripts/verify_deliverables.py` | 独立重开 STEP 复测（不信任自报数值）、通孔贯穿/盲孔留底核验、零 `cadagent` 依赖独立重建与跨电脑路径自动重定位 |
 
-## 7. 风险与兜底
+---
 
-| 风险 | 兜底 |
+## 5. 状态机与执行限制
+
+| 状态 | 触发条件 | 出口与失败处理 |
+|---|---|---|
+| `NEED_CLARIFICATION` | 关键条件缺失或检测到物理冲突 | 单轮最多追问 2 个问题，待用户确认后继续 |
+| `PLAN / HARNESS` | 信息完备且无冲突 | 工具循环建模；支持中途 Steering 注入 |
+| `COMPILE / EXECUTE` | 提交工作区或滑条改参 | AST 白名单校验、子进程硬超时（默认 60s） |
+| `VALIDATE / REPAIR` | 执行结束 | 四层校验；失败自动带诊断修复，达上限 `max_repairs` 即停止并报告 `FAILED` |
+| `MODEL_READY` | 全部校验通过 | 写入版本快照 `vN/`、更新精简 `chat.json` 并自动清理 `live/` 缓存 |
+
+---
+
+## 6. 团队分工与模块边界
+
+| 成员角色 | 主责范围 |
 |---|---|
-| SCA 安装/内核问题 | 固定 2.3.0.post1 + Python 3.12；保留官方 example 作演示兜底 |
-| 真实 LLM 输出不稳定 | Pydantic 校验 + 一次 JSON 重试 + MockLLM 可复现演示 |
-| 模型过于复杂 | 先保证“拉伸 + 布尔缺口”，圆角/阵列按周加 |
-| 组员被卡住 | 先给 mock、`AgentResponse` 示例和 `case.json` 模板 |
-| 演示翻车 | 预录 backup 视频；固定 case01 作 golden demo |
+| 后端 / Harness / 建模引擎 | `cadagent/orchestrator.py`、`agents_harness.py`、`sca_workspace.py`、`compiler.py`、`validator.py`、`motion.py`、`server.py`、`desktop.py` |
+| 前端 UI / 交互 / 测试验收 | `cadagent/static/*`（四套主题、三维视口交互、部件/参数联动、导出与历史弹窗）、`docs/ui_handoff.md`、`cases/`、演示视频与报告 |
+
+契约冻结文件：`cadagent/schemas.py`。评测与可核查报告见 [`docs/evaluation_report.md`](evaluation_report.md)。

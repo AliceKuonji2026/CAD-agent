@@ -1,0 +1,69 @@
+{
+  "passed": false,
+  "checks": [
+    {
+      "id": "process_exit",
+      "kind": "process",
+      "ok": true,
+      "expected": 0,
+      "actual": 0,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "step_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STEP",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104329_21d750\\v1\\model.step",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "stl_exists",
+      "kind": "process",
+      "ok": true,
+      "expected": "non-empty STL",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104329_21d750\\v1\\model.stl",
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "ok": true,
+      "expected": true,
+      "actual": true,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "bbox_x",
+      "kind": "geometry",
+      "ok": false,
+      "expected": 999.0,
+      "actual": 40.0,
+      "tol": 1.0,
+      "unit": "mm",
+      "message": "bbox_x: expected 999.0±1.0mm, actual 40.000"
+    }
+  ],
+  "failures": [
+    {
+      "id": "bbox_x",
+      "kind": "geometry",
+      "ok": false,
+      "expected": 999.0,
+      "actual": 40.0,
+      "tol": 1.0,
+      "unit": "mm",
+      "message": "bbox_x: expected 999.0±1.0mm, actual 40.000"
+    }
+  ],
+  "suggested_fix": "bbox_x: expected 999.0±1.0mm, actual 40.000",
+  "runtime_ms": 1914
+}

@@ -1921,7 +1921,7 @@ def _(math, scad, drive_angle, b, p):
     assert hits[0]["severe"] is True
 
 
-def test_live_workspace_preview_and_progress_endpoints(tmp_path):
+def test_live_workspace_preview_and_progress_endpoints(tmp_path, monkeypatch):
     from cadagent.sca_workspace import run_workspace_notebook, write_workspace_file
 
     part_nb = """# /// script
@@ -1978,6 +1978,11 @@ def _(scad, pa, pb):
     asm = scad.add_component_rassembly(asm, pb, "pin", scad.identity_placement_rplacement(), name="销轴")
     return (asm,)
 """
+    monkeypatch.setattr(
+        server,
+        "ACTIVE_SETTINGS",
+        Settings(provider="mock", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT),
+    )
     client = TestClient(server.app)
     sid = client.post("/api/session").json()["session_id"]
     try:
@@ -2063,9 +2068,14 @@ def _(scad, pa, pb):
         server.SESSIONS.pop(sid, None)
 
 
-def test_mid_run_steering_api_and_harness_injection(tmp_path):
+def test_mid_run_steering_api_and_harness_injection(tmp_path, monkeypatch):
     from cadagent.sca_workspace import write_workspace_file
 
+    monkeypatch.setattr(
+        server,
+        "ACTIVE_SETTINGS",
+        Settings(provider="mock", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT),
+    )
     client = TestClient(server.app)
     sid = client.post("/api/session").json()["session_id"]
     try:
@@ -2426,7 +2436,7 @@ def _(scad, p1, p2):
     assert meta["token_usage"]["total_tokens"] == 250
 
 
-def test_multimodal_image_chat_endpoint_and_swapped_image_changes_geometry(tmp_path):
+def test_multimodal_image_chat_endpoint_and_swapped_image_changes_geometry(tmp_path, monkeypatch):
     import base64
 
     # Two distinct valid 1x1 PNG payloads
@@ -2502,6 +2512,11 @@ def test_multimodal_image_chat_endpoint_and_swapped_image_changes_geometry(tmp_p
             "latency_ms": 3,
         }
 
+    monkeypatch.setattr(
+        server,
+        "ACTIVE_SETTINGS",
+        Settings(provider="deepseek", api_key="sk-test", runs_dir=tmp_path / "runs", project_root=PROJECT_ROOT),
+    )
     client = TestClient(server.app)
     sid = client.post("/api/session").json()["session_id"]
     try:
@@ -3275,6 +3290,46 @@ def test_desktop_console_python_executable_and_windowless_import(tmp_path, monke
             assert flag_file.is_file(), "pythonw windowless import test did not write flag"
             result = flag_file.read_text(encoding="utf-8")
             assert result.startswith("OK:"), result
+
+
+def test_parametric_source_zip_export_and_cross_machine_workspace_relocation(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    from pathlib import Path
+    from cadagent.compiler import resolve_notebook_workspace
+
+    runs_dir = tmp_path / "runs"
+    test_settings = Settings(provider="mock", runs_dir=runs_dir, project_root=PROJECT_ROOT)
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    monkeypatch.setattr(server, "SESSIONS", {})
+
+    client = TestClient(server.app)
+    sid = client.post("/api/session").json()["session_id"]
+    client.post(f"/api/session/{sid}/chat", json={"message": "做个正常大小的手机支架"})
+
+    snap = client.get(f"/api/session/{sid}").json()
+    src_url = snap["artifacts"]["source"]
+    assert src_url == f"/api/session/{sid}/source/v{snap['version']}/parametric_source.zip"
+
+    resp = client.get(src_url)
+    assert resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+        names = set(zf.namelist())
+    assert "model.py" in names
+    assert "params.json" in names
+    assert "README_REBUILD.txt" in names
+
+    # Cross-machine relocation: nonexistent foreign absolute path falls back to local snapshot workspace.
+    v1_dir = server.SESSIONS[sid].session_dir / f"v{snap['version']}"
+    local_ws = v1_dir / "workspace"
+    local_ws.mkdir(parents=True, exist_ok=True)
+    (local_ws / "product.py").write_text("# relocated\n", encoding="utf-8")
+    relocated = resolve_notebook_workspace(
+        {"entry": "product.py", "workspace": r"D:\NonExistentUser\runs\s_xxx\workspace"},
+        v1_dir,
+    )
+    assert Path(relocated).resolve() == local_ws.resolve()
 
 
 

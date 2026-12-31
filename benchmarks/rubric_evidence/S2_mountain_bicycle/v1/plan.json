@@ -1,0 +1,100 @@
+{
+  "part": "mountain_bicycle",
+  "summary": "26寸山地自行车整机装配：菱形车架(空心头管+五通壳+后上下叉+钩爪)、前叉、把立燕把+左右把套、座管+放样坐垫、前后轮组(回转轮胎+车圈+花鼓+交叉辐条)、32齿牙盘曲柄组、16齿后飞轮、左右脚踏与93节可动滚子链条，由 crank_angle 驱动全链传动运动学。",
+  "params": {
+    "crank_angle": 0.0,
+    "wheel_r": 330.0,
+    "wheelbase": 1050.0,
+    "bb_x": 430.0,
+    "bb_z": 285.0,
+    "chainline": 45.0,
+    "gear_module": 4.0,
+    "z_front": 32.0,
+    "z_rear": 16.0,
+    "crank_len": 170.0,
+    "seat_angle_deg": 73.0,
+    "head_angle_deg": 71.0,
+    "seat_tube_len": 470.0,
+    "seatpost_len": 170.0,
+    "tire_minor": 26.0,
+    "n_spokes_side": 8.0,
+    "grip_len": 100.0,
+    "pedal_len": 98.0,
+    "pedal_w": 56.0,
+    "pedal_y": 63.5
+  },
+  "features": [
+    {
+      "id": "sca_notebook",
+      "op": "sca_notebook",
+      "args": {
+        "entry": "product.py",
+        "workspace": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261227_161229_1a3a7f\\workspace"
+      },
+      "target": null,
+      "inputs": [],
+      "when": null,
+      "note": "SimpleCADAPI Marimo 工作区入口 (product.py)"
+    }
+  ],
+  "checks": [
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_count",
+      "kind": "geometry",
+      "expected": 108,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "interference_free",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "constraint_solved",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_bbox_x:wheel_r_tire",
+      "kind": "geometry",
+      "expected": 660.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_bbox_x:wheel_f_tire",
+      "kind": "geometry",
+      "expected": 660.0,
+      "tol": null,
+      "unit": null
+    }
+  ],
+  "assumptions": [
+    "整车按 26 寸山地车设定：轮胎外径 660mm(轮半径 330)、轴距 1050mm、五通中心 (430, 285)、五通高度 285mm",
+    "车架立管角 73°、头管角 71°，前叉转向轴与头管共线并通过前轴心；坐管角与立管一致",
+    "传动为单盘 32T 牙盘 + 16T 后飞轮，模数 4mm，链条线 y=45（齿片与链板留 0.5mm 侧隙）",
+    "滚子链条采用 93 节、节距 π·m≈12.566mm 的链节实例沿前后分度圆外公切线+包角弧闭环布置，节距微调为 L/N 保证首尾闭合",
+    "为避免与渐开线齿尖穿模，链节不设中间滚子，销轴只置于两侧链板处，链环外侧设连筋连接两片链板",
+    "后下叉自五通壳外侧引出并内收至 y=±22，使车架完全避开牙盘平面；中轴与五通壳内孔为同轴配合面",
+    "所有零件共用同一坐标系基准：+X=前进方向、+Z=向上、Y=0 为对称面；crank_angle(度) 为唯一运动驱动参数，牙盘/曲柄/脚踏/链条同步，后飞轮按齿数比 2 倍角速度同步"
+  ]
+}

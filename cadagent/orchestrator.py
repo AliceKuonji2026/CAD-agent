@@ -616,6 +616,16 @@ class AgentSession:
         self.repair_count = int(saved.get("repair_count", 0))
         if saved.get("plan") is not None:
             self.plan = ModelPlan.model_validate(saved["plan"])
+            if self.plan.features and self.plan.features[0].op == "sca_notebook":
+                from .compiler import resolve_notebook_workspace
+
+                relocated = resolve_notebook_workspace(
+                    self.plan.features[0].args,
+                    self.session_dir / f"v{self.version}",
+                    self.session_dir,
+                )
+                if relocated:
+                    self.plan.features[0].args["workspace"] = relocated
         if saved.get("last_validation") is not None:
             self.last_validation = ValidationReport.model_validate(saved["last_validation"])
         self._raw_checks = [CheckSpec.model_validate(item) for item in saved.get("raw_checks", [])]

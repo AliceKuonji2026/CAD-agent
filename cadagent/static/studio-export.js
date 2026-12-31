@@ -5,6 +5,7 @@ export const formats = [
   { id: 'downloadStl', key: 'stl', name: 'model.stl', label: '3D 打印网格' },
   { id: 'downloadPackage', key: 'scadpkg', name: 'model.scadpkg', label: 'SimpleCAD 产品包' },
   { id: 'downloadViews', key: 'views_4panel', name: 'views_4panel.png', label: '四视图检查图' },
+  { id: 'downloadSource', key: 'source', name: 'parametric_source.zip', label: '参数化源码（独立重建）' },
 ];
 
 export function exportFiles(snapshot) {

@@ -30,7 +30,7 @@
 
 确保已安装 Python 3.12（及系统自带 Edge WebView2 Runtime）：
 
-- **方式 A（一键启动）**：双击根目录 [`run_desktop.cmd`](run_desktop.cmd)，会自动创建 `.venv`、安装 `.[ui,desktop]` 并弹出 **CAD Agent · SimpleCADAPI Studio** 原生窗口。
+- **方式 A（无命令行一键启动，推荐）**：首次安装双击根目录 [`run_desktop.cmd`](run_desktop.cmd)（自动创建 `.venv` 并安装 `.[ui,desktop,dev]`）；之后直接双击 [`启动 CAD Agent Studio.vbs`](启动%20CAD%20Agent%20Studio.vbs) 或桌面快捷方式 **CAD Agent Studio**（可在 **设置 → 界面与存储** 一键创建）即可秒开加载页并进入原生桌面窗口。
 - **方式 B（命令行与调试模式）**：
 
 ```powershell
@@ -109,4 +109,4 @@ node --test tests\*.test.mjs
 | `cadagent/motion.py` / `glb.py` | `rigid_v3` 刚体运动解析与平滑法线 GLB 打包 | 三维可视与机构仿真增强 |
 | `cadagent/server.py` / `desktop.py` / `cadagent/static/` | FastAPI 后端、pywebview 桌面壳、Three.js 多主题前端工作台 | 纯 REST API + WebGL 解耦 |
 
-> 前端协作规范与全部 18 个 REST API 契约详见 [`docs/ui_handoff.md`](docs/ui_handoff.md)。
+> 前端协作规范与全部 18 个 REST API 契约详见 [`docs/ui_handoff.md`](docs/ui_handoff.md)；系统架构与工具定义见 [`docs/framework.md`](docs/framework.md)；对照评分标准的完整评测报告与可核查证据包见 [`docs/evaluation_report.md`](docs/evaluation_report.md) 与 [`benchmarks/rubric_evidence/`](benchmarks/rubric_evidence/)。

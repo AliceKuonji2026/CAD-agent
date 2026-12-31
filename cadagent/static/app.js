@@ -1388,6 +1388,14 @@ function renderTrace(trace = []) {
   if (state.busy && nearBottom) traceList.scrollTop = traceList.scrollHeight;
 }
 
+function openImageLightbox(src, title = '参考图') {
+  const preview = el('viewsDialog');
+  if (!preview || !src) return;
+  el('viewsTitle').textContent = title;
+  preview.querySelector('img').src = src;
+  preview.showModal();
+}
+
 function appendChat(role, text, isErr = false, { record = true, badge = '', images = null } = {}) {
   const box = el('chatMessages');
   const div = document.createElement('div');
@@ -1396,12 +1404,17 @@ function appendChat(role, text, isErr = false, { record = true, badge = '', imag
     const gallery = document.createElement('div');
     gallery.className = 'msg-images';
     for (const img of images) {
+      const src = img?.url || img?.data_url;
+      if (!src) continue;
       const pic = document.createElement('img');
-      pic.src = img.data_url;
+      pic.src = src;
       pic.alt = img.name || '参考图';
+      pic.title = `点击查看大图：${img.name || '参考图'}`;
+      pic.loading = 'lazy';
+      pic.onclick = () => openImageLightbox(src, `参考图 · ${img.name || 'input'}`);
       gallery.appendChild(pic);
     }
-    div.appendChild(gallery);
+    if (gallery.children.length) div.appendChild(gallery);
   }
   if (badge) {
     const tag = document.createElement('span');
@@ -1432,7 +1445,7 @@ function appendChat(role, text, isErr = false, { record = true, badge = '', imag
   }
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
-  if (record) saveChatMessage(state.snapshot?.run_id || state.sessionId, role, badge ? `[${badge}] ${text}` : text, isErr);
+  if (record) saveChatMessage(state.snapshot?.run_id || state.sessionId, role, badge ? `[${badge}] ${text}` : text, isErr, images);
 }
 
 function replyText(snap) {
@@ -1913,6 +1926,8 @@ function renderPendingImages() {
     const thumb = document.createElement('img');
     thumb.src = img.data_url;
     thumb.alt = img.name;
+    thumb.title = `点击查看大图：${img.name}`;
+    thumb.onclick = () => openImageLightbox(img.data_url, `参考图 · ${img.name}`);
     const name = document.createElement('span');
     name.textContent = img.name;
     const rm = document.createElement('button');
@@ -1967,6 +1982,9 @@ async function sendChat(text) {
     card = createProgressCard('正在读取建模需求…');
     const body = images.length ? { message: msg, images } : { message: msg };
     const snap = await requestModel('chat', body, { card });
+    if (images.length && Array.isArray(snap.input_images) && snap.input_images.length) {
+      saveChatMessage.attachImages?.(snap.run_id || state.sessionId, snap.input_images.slice(-images.length));
+    }
     finalizeProgressCard(card, snap, snap.status === 'failed');
     let reply = replyText(snap);
     if (snap.questions && snap.questions.length) {
@@ -2047,7 +2065,7 @@ async function resumeHistorySession(history) {
     el('chatMessages').replaceChildren();
     el('chatInput').value = '';
     for (const message of history.messages) {
-      appendChat(message.role, message.text, message.error, { record: false });
+      appendChat(message.role, message.text, message.error, { record: false, images: message.images });
     }
     document.querySelector('.tab-btn[data-tab="chat"]').click();
     if (snap.model_url) setBusy('正在加载历史模型…', { showPreview: true });

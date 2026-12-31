@@ -10,7 +10,13 @@
       "role": "user",
       "text": "照着这张图帮我做个宽 10 厘米、厚 1 厘米左右的金属安装件",
       "error": false,
-      "time": 1798686990917
+      "time": 1798686990917,
+      "images": [
+        {
+          "name": "img_a_round_2holes.png",
+          "file": "img_1_28411cb5.png"
+        }
+      ]
     },
     {
       "role": "agent",

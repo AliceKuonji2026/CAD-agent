@@ -3338,6 +3338,67 @@ def test_parametric_source_zip_export_and_cross_machine_workspace_relocation(tmp
     assert parse_modification("配合间隙改成 0.6", "shaft_bushing", {"shaft_d": 20.0, "clearance": 0.4}) == {"clearance": 0.6}
 
 
+def test_history_serves_and_backfills_uploaded_reference_images(tmp_path, monkeypatch):
+    runs_dir = tmp_path / "runs"
+    run_id = "s_20261231_120000_cafe01"
+    run_dir = runs_dir / run_id
+    inputs_dir = run_dir / "inputs"
+    inputs_dir.mkdir(parents=True)
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-png-content"
+    img_file = inputs_dir / "img_1_deadbeef.png"
+    img_file.write_bytes(png_bytes)
+
+    # Simulate an older chat.json written before images metadata existed.
+    (run_dir / "chat.json").write_text(
+        json.dumps(
+            {
+                "schema": "cadagent-chat-v1",
+                "id": run_id,
+                "part": "flange_plate",
+                "version": 1,
+                "messages": [
+                    {"role": "user", "text": "照着图做一个安装件", "error": False, "time": 1735617600000},
+                    {"role": "agent", "text": "已完成", "error": False, "time": 1735617620000},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "conversation.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"ts": "2026-12-31T12:00:00.000", "event": "user", "payload": {"text": "照着图做一个安装件", "has_images": True}}),
+                json.dumps({"ts": "2026-12-31T12:00:00.100", "event": "user_images", "payload": {"images": [{"path": str(img_file), "name": "sketch.png", "sha256": "deadbeef"}]}}),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    test_settings = Settings(provider="mock", runs_dir=runs_dir, project_root=PROJECT_ROOT)
+    monkeypatch.setattr(server, "SETTINGS", test_settings)
+    monkeypatch.setattr(server, "ACTIVE_SETTINGS", test_settings)
+    client = TestClient(server.app)
+
+    hist = client.get("/api/history/runs")
+    assert hist.status_code == 200
+    items = hist.json()["runs"]
+    assert len(items) == 1
+    assert items[0]["has_images"] is True
+    msg_imgs = items[0]["messages"][0]["images"]
+    assert len(msg_imgs) == 1
+    assert msg_imgs[0]["name"] == "sketch.png"
+    assert msg_imgs[0]["url"] == f"/api/history/runs/{run_id}/inputs/img_1_deadbeef.png"
+
+    img_resp = client.get(msg_imgs[0]["url"])
+    assert img_resp.status_code == 200
+    assert img_resp.content == png_bytes
+
+    # Path traversal and invalid extension must be rejected.
+    assert client.get(f"/api/history/runs/{run_id}/inputs/..%2Fchat.json").status_code in (400, 403, 404)
+    assert client.get(f"/api/history/runs/{run_id}/inputs/evil.py").status_code == 400
+
+
 
 
 

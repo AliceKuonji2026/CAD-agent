@@ -728,26 +728,34 @@ class AgentSession:
     def _prepare_image_context(
         self,
         text: str,
-        images: list[str | Path] | None,
+        images: list[str | Path | tuple[str | Path, str]] | None,
     ) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]]]:
         if not images:
             return text, None, []
-        inputs_dir = self.session_dir / "inputs"
+        inputs_dir = (self.session_dir / "inputs").resolve()
         inputs_dir.mkdir(parents=True, exist_ok=True)
         saved_paths: list[Path] = []
         refs: list[dict[str, Any]] = []
-        for idx, raw_path in enumerate(images[:4], start=1):
+        for idx, item in enumerate(images[:4], start=1):
+            if isinstance(item, tuple) and len(item) == 2:
+                raw_path, orig_name = item
+            else:
+                raw_path, orig_name = item, Path(item).name
             src = Path(raw_path)
             if not src.is_file():
                 continue
             data = src.read_bytes()
             sha8 = hashlib.sha256(data).hexdigest()[:8]
             ext = src.suffix.lower() if src.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
-            dest = inputs_dir / f"img_{len(self._reference_images) + idx}_{sha8}{ext}"
-            if not dest.exists():
-                dest.write_bytes(data)
+            # Reuse file directly if already stored under this session's inputs/ directory.
+            if src.resolve().parent == inputs_dir:
+                dest = src.resolve()
+            else:
+                dest = inputs_dir / f"img_{len(self._reference_images) + idx}_{sha8}{ext}"
+                if not dest.exists():
+                    dest.write_bytes(data)
             saved_paths.append(dest)
-            refs.append({"path": str(dest), "name": src.name, "sha256": sha8})
+            refs.append({"path": str(dest), "name": str(orig_name or dest.name), "sha256": sha8})
         if not saved_paths:
             return text, None, []
         self._log_event("user_images", {"images": refs})
@@ -2545,7 +2553,7 @@ class AgentSession:
         with self._log_lock:
             with self.conversation_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-            if event in {"user", "agent", "modify"}:
+            if event in {"user", "agent", "modify", "user_images"}:
                 self._sync_chat_json(event, record["ts"], safe_payload)
 
     def _sync_chat_json(self, event: str, ts_raw: str, payload: dict[str, Any]) -> None:
@@ -2572,7 +2580,21 @@ class AgentSession:
             except Exception:
                 pass
         messages: list[dict[str, Any]] = list(data.get("messages") or [])
-        if event == "modify" and isinstance(payload.get("patch"), dict):
+        if event == "user_images" and isinstance(payload.get("images"), list):
+            img_refs = [
+                {
+                    "name": str(item.get("name") or Path(str(item.get("path") or "")).name),
+                    "file": Path(str(item.get("path") or "")).name,
+                }
+                for item in payload["images"]
+                if isinstance(item, dict) and item.get("path")
+            ]
+            if img_refs:
+                for msg in reversed(messages):
+                    if msg.get("role") == "user":
+                        msg["images"] = img_refs
+                        break
+        elif event == "modify" and isinstance(payload.get("patch"), dict):
             changes = [
                 f"{k}={v}"
                 for k, v in payload["patch"].items()

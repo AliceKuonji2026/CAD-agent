@@ -8,11 +8,49 @@ function sessionTitle(session) {
   return title.length > 60 ? `${title.slice(0, 60)}…` : title;
 }
 
+function normalizeImages(rawImages) {
+  if (!Array.isArray(rawImages)) return [];
+  const out = [];
+  for (const img of rawImages) {
+    if (!img || typeof img !== 'object') continue;
+    const url = typeof img.url === 'string' && img.url.trim() ? img.url.trim() : '';
+    const data_url = !url && typeof img.data_url === 'string' && img.data_url.startsWith('data:image/')
+      ? img.data_url
+      : '';
+    const file = typeof img.file === 'string' ? img.file : '';
+    const name = typeof img.name === 'string' && img.name.trim() ? img.name.trim() : (file || '参考图');
+    if (url || data_url || file) {
+      const entry = { name };
+      if (file) entry.file = file;
+      if (url) entry.url = url;
+      if (data_url) entry.data_url = data_url;
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
 function normalizeMessages(rawMessages) {
   if (!Array.isArray(rawMessages)) return [];
-  return rawMessages.filter((message) => message &&
-    (message.role === 'user' || message.role === 'agent') &&
-    typeof message.text === 'string' && message.text.trim() && Number.isFinite(message.time));
+  const out = [];
+  for (const message of rawMessages) {
+    if (!message || (message.role !== 'user' && message.role !== 'agent')) continue;
+    if (typeof message.text !== 'string' || !message.text.trim() || !Number.isFinite(message.time)) continue;
+    const images = normalizeImages(message.images);
+    const entry = {
+      role: message.role,
+      text: message.text,
+      error: Boolean(message.error),
+      time: message.time,
+    };
+    if (images.length) entry.images = images;
+    out.push(entry);
+  }
+  return out;
+}
+
+function countSessionImages(session) {
+  return (session?.messages || []).reduce((sum, msg) => sum + (Array.isArray(msg.images) ? msg.images.length : 0), 0);
 }
 
 function readSession(raw) {
@@ -27,6 +65,7 @@ function readSession(raw) {
       part: typeof record.part === 'string' ? record.part : '',
       summary: typeof record.summary === 'string' ? record.summary : '',
       has_model: Boolean(record.has_model),
+      has_images: Boolean(record.has_images || messages.some((m) => m.images?.length)),
       version_count: Number.isFinite(record.version_count) ? record.version_count : 0,
       llm_model: typeof record.llm_model === 'string' ? record.llm_model : '',
       thumbnail_url: typeof record.thumbnail_url === 'string' ? record.thumbnail_url : '',
@@ -54,6 +93,27 @@ function importJsonlSession(text, name) {
     if (!Number.isFinite(time) || !payload) continue;
     const error = payload.status === 'failed';
     let message = payload.text;
+    if (event === 'user_images' && Array.isArray(payload.images)) {
+      const refs = payload.images
+        .filter((item) => item && typeof item === 'object' && (item.path || item.file))
+        .map((item) => {
+          const rawPath = String(item.file || item.path || '');
+          const file = rawPath.split(/[\\/]/u).pop() || rawPath;
+          return {
+            name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : file,
+            file,
+          };
+        });
+      if (refs.length) {
+        for (let i = messages.length - 1; i >= 0; i--) {
+          if (messages[i].role === 'user') {
+            messages[i].images = refs;
+            break;
+          }
+        }
+      }
+      continue;
+    }
     if (event === 'modify' && payload.patch && typeof payload.patch === 'object') {
       const changes = Object.entries(payload.patch).filter(([, value]) => Number.isFinite(value));
       if (changes.length) messages.push({ role: 'user', time, text: `调整参数 ${changes.map(([key, value]) => `${key}=${value}`).join('、')}` });
@@ -113,6 +173,7 @@ export function parseImportedSessionFiles(entries) {
               part: typeof parsed.part === 'string' ? parsed.part : '',
               summary: typeof parsed.summary === 'string' ? parsed.summary : '',
               has_model: Boolean(parsed.has_model || (Number(parsed.version) > 0)),
+              has_images: Boolean(parsed.has_images || messages.some((m) => m.images?.length)),
               version_count: Number.isFinite(parsed.version_count)
                 ? parsed.version_count
                 : (Number.isFinite(parsed.version) ? parsed.version : 0),
@@ -155,6 +216,7 @@ export function setupChatHistory({ resume }) {
       part: incoming.part || existing?.part || '',
       summary: incoming.summary || existing?.summary || '',
       has_model: Boolean(incoming.has_model || existing?.has_model),
+      has_images: Boolean(incoming.has_images || existing?.has_images),
       version_count: Math.max(incoming.version_count || 0, existing?.version_count || 0),
       llm_model: incoming.llm_model || existing?.llm_model || '',
       thumbnail_url: incoming.thumbnail_url || existing?.thumbnail_url || '',
@@ -248,9 +310,32 @@ export function setupChatHistory({ resume }) {
       bubble.className = `msg ${message.role}${message.error ? ' err' : ''}`;
       const author = document.createElement('strong');
       author.textContent = message.role === 'user' ? '你' : 'Agent';
+      bubble.appendChild(author);
+      if (message.images?.length) {
+        const gallery = document.createElement('div');
+        gallery.className = 'msg-images';
+        for (const img of message.images) {
+          const src = img.url || img.data_url;
+          if (!src) continue;
+          const pic = document.createElement('img');
+          pic.src = src;
+          pic.alt = img.name || '参考图';
+          pic.title = `点击查看大图：${img.name || '参考图'}`;
+          pic.loading = 'lazy';
+          pic.onclick = () => {
+            const preview = document.getElementById('viewsDialog');
+            if (!preview) return;
+            document.getElementById('viewsTitle').textContent = `参考图 · ${img.name || 'input'}`;
+            preview.querySelector('img').src = src;
+            preview.showModal();
+          };
+          gallery.appendChild(pic);
+        }
+        if (gallery.children.length) bubble.appendChild(gallery);
+      }
       const body = document.createElement('div');
       body.textContent = message.text;
-      bubble.append(author, body);
+      bubble.appendChild(body);
       detail.appendChild(bubble);
     }
     detail.scrollTop = 0;
@@ -290,6 +375,12 @@ export function setupChatHistory({ resume }) {
         modelTag.textContent = session.version_count > 0 ? `v${session.version_count} · 3D模型` : '3D模型';
         badges.appendChild(modelTag);
       }
+      if (session.has_images || session.messages.some((m) => m.images?.length)) {
+        const imgTag = document.createElement('em');
+        imgTag.className = 'history-badge vision';
+        imgTag.textContent = '图文';
+        badges.appendChild(imgTag);
+      }
       const idTag = document.createElement('em');
       idTag.className = 'history-badge id';
       idTag.textContent = session.id.slice(-6);
@@ -328,6 +419,7 @@ export function setupChatHistory({ resume }) {
           if (save(session)) imported++;
         } else if (
           session.messages.length > existing.messages.length
+          || countSessionImages(session) > countSessionImages(existing)
           || session.thumbnail_url !== existing.thumbnail_url
           || session.part !== existing.part
         ) {
@@ -413,15 +505,36 @@ export function setupChatHistory({ resume }) {
 
   void syncServerRuns({ silent: true });
 
-  return (id, role, text, error) => {
+  const record = (id, role, text, error, images = null) => {
     if (!id || !text?.trim()) return;
     let session = opened.get(id);
     if (!session) {
       try { session = readSession(localStorage.getItem(storagePrefix + id)); } catch { /* Keep a copy in memory. */ }
     }
     session ||= { id, messages: [] };
-    session.messages.push({ role, text, error, time: Date.now() });
+    const normImgs = normalizeImages(images).filter((img) => img.url || img.file);
+    const entry = { role, text, error, time: Date.now() };
+    if (normImgs.length) entry.images = normImgs;
+    session.messages.push(entry);
+    if (normImgs.length) session.has_images = true;
     save(session);
     if (dialog.open) render();
   };
+  record.attachImages = (id, images) => {
+    if (!id) return;
+    const normImgs = normalizeImages(images).filter((img) => img.url || img.file);
+    if (!normImgs.length) return;
+    const session = opened.get(id);
+    if (!session) return;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].role === 'user') {
+        session.messages[i].images = normImgs;
+        session.has_images = true;
+        save(session);
+        if (dialog.open) render();
+        break;
+      }
+    }
+  };
+  return record;
 }

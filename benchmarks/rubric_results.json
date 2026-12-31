@@ -55,59 +55,61 @@
     }
   },
   "E2": {
-    "case": "E2_coupled_shaft_bushing",
-    "session_id": "s_20261231_104109_8097a5",
-    "elapsed_s": 125.0,
+    "case": "E2_coupled_shaft_bushing_nl",
+    "session_id": "s_20261231_111443_67855f",
+    "prompt": "做一根带台阶的轴和配套的法兰轴套，套在一起，轴粗 20 毫米",
+    "edit_prompt": "把轴加粗到 28 毫米",
+    "elapsed_s": 89.2,
     "t1_status": "model_ready",
     "t2_status": "model_ready",
     "v1": {
       "version": 1,
       "validation_passed": true,
-      "runtime_ms": 21163,
-      "volume": 56566.26,
+      "runtime_ms": 13422,
+      "volume": 96852.1,
       "bbox": [
-        -24.2,
-        -24.2,
-        0.0,
-        24.2,
-        24.2,
-        68.0
+        -30.2,
+        -30.2,
+        -8.0,
+        30.2,
+        30.2,
+        98.0
       ],
       "through_hole_count": 1,
-      "blind_hole_count": 2,
+      "blind_hole_count": 3,
       "parts": [
-        "shaft",
-        "bushing"
+        "flange_bushing",
+        "stepped_shaft"
       ],
       "failures": []
     },
     "v2_after_shaft_d_28": {
       "version": 2,
       "validation_passed": true,
-      "runtime_ms": 20513,
-      "volume": 86725.55,
+      "runtime_ms": 15631,
+      "volume": 130747.17,
       "bbox": [
-        -28.2,
-        -28.2,
-        0.0,
-        28.2,
-        28.2,
-        68.0
+        -34.2,
+        -34.2,
+        -8.0,
+        34.2,
+        34.2,
+        98.0
       ],
       "through_hole_count": 1,
       "blind_hole_count": 2,
       "parts": [
-        "shaft",
-        "bushing"
+        "flange_bushing",
+        "stepped_shaft"
       ],
       "failures": [],
       "tokens_used_for_edit": 0
     },
     "token_usage": {
-      "requests": 11,
-      "input_tokens": 174809,
-      "output_tokens": 10197,
-      "total_tokens": 185006
+      "requests": 6,
+      "input_tokens": 78539,
+      "output_tokens": 6937,
+      "total_tokens": 85476
     }
   },
   "E3": {
@@ -169,34 +171,123 @@
   },
   "B1": {
     "case": "B1_multimodal_swapped_images",
-    "prompt": "请严格按照参考图中的外形轮廓与孔位/凸台特征，做一个最大边长或外径 100mm、基础板厚 10mm 的金属安装件",
+    "prompt": "照着这张图帮我做个宽 10 厘米、厚 1 厘米左右的金属安装件",
     "runs": {
       "A_round_2holes": {
-        "session_id": "s_20261231_104354_f92217",
+        "session_id": "s_20261231_111629_564890",
         "image": "benchmarks\\vision_inputs\\img_a_round_2holes.png",
-        "status": "failed",
-        "elapsed_s": 1.6,
-        "version_info": {},
-        "vision_spec": null,
+        "status": "model_ready",
+        "elapsed_s": 64.5,
+        "version_info": {
+          "version": 2,
+          "validation_passed": true,
+          "runtime_ms": 1348,
+          "volume": 73316.2,
+          "bbox": [
+            -50.0,
+            -50.0,
+            0.0,
+            50.0,
+            50.0,
+            10.0
+          ],
+          "through_hole_count": 2,
+          "blind_hole_count": 0,
+          "parts": [
+            "flange_plate"
+          ],
+          "failures": []
+        },
+        "vision_spec": {
+          "enabled": true,
+          "shape_family": "flange_plate",
+          "visual_features": [
+            "基座为扁平圆形板件",
+            "沿水平中心线对称分布2个圆形通孔",
+            "通孔关于垂直与水平中心线对称"
+          ],
+          "proportions": {
+            "approx_aspect_ratio": "10:10:1",
+            "hole_count": 2,
+            "estimated_dims_mm": "外径100mm，厚度10mm，孔径约18mm，两孔中心距约45mm"
+          },
+          "color_palette": [
+            "金属浅灰",
+            "深青色边框"
+          ],
+          "modeling_brief": "以XY基准面为底面，建立直径100mm的圆形截面，沿Z轴正向拉伸10mm；在X轴上距离原点各±22.5mm处绘制直径18mm的圆，执行全贯通拉伸切除生成2个安装孔。",
+          "model": "gemini-3.8-flash",
+          "usage": {
+            "completion_tokens": 247,
+            "prompt_tokens": 1334,
+            "total_tokens": 2123
+          },
+          "latency_ms": 25494
+        },
         "token_usage": {
-          "requests": 0,
-          "input_tokens": 0,
-          "output_tokens": 0,
-          "total_tokens": 0
+          "requests": 9,
+          "input_tokens": 80936,
+          "output_tokens": 5787,
+          "total_tokens": 87265
         }
       },
       "B_rect_4holes_boss": {
-        "session_id": "s_20261231_104359_45edbc",
+        "session_id": "s_20261231_111735_56ecc9",
         "image": "benchmarks\\vision_inputs\\img_b_rect_4holes_boss.png",
-        "status": "failed",
-        "elapsed_s": 0.5,
-        "version_info": {},
-        "vision_spec": null,
+        "status": "model_ready",
+        "elapsed_s": 133.9,
+        "version_info": {
+          "version": 2,
+          "validation_passed": true,
+          "runtime_ms": 1785,
+          "volume": 80204.31,
+          "bbox": [
+            -50.0,
+            -40.0,
+            0.0,
+            50.0,
+            40.0,
+            15.0
+          ],
+          "through_hole_count": 0,
+          "blind_hole_count": 6,
+          "parts": [
+            "flange_plate"
+          ],
+          "failures": []
+        },
+        "vision_spec": {
+          "enabled": true,
+          "shape_family": "flange_plate",
+          "visual_features": [
+            "矩形底板四个外角倒有较大的圆角（R角平滑过度）",
+            "底板四角对称布置 4 个圆形成型安装通孔",
+            "底板正中央设有一处同心阶梯状圆柱凸台（center boss）",
+            "整体结构呈现典型法兰底座/安装定位板特征"
+          ],
+          "proportions": {
+            "approx_aspect_ratio": "10:8:1.5",
+            "hole_count": 4,
+            "estimated_dims_mm": "底板长100mm x 宽80mm x 厚10mm；凸台外径约32mm、总高约15mm；四角安装孔径约8mm"
+          },
+          "color_palette": [
+            "工业蓝灰色金属涂层",
+            "深青灰结构边界线"
+          ],
+          "modeling_brief": "1. 以XY平面为基准拉伸长 100mm、宽 80mm、厚 10mm 的圆角长方体底板（4个竖向棱边倒 R12mm 圆角）；2. 在底板上表面四角对称建立 4 个直径 8mm 的通孔，孔心距边缘均约 14mm；3. 在上表面中心草绘同心圆拉伸出直径 32mm、高度 5mm 的圆柱凸台，并在凸台顶面创建直径 22mm 的同轴浅阶梯台阶（深度约 1~2mm）。",
+          "model": "gemini-3.8-flash",
+          "usage": {
+            "completion_tokens": 385,
+            "prompt_tokens": 1334,
+            "total_tokens": 2600
+          },
+          "latency_ms": 23180
+        },
         "token_usage": {
-          "requests": 0,
-          "input_tokens": 0,
-          "output_tokens": 0,
-          "total_tokens": 0
+          "requests": 14,
+          "input_tokens": 213634,
+          "output_tokens": 21190,
+          "total_tokens": 235705
         }
       }
     }

@@ -16,7 +16,7 @@
       "kind": "process",
       "ok": true,
       "expected": "non-empty STEP",
-      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v1\\model.step",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v1\\model.step",
       "tol": null,
       "unit": null,
       "message": ""
@@ -26,7 +26,7 @@
       "kind": "process",
       "ok": true,
       "expected": "non-empty STL",
-      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v1\\model.stl",
+      "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v1\\model.stl",
       "tol": null,
       "unit": null,
       "message": ""
@@ -52,16 +52,6 @@
       "message": ""
     },
     {
-      "id": "part_count",
-      "kind": "geometry",
-      "ok": true,
-      "expected": 2,
-      "actual": 2,
-      "tol": null,
-      "unit": null,
-      "message": ""
-    },
-    {
       "id": "interference_free",
       "kind": "geometry",
       "ok": true,
@@ -72,11 +62,31 @@
       "message": ""
     },
     {
-      "id": "part_xy_dist:shaft:bushing",
+      "id": "part_count",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 2,
+      "actual": 2,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "part_xy_dist:stepped_shaft:flange_bushing",
       "kind": "geometry",
       "ok": true,
       "expected": 0.0,
-      "actual": 0.0005000000000006111,
+      "actual": 0.024499999999999744,
+      "tol": null,
+      "unit": null,
+      "message": ""
+    },
+    {
+      "id": "bbox_z",
+      "kind": "geometry",
+      "ok": true,
+      "expected": 106.0,
+      "actual": 106.0,
       "tol": null,
       "unit": null,
       "message": ""
@@ -84,5 +94,5 @@
   ],
   "failures": [],
   "suggested_fix": null,
-  "runtime_ms": 21163
+  "runtime_ms": 13422
 }

@@ -903,7 +903,7 @@ def extract_features_from_images(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=max(20, int(settings.timeout_s or 60))) as resp:
+    with urllib.request.urlopen(req, timeout=max(90, int(settings.timeout_s or 60))) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     raw = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "{}"
     parsed = parse_json(raw)
@@ -971,7 +971,7 @@ def review_render_with_vlm(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=max(15, int(settings.timeout_s or 60))) as resp:
+    with urllib.request.urlopen(req, timeout=max(90, int(settings.timeout_s or 60))) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     raw = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "{}"
     parsed = parse_json(raw)

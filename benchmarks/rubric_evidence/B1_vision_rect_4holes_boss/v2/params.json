@@ -1,0 +1,12 @@
+{
+  "base_length": 100.0,
+  "base_width": 80.0,
+  "base_thickness": 10.0,
+  "corner_radius": 12.0,
+  "hole_diameter": 8.0,
+  "hole_edge_offset": 14.0,
+  "boss_diameter": 32.0,
+  "boss_height": 5.0,
+  "step_diameter": 22.0,
+  "step_depth": 1.5
+}

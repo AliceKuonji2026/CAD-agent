@@ -1,11 +1,11 @@
 {
-  "session_id": "s_20261231_104109_8097a5",
-  "started_at": "2026-12-31T10:41:09",
+  "session_id": "s_20261231_111443_67855f",
+  "started_at": "2026-12-31T11:14:43",
   "state": {
     "slots": {
       "part_type": {
         "name": "part_type",
-        "value": "shaft_bushing_assembly",
+        "value": "stepped_shaft_flange_bushing_assembly",
         "unit": null,
         "source": "user",
         "status": "confirmed",
@@ -15,7 +15,7 @@
         "name": "device_size",
         "value": null,
         "unit": "mm",
-        "source": "agent",
+        "source": "user",
         "status": "missing",
         "note": null
       },
@@ -23,16 +23,16 @@
         "name": "orientation",
         "value": null,
         "unit": null,
-        "source": "agent",
+        "source": "user",
         "status": "missing",
         "note": null
       },
       "support_angle": {
         "name": "support_angle",
-        "value": null,
+        "value": 65.0,
         "unit": "deg",
         "source": "agent",
-        "status": "missing",
+        "status": "suggested",
         "note": null
       },
       "charging": {
@@ -45,52 +45,9 @@
       },
       "structure": {
         "name": "structure",
-        "value": "two-part assembly (shaft + bushing, coaxial)",
+        "value": "assembly",
         "unit": null,
         "source": "user",
-        "status": "confirmed",
-        "note": null
-      },
-      "workspace_files": {
-        "name": "workspace_files",
-        "value": [
-          "shaft.py",
-          "bushing.py",
-          "product.py"
-        ],
-        "unit": null,
-        "source": "user",
-        "status": "confirmed",
-        "note": null
-      },
-      "params": {
-        "name": "params",
-        "value": {
-          "shaft_d": 20.0,
-          "clearance": 0.4,
-          "bushing_len": 36.0,
-          "bushing_wall": 8.0,
-          "axial_gap": 0.5
-        },
-        "unit": "mm",
-        "source": "user",
-        "status": "confirmed",
-        "note": null
-      },
-      "derived": {
-        "name": "derived",
-        "value": {
-          "bushing_id": "shaft_d + clearance = 20.4",
-          "bushing_od": "bushing_id + 2*bushing_wall = 36.4",
-          "shaft_journal_d": "shaft_d = 20.0",
-          "shaft_shoulder_d": "shaft_d + 10 = 30.0",
-          "shaft_shoulder_len": 12.0,
-          "shaft_total_len": "bushing_len + 20 = 56.0",
-          "flange_od": "bushing_od + 12 = 48.4",
-          "flange_thickness": 6.0
-        },
-        "unit": "mm",
-        "source": "agent",
         "status": "confirmed",
         "note": null
       }
@@ -100,15 +57,20 @@
     "ready_to_plan": true
   },
   "plan": {
-    "part": "shaft_bushing_assembly",
-    "summary": "阶梯轴（轴肩 Ø30×12 + 轴颈 Ø20×56）与法兰轴套（内孔 Ø20.4 = shaft_d+clearance，套筒外径 Ø36.4 = 内径+2×壁厚，法兰 Ø48.4×6）同轴装配：轴套下端面与轴肩端面轴向对齐并留 0.5mm 间隙，公共轴线沿 +Z，改 shaft_d 后同轴无干涉。",
+    "part": "stepped_shaft_flange_bushing_assembly",
+    "summary": "台阶轴（轴颈φ20×60 + 轴肩φ28×18 + 尾端φ16×20，端部倒角）与法兰轴套（内孔φ20.4、套筒外径φ36.4×59.5、法兰φ60.4×8）同轴套装组成的两件装配体，配合尺寸联动推导、零干涉。",
     "params": {
       "shaft_d": 28.0,
       "clearance": 0.4,
-      "bushing_len": 36.0,
       "bushing_wall": 8.0,
-      "axial_gap": 0.5,
-      "shoulder_len": 12.0
+      "flange_margin": 12.0,
+      "flange_t": 8.0,
+      "journal_len": 60.0,
+      "shoulder_d": 28.0,
+      "shoulder_len": 18.0,
+      "tail_d": 16.0,
+      "tail_len": 20.0,
+      "axial_gap": 0.5
     },
     "features": [
       {
@@ -116,7 +78,7 @@
         "op": "sca_notebook",
         "args": {
           "entry": "product.py",
-          "workspace": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\workspace"
+          "workspace": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\workspace"
         },
         "target": null,
         "inputs": [],
@@ -140,13 +102,6 @@
         "unit": null
       },
       {
-        "id": "part_count",
-        "kind": "geometry",
-        "expected": 2,
-        "tol": null,
-        "unit": null
-      },
-      {
         "id": "interference_free",
         "kind": "geometry",
         "expected": true,
@@ -154,7 +109,14 @@
         "unit": null
       },
       {
-        "id": "part_xy_dist:shaft:bushing",
+        "id": "part_count",
+        "kind": "geometry",
+        "expected": 2,
+        "tol": null,
+        "unit": null
+      },
+      {
+        "id": "part_xy_dist:stepped_shaft:flange_bushing",
         "kind": "geometry",
         "expected": 0.0,
         "tol": null,
@@ -162,26 +124,22 @@
       }
     ],
     "assumptions": [
-      "公共回转轴线沿 +Z，轴肩底面位于 z=0，轴肩端面（配合基准面）位于 z=shoulder_len=12mm",
-      "轴套内径 = shaft_d + clearance，外径 = 内径 + 2*bushing_wall，均为参数化派生（非硬编码）",
-      "轴套沿 +Z 平移 shoulder_len + axial_gap(=0.5mm)，使其下端面与轴肩端面轴向贴合且保持 0.5mm 装配间隙",
-      "轴颈长度取 bushing_len + 20mm，保证轴套外套后轴端外露 20mm",
-      "法兰轴套含端部法兰（法兰外径 = 轴套外径 + 12mm，厚度 6mm），法兰位于贴靠轴肩的一端",
-      "轴肩直径取 shaft_d + 10mm（step 参数），使轴肩明显大于轴颈",
-      "内孔采用两端超出 2mm 的通孔刀具切除，避免共面相切",
-      "未做倒角/圆角（工作区禁止导入 cad_helpers，保持几何稳健）"
+      "轴粗 shaft_d=20mm 为主配合尺寸，轴套内孔 = shaft_d + clearance(0.4mm)，外径 = 内孔 + 2×壁厚8mm，法兰外径 = 外径 + 2×12mm，全部联动推导",
+      "台阶轴为三段：轴颈 φ20×60（装入轴套）、轴肩 φ28×18（轴向定位台阶）、尾端 φ16×20，两端 8% 半径倒角",
+      "法兰位于装配底端 z∈[-8,0]，套筒 z∈[0,59.5]，轴肩与套筒端面留 0.5mm 轴向间隙（journal_len - axial_gap）",
+      "已验证 shaft_d 放大至 28mm 时轴套自动随动且零干涉、零悬浮"
     ]
   },
   "version": 2,
   "repair_count": 0,
   "artifacts": {
-    "step": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\model.step",
-    "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\model.stl",
-    "model_py": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\model.py",
-    "params_json": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\params.json",
-    "viewport_before": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v1\\viewport.png",
-    "viewport_after": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\viewport.png",
-    "log_dir": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2"
+    "step": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2\\model.step",
+    "stl": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2\\model.stl",
+    "model_py": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2\\model.py",
+    "params_json": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2\\params.json",
+    "viewport_before": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v1\\viewport.png",
+    "viewport_after": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2\\viewport.png",
+    "log_dir": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2"
   },
   "last_validation": {
     "passed": true,
@@ -201,7 +159,7 @@
         "kind": "process",
         "ok": true,
         "expected": "non-empty STEP",
-        "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\model.step",
+        "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2\\model.step",
         "tol": null,
         "unit": null,
         "message": ""
@@ -211,7 +169,7 @@
         "kind": "process",
         "ok": true,
         "expected": "non-empty STL",
-        "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_104109_8097a5\\v2\\model.stl",
+        "actual": "C:\\Users\\A\\Desktop\\cad-agent-project3\\runs\\s_20261231_111443_67855f\\v2\\model.stl",
         "tol": null,
         "unit": null,
         "message": ""
@@ -237,16 +195,6 @@
         "message": ""
       },
       {
-        "id": "part_count",
-        "kind": "geometry",
-        "ok": true,
-        "expected": 2,
-        "actual": 2,
-        "tol": null,
-        "unit": null,
-        "message": ""
-      },
-      {
         "id": "interference_free",
         "kind": "geometry",
         "ok": true,
@@ -257,11 +205,21 @@
         "message": ""
       },
       {
-        "id": "part_xy_dist:shaft:bushing",
+        "id": "part_count",
+        "kind": "geometry",
+        "ok": true,
+        "expected": 2,
+        "actual": 2,
+        "tol": null,
+        "unit": null,
+        "message": ""
+      },
+      {
+        "id": "part_xy_dist:stepped_shaft:flange_bushing",
         "kind": "geometry",
         "ok": true,
         "expected": 0.0,
-        "actual": 0.025000000000000355,
+        "actual": 0.023999999999997357,
         "tol": null,
         "unit": null,
         "message": ""
@@ -269,7 +227,7 @@
     ],
     "failures": [],
     "suggested_fix": null,
-    "runtime_ms": 20513
+    "runtime_ms": 15631
   },
   "uses_builder": false,
   "raw_checks": [
@@ -288,13 +246,6 @@
       "unit": null
     },
     {
-      "id": "part_count",
-      "kind": "geometry",
-      "expected": 2,
-      "tol": null,
-      "unit": null
-    },
-    {
       "id": "interference_free",
       "kind": "geometry",
       "expected": true,
@@ -302,9 +253,23 @@
       "unit": null
     },
     {
-      "id": "part_xy_dist:shaft:bushing",
+      "id": "part_count",
+      "kind": "geometry",
+      "expected": 2,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_xy_dist:stepped_shaft:flange_bushing",
       "kind": "geometry",
       "expected": 0.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_z",
+      "kind": "geometry",
+      "expected": 106.0,
       "tol": null,
       "unit": null
     }

@@ -1,0 +1,22 @@
+{
+  "schema": "cadagent-chat-v1",
+  "id": "s_20261231_111629_564890",
+  "updated_at": 1798687055388,
+  "part": "flange_plate",
+  "version": 2,
+  "llm_model": "deepseek-v4-flash",
+  "messages": [
+    {
+      "role": "user",
+      "text": "照着这张图帮我做个宽 10 厘米、厚 1 厘米左右的金属安装件",
+      "error": false,
+      "time": 1798686990917
+    },
+    {
+      "role": "agent",
+      "text": "模型已生成并通过校验（v2）。；修复 1 次后通过",
+      "error": false,
+      "time": 1798687055388
+    }
+  ]
+}

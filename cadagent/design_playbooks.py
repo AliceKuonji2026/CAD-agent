@@ -75,6 +75,17 @@ _PLAYBOOKS: list[tuple[str, re.Pattern[str], str]] = [
 - **静态解耦**：齿轮实体 `.py` 仅做轮体+轴孔+键槽，不依赖 `drive_angle`，全部旋转由 `product.py` `Placement` 驱动。""",
     ),
     (
+        "mating_fit",
+        re.compile(r"(轴.*套|轴套|轴承座|套在一起|带盖|盒.*盖|插销|活塞|配合)", re.I),
+        """### 装配配合与关联约束联动蓝图（零穿模随动改参）
+- **文件拆分**：按物理配合零件拆为独立 Marimo `.py` 文件（例如阶梯轴与法兰轴套拆为 `shaft.py`、`bushing.py`、`product.py`；带盖盒拆为 `box_body.py`、`lid.py`、`product.py`）。
+- **唯一主配合参数驱动（禁止写死独立配合孔径！）**：
+  - 总装 `product.py` 暴露主配合尺寸（如 `shaft_d` / `pin_d` / `box_w`）与配合间隙 `clearance`（默认 `0.4` mm，每侧单边间隙 `0.2` mm）及壁厚参数（如 `bushing_wall = 8.0`）。
+  - 被配合件的内径必须由 `inner_d = shaft_d + clearance` 推导，外径由 `outer_d = inner_d + 2.0 * bushing_wall` 推导，法兰外径按 `outer_d + flange_margin` 随动，并通过 `scad.use(...)` 传入子零件。
+  - 轴向定位保留明确贴合基准与小间隙（例如阶梯轴轴肩端面与轴套端面留 `0.5 mm` 轴向间隙），保证修改 `shaft_d` 后仍同轴、无悬浮、零干涉。
+- **验收**：提交前用 `run_notebook` 检查静态与改大主配合尺寸（如 `shaft_d + 8`）时均零干涉。""",
+    ),
+    (
         "general_assembly",
         re.compile(r"(装配|机构|传[动输]|导轨|夹具|阀门|减速|泵|电机|发动机|涡轮|无人机|悬架|assembly|mechanism)", re.I),
         """### 通用多部件装配工程蓝图

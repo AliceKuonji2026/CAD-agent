@@ -1,0 +1,7 @@
+{
+  "outer_diameter": 100.0,
+  "plate_thickness": 10.0,
+  "hole_diameter": 18.0,
+  "hole_spacing": 45.0,
+  "edge_fillet": 1.0
+}

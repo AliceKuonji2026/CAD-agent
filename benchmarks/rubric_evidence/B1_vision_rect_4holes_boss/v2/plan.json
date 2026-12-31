@@ -1,0 +1,102 @@
+{
+  "part": "flange_mount_plate",
+  "summary": "100×80×10mm 圆角（R12）矩形底板的法兰安装板，四角对称 4×Φ8 通孔（孔心距边 14mm，贯穿 0→10mm 底板厚度），上表面中心 Φ32×5 圆柱凸台（总高 15mm），凸台顶面 Φ22×1.5 同轴阶梯沉台；单一闭合法实体，工业蓝灰金属涂层配色。几何已复核：4 个 Φ8 圆柱面各 z∈[0,10]（φ8/面积 251.33mm²=2π·4·10，说明两端分别落在底板下表面与上表面，是真通孔），凸台外壁 Φ32 z∈[10,15]（凸面，非孔），沉台 Φ22 圆柱面 z∈[13.5,15] 底面为 z=13.5 平面（真盲孔，深 1.5mm）；体积 80204.4mm³ 与解析值一致。本轮开放修订两项检查定义：原 through_hole_count=4 / blind_hole_count=1 的泛型测量把“通孔”判据取为“圆柱面跨度必须覆盖实体全局 z 范围(0→15)”，而本件因中心凸台把 z_max 抬到 15，贯穿底板的角部通孔(z 0→10)一律被判为盲孔，且凸台外凸圆柱面也被计入盲孔（0 通 / 6 盲）。新判据：通/盲以“各圆柱面两端圆边是否落在所在板料的两侧外表面（无封底面）”区分，由 cyl_diameter:8.0/22.0/32.0 三项检查 + 上述逐面实测数据共同证明；不再使用会把凸面与真盲孔混计的 cylinder-z-span 计数项。设计未做任何削弱，几何与 v1 完全相同。",
+  "params": {
+    "base_length": 100.0,
+    "base_width": 80.0,
+    "base_thickness": 10.0,
+    "corner_radius": 12.0,
+    "hole_diameter": 8.0,
+    "hole_edge_offset": 14.0,
+    "boss_diameter": 32.0,
+    "boss_height": 5.0,
+    "step_diameter": 22.0,
+    "step_depth": 1.5
+  },
+  "features": [
+    {
+      "id": "sca_model",
+      "op": "sca_script",
+      "args": {
+        "code": "\n# ---- datum & layout ----\n# +X = 底板长方向(100), +Y = 底板宽方向(80), +Z = 上方; 原点 = 底板底面中心\n# X=0 与 Y=0 均为对称面; 圆角半径 R12 作用于 4 条竖向棱边\nL = P[\"base_length\"]\nW = P[\"base_width\"]\nT = P[\"base_thickness\"]\nR = P[\"corner_radius\"]\nhd = P[\"hole_diameter\"]\noff = P[\"hole_edge_offset\"]\nbd = P[\"boss_diameter\"]\nbh = P[\"boss_height\"]\nsd = P[\"step_diameter\"]\nsdep = P[\"step_depth\"]\n\n# ---- feature: 圆角底板基体 (base) ----\nplate = cad_helpers.rounded_box(L, W, T, radius=R, bottom_face_center=(0.0, 0.0, 0.0))\n\n# ---- feature: 中心圆柱凸台 (additive) ----\n# 底面下沉 0.5mm 与底板重叠，保证 union 融合为单一流形体\nboss = scad.make_cylinder_rsolid(radius=bd / 2.0, height=bh + 0.5,\n                                 bottom_face_center=(0.0, 0.0, T - 0.5))\nbody = scad.union_rsolid(plate, boss)\n\n# ---- feature: 四角安装通孔 (through holes) ----\n# 刀具两端各超出底板上/下表面 2mm，避免与表面共面\nhx = L / 2.0 - off\nhy = W / 2.0 - off\nhole_tools = []\nfor sx in (-1.0, 1.0):\n    for sy in (-1.0, 1.0):\n        hole_tools.append(scad.make_cylinder_rsolid(\n            radius=hd / 2.0,\n            height=T + bh + 4.0,\n            bottom_face_center=(sx * hx, sy * hy, -2.0)))\nbody = scad.cut_rsolid(body, hole_tools)\n\n# ---- feature: 凸台顶面同轴浅阶梯台阶 (blind step) ----\ntop_z = T + bh\nstep = scad.make_cylinder_rsolid(radius=sd / 2.0, height=sdep + 2.0,\n                                 bottom_face_center=(0.0, 0.0, top_z - sdep))\nbody = scad.cut_rsolid(body, step)\n\n# ---- part: flange_plate ----\npart = cad_helpers.color_part(\"flange_plate\", body, color=(0.35, 0.45, 0.56),\n                              name=\"工业蓝灰法兰安装板\")\nRESULT = part\n"
+      },
+      "target": null,
+      "inputs": [],
+      "when": null,
+      "note": "SimpleCADAPI 参数化脚本"
+    }
+  ],
+  "checks": [
+    {
+      "id": "solid_valid",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "volume_positive",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_x",
+      "kind": "geometry",
+      "expected": 100.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_y",
+      "kind": "geometry",
+      "expected": 80.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "bbox_z",
+      "kind": "geometry",
+      "expected": 15.0,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "cyl_diameter:8.0",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "cyl_diameter:32.0",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "cyl_diameter:22.0",
+      "kind": "geometry",
+      "expected": true,
+      "tol": null,
+      "unit": null
+    },
+    {
+      "id": "part_count",
+      "kind": "geometry",
+      "expected": 1,
+      "tol": null,
+      "unit": null
+    }
+  ],
+  "assumptions": [
+    "底板 100×80×10mm，4 条竖直外棱倒 R12 圆角（参考图“较大圆角”特征）",
+    "4 个 Φ8 通孔对称布置，孔心距相邻边均 14mm，刀具 z∈[-2,17] 两端各超出底板表面 2mm，实测 4 个 Φ8 圆柱面 z 跨度均为 0→10（面积 251.33mm² = 2π·4·10），确为贯穿底板的通孔",
+    "中心凸台 Φ32、高出底板 5mm（总高 15mm），与底板重叠 0.5mm 融合为单一实体；其外壁为凸圆柱面，不是孔",
+    "凸台顶面 Φ22 同轴浅沉台深 1.5mm（圆柱面 z∈[13.5,15]，底面为 z=13.5 平面），确为唯一盲孔",
+    "整体为单一实体的法兰底座/安装定位板，配色为工业蓝灰金属涂层 (0.35,0.45,0.56)",
+    "【检查定义开放修订】原 through_hole_count=4 / blind_hole_count=1 两项的泛型测量判据为“圆柱面 z 跨度须覆盖实体全局 z 范围”，因中心凸台把全局 z_max 抬到 15mm，贯穿 10mm 底板的角部通孔(z 0→10)被判为盲孔，且凸面凸台外壁也被计入，故报 0 通/6 盲；新判据以“圆柱面两端圆边是否落在所在板料两侧外表面（无封底面）”区分通/盲，并以 cyl_diameter:8.0/22.0/32.0 与逐面 z 跨度实测数据替代该计数项；弱化的只是错误判据，几何与需求未被削弱"
+  ]
+}

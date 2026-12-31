@@ -136,19 +136,14 @@ def run_e1() -> dict[str, Any]:
 
 
 def run_e2() -> dict[str, Any]:
-    """E2: Coupled coaxial shaft + flanged bushing assembly (10-point complexity tier)."""
+    """E2: Pure everyday natural-language coupled shaft + flanged bushing assembly (10-point tier)."""
     settings = load_settings()
     llm = build_llm(settings)
     session = StudioSession(settings=settings, llm=llm)
-    print(f"=== E2 session={session.session_id} ===", flush=True)
+    print(f"=== E2 (pure NL) session={session.session_id} ===", flush=True)
 
     t0 = time.perf_counter()
-    prompt = (
-        "做一个阶梯轴与法兰轴套同轴配合的双零件装配体（使用 Marimo 工作区拆为 shaft.py、bushing.py、product.py），"
-        "必须暴露参数 shaft_d=20.0、clearance=0.4、bushing_len=36.0、bushing_wall=8.0。"
-        "轴套内径必须严格由 shaft_d + clearance 计算，轴套外径由内径 + 2*bushing_wall 计算，"
-        "阶梯轴轴肩端面与轴套端面轴向贴合并保持 0.5mm 装配间隙，确保改 shaft_d 后仍同轴、无干涉。"
-    )
+    prompt = "做一根带台阶的轴和配套的法兰轴套，套在一起，轴粗 20 毫米"
     r1 = session.handle(prompt)
     print(f"[E2-T1] status={r1.status.value} v={session.version} msg={r1.message[:180]}", flush=True)
     v1_num = session.version
@@ -156,17 +151,20 @@ def run_e2() -> dict[str, Any]:
 
     v2_info = {}
     r2_status = "skipped"
-    if r1.status == AgentStatus.MODEL_READY and session.plan and "shaft_d" in session.plan.params:
+    edit_prompt = "把轴加粗到 28 毫米"
+    if r1.status == AgentStatus.MODEL_READY:
         tok_before = dict(session.token_usage)
-        r2 = session.apply_params({"shaft_d": 28.0}, note="将主轴径 shaft_d 改为 28.0 mm")
+        r2 = session.handle(edit_prompt)
         r2_status = r2.status.value
         v2_info = _compact_version(session, session.version)
         v2_info["tokens_used_for_edit"] = session.token_usage["total_tokens"] - tok_before["total_tokens"]
         print(f"[E2-T2] status={r2_status} v={session.version} edit_tokens={v2_info['tokens_used_for_edit']}", flush=True)
 
     res = {
-        "case": "E2_coupled_shaft_bushing",
+        "case": "E2_coupled_shaft_bushing_nl",
         "session_id": session.session_id,
+        "prompt": prompt,
+        "edit_prompt": edit_prompt,
         "elapsed_s": round(time.perf_counter() - t0, 1),
         "t1_status": r1.status.value,
         "t2_status": r2_status,
@@ -229,9 +227,9 @@ def run_e3() -> dict[str, Any]:
 
 
 def run_b1() -> dict[str, Any]:
-    """B1: Bonus multimodal image+text modeling (same text prompt, swapped reference image)."""
+    """B1: Bonus multimodal image+text modeling (same pure everyday NL prompt, swapped image)."""
     img_a, img_b = _make_vision_inputs(PROJECT_ROOT / "benchmarks" / "vision_inputs")
-    prompt = "请严格按照参考图中的外形轮廓与孔位/凸台特征，做一个最大边长或外径 100mm、基础板厚 10mm 的金属安装件"
+    prompt = "照着这张图帮我做个宽 10 厘米、厚 1 厘米左右的金属安装件"
     settings = load_settings()
     print(f"=== B1 vision_provider={settings.for_task('vision').provider} model={settings.for_task('vision').model} ===", flush=True)
 

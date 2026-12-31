@@ -3331,6 +3331,12 @@ def test_parametric_source_zip_export_and_cross_machine_workspace_relocation(tmp
     )
     assert Path(relocated).resolve() == local_ws.resolve()
 
+    # Verify colloquial Chinese parameter edit aliases map cleanly to zero-token patches.
+    from cadagent.orchestrator import parse_modification
+
+    assert parse_modification("把轴加粗到 28 毫米", "shaft_bushing", {"shaft_d": 20.0, "clearance": 0.4}) == {"shaft_d": 28.0}
+    assert parse_modification("配合间隙改成 0.6", "shaft_bushing", {"shaft_d": 20.0, "clearance": 0.4}) == {"clearance": 0.6}
+
 
 
 

@@ -346,6 +346,7 @@ def _session_snapshot(
         }
         if metrics
         else None,
+        "input_images": _list_session_input_images(session.session_dir, session.session_id),
         "error_log": session.last_error_log,
         "model_py": model_py,
         "trace": session.trace_events[-50:],
@@ -582,9 +583,90 @@ def list_history_runs(limit: int = 100) -> dict[str, Any]:
     return {"runs": parsed[:clamped]}
 
 
+_SAFE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _resolve_input_image_file(inputs_dir: Path, raw_file: str, sha8: str = "") -> Path | None:
+    if not inputs_dir.is_dir():
+        return None
+    name = Path(raw_file).name if raw_file else ""
+    if name:
+        cand = inputs_dir / name
+        if cand.is_file() and cand.suffix.lower() in _SAFE_IMAGE_EXTS:
+            return cand
+    if sha8:
+        for cand in sorted(inputs_dir.iterdir()):
+            if cand.is_file() and cand.suffix.lower() in _SAFE_IMAGE_EXTS and sha8 in cand.name:
+                return cand
+    return None
+
+
+def _list_session_input_images(run_dir: Path, run_id: str) -> list[dict[str, str]]:
+    inputs_dir = run_dir / "inputs"
+    if not inputs_dir.is_dir() or not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", run_id):
+        return []
+    out: list[dict[str, str]] = []
+    for f in sorted(inputs_dir.iterdir()):
+        if f.is_file() and f.suffix.lower() in _SAFE_IMAGE_EXTS:
+            out.append({"name": f.name, "file": f.name, "url": f"/api/history/runs/{run_id}/inputs/{f.name}"})
+    return out
+
+
+def _extract_turn_images(run_dir: Path) -> list[list[dict[str, str]]]:
+    """Extract per-user-turn reference images from conversation.jsonl with validated input URLs."""
+    conv_file = run_dir / "conversation.jsonl"
+    inputs_dir = run_dir / "inputs"
+    if not conv_file.is_file() or not inputs_dir.is_dir():
+        return []
+    turns: list[list[dict[str, str]]] = []
+    try:
+        lines = conv_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        ev = rec.get("event")
+        payload = rec.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if ev == "user":
+            turns.append([])
+        elif ev == "user_images" and isinstance(payload.get("images"), list):
+            if not turns:
+                turns.append([])
+            refs: list[dict[str, str]] = []
+            for item in payload["images"]:
+                if not isinstance(item, dict):
+                    continue
+                raw_path = str(item.get("path") or "")
+                sha8 = str(item.get("sha256") or "")
+                resolved = _resolve_input_image_file(inputs_dir, raw_path, sha8)
+                if resolved is None:
+                    continue
+                refs.append(
+                    {
+                        "name": str(item.get("name") or resolved.name),
+                        "file": resolved.name,
+                        "url": f"/api/history/runs/{run_dir.name}/inputs/{resolved.name}",
+                    }
+                )
+            if refs:
+                turns[-1] = refs
+    return turns
+
+
 def _parse_run_history(run_dir: Path) -> dict[str, Any] | None:
     chat_file = run_dir / "chat.json"
     conv_file = run_dir / "conversation.jsonl"
+    inputs_dir = run_dir / "inputs"
     messages: list[dict[str, Any]] = []
     chat_meta: dict[str, Any] = {}
     if chat_file.is_file():
@@ -592,7 +674,7 @@ def _parse_run_history(run_dir: Path) -> dict[str, Any] | None:
             loaded = json.loads(chat_file.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and isinstance(loaded.get("messages"), list):
                 chat_meta = loaded
-                messages = [m for m in loaded["messages"] if isinstance(m, dict) and isinstance(m.get("text"), str)]
+                messages = [dict(m) for m in loaded["messages"] if isinstance(m, dict) and isinstance(m.get("text"), str)]
         except (OSError, ValueError):
             messages = []
     if not messages:
@@ -620,6 +702,31 @@ def _parse_run_history(run_dir: Path) -> dict[str, Any] | None:
             try:
                 epoch_ms = int(datetime.fromisoformat(ts_raw).timestamp() * 1000)
             except ValueError:
+                continue
+            if event == "user_images" and isinstance(payload.get("images"), list):
+                refs: list[dict[str, str]] = []
+                for item in payload["images"]:
+                    if not isinstance(item, dict):
+                        continue
+                    resolved = _resolve_input_image_file(
+                        inputs_dir,
+                        str(item.get("path") or ""),
+                        str(item.get("sha256") or ""),
+                    )
+                    if resolved is None:
+                        continue
+                    refs.append(
+                        {
+                            "name": str(item.get("name") or resolved.name),
+                            "file": resolved.name,
+                            "url": f"/api/history/runs/{run_dir.name}/inputs/{resolved.name}",
+                        }
+                    )
+                if refs:
+                    for msg in reversed(messages):
+                        if msg.get("role") == "user":
+                            msg["images"] = refs
+                            break
                 continue
             if event == "modify" and isinstance(payload.get("patch"), dict):
                 changes = [
@@ -659,8 +766,40 @@ def _parse_run_history(run_dir: Path) -> dict[str, Any] | None:
             if messages and messages[-1]["role"] == event and messages[-1]["text"] == text:
                 continue
             messages.append({"role": event, "text": text, "error": bool(error), "time": epoch_ms})
+    else:
+        # Enrich existing chat.json user messages with validated URLs and backfill older runs from conversation.jsonl.
+        turn_imgs = _extract_turn_images(run_dir)
+        user_idx = 0
+        for msg in messages:
+            if msg.get("role") != "user":
+                continue
+            raw_imgs = msg.get("images")
+            if isinstance(raw_imgs, list) and raw_imgs:
+                enriched: list[dict[str, str]] = []
+                for item in raw_imgs:
+                    if not isinstance(item, dict):
+                        continue
+                    fname = str(item.get("file") or Path(str(item.get("path") or "")).name)
+                    resolved = _resolve_input_image_file(inputs_dir, fname)
+                    if resolved is None:
+                        continue
+                    enriched.append(
+                        {
+                            "name": str(item.get("name") or resolved.name),
+                            "file": resolved.name,
+                            "url": f"/api/history/runs/{run_dir.name}/inputs/{resolved.name}",
+                        }
+                    )
+                if enriched:
+                    msg["images"] = enriched
+                else:
+                    msg.pop("images", None)
+            elif user_idx < len(turn_imgs) and turn_imgs[user_idx]:
+                msg["images"] = turn_imgs[user_idx]
+            user_idx += 1
     if not messages:
         return None
+    has_images = any(isinstance(m.get("images"), list) and bool(m["images"]) for m in messages)
     ver_dirs = sorted(
         (p for p in run_dir.glob("v*") if p.is_dir() and re.fullmatch(r"v\d+", p.name)),
         key=lambda p: int(p.name[1:]),
@@ -706,8 +845,34 @@ def _parse_run_history(run_dir: Path) -> dict[str, Any] | None:
         "part": part,
         "summary": summary,
         "llm_model": llm_model,
+        "has_images": has_images,
         "thumbnail_url": f"/api/history/runs/{run_dir.name}/thumbnail" if has_thumb else "",
     }
+
+
+@app.get("/api/history/runs/{run_id}/inputs/{filename}")
+def get_history_run_input_image(run_id: str, filename: str) -> FileResponse:
+    if not re.fullmatch(r"s_\d{8}_\d{6}_[0-9a-f]{6}", run_id):
+        raise HTTPException(status_code=400, detail="invalid run id")
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="invalid filename")
+    if Path(filename).suffix.lower() not in _SAFE_IMAGE_EXTS:
+        raise HTTPException(status_code=400, detail="unsupported image type")
+    inputs_dir = (ACTIVE_SETTINGS.runs_dir / run_id / "inputs").resolve()
+    target = (inputs_dir / filename).resolve()
+    try:
+        target.relative_to(inputs_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="forbidden path") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="input image not found")
+    media_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    return FileResponse(target, media_type=media_map.get(target.suffix.lower(), "image/png"))
 
 
 def _find_run_thumbnail(run_dir: Path) -> Path | None:
@@ -976,12 +1141,13 @@ def get_live_preview_file(session_id: str, filepath: str) -> FileResponse:
     )
 
 
-def _save_chat_images(session_dir: Path, images: list[ChatImagePayload]) -> list[Path]:
+def _save_chat_images(session_dir: Path, images: list[ChatImagePayload]) -> list[tuple[Path, str]]:
     if not images:
         return []
     inputs_dir = session_dir / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
-    saved: list[Path] = []
+    existing = sum(1 for p in inputs_dir.iterdir() if p.is_file() and p.suffix.lower() in _SAFE_IMAGE_EXTS)
+    saved: list[tuple[Path, str]] = []
     for idx, item in enumerate(images[:4], start=1):
         m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$", item.data_url.strip(), re.I)
         if not m:
@@ -995,9 +1161,10 @@ def _save_chat_images(session_dir: Path, images: list[ChatImagePayload]) -> list
         if not raw or len(raw) > 5 * 1024 * 1024:
             raise HTTPException(status_code=400, detail=f"参考图 {item.name} 大小需在 5MB 以内。")
         sha8 = hashlib.sha256(raw).hexdigest()[:8]
-        target = inputs_dir / f"upload_{idx}_{sha8}{ext}"
-        target.write_bytes(raw)
-        saved.append(target)
+        target = inputs_dir / f"img_{existing + idx}_{sha8}{ext}"
+        if not target.exists():
+            target.write_bytes(raw)
+        saved.append((target, str(item.name or target.name)))
     return saved
 
 

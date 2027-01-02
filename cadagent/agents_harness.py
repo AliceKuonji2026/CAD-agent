@@ -122,7 +122,8 @@ def run_openai_agents_harness(
     last_good_notebook: list[tuple[str, str, int]] = []
     last_written_files: dict[str, str] = {}
     entry_families: dict[str, int] = {}
-    counters = {"step": 0, "probe": 0, "preview": 0}
+    checked_severe: dict[str, list[dict[str, Any]]] = {}
+    counters = {"step": 0, "probe": 0, "preview": 0, "interference_gate": 0}
 
     def _emit_trace(action: str, detail: str, ok: bool, latency_ms: int, **extra: Any) -> None:
         counters["step"] += 1
@@ -209,6 +210,7 @@ def run_openai_agents_harness(
         try:
             res = write_workspace_file(workspace_dir, path, content)
             last_written_files[path] = content
+            checked_severe.clear()
             if on_live_update:
                 on_live_update(
                     {
@@ -248,6 +250,10 @@ def run_openai_agents_harness(
         fam_count = count_part_families([str(pt.get("id") or "") for pt in (summary_nb.get("parts") or [])])
         if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
             entry_families[path] = fam_count
+            if not overrides:
+                checked_severe[path.strip()] = [
+                    p for p in (nb_res.get("interference_pairs") or []) if p.get("severe")
+                ]
             if not is_scratch_notebook_name(path):
                 last_good_notebook.append((path, nb_res["product_kind"], fam_count))
         if on_live_update:
@@ -313,24 +319,29 @@ def run_openai_agents_harness(
                 vrev = visual_review_fn(Path(prev_res["image_path"]), f"工作区预览 {path}")
             except Exception:
                 vrev = {"enabled": False, "ok": True}
+        severe_hits = [p for p in (prev_res.get("interference_pairs") or []) if p.get("severe")]
         if prev_res["returncode"] == 0:
             pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
             pfams = count_part_families([str(pt.get("id") or "") for pt in ((prev_res.get("summary") or {}).get("parts") or [])])
             entry_families[path] = pfams
+            if not overrides:
+                checked_severe[path.strip()] = severe_hits
             if not is_scratch_notebook_name(path):
                 last_good_notebook.append((path, pkind, pfams))
         if on_live_update:
             on_live_update(
                 {
                     "path": path,
-                    "status": "passed" if (ok and bool(vrev.get("ok", True))) else "failed",
+                    "status": "passed" if (ok and bool(vrev.get("ok", True)) and not severe_hits) else "failed",
                 }
             )
         vdetail = f" · 视觉:{'通过' if vrev.get('ok', True) else '不通过'}" if vrev.get("enabled") else ""
+        if severe_hits:
+            vdetail += f" · 严重干涉:{len(severe_hits)}对"
         _emit_trace(
             "render_preview",
             f"{path} rc={prev_res['returncode']} ({prev_res['duration_ms']}ms){vdetail}",
-            ok and bool(vrev.get("ok", True)),
+            ok and bool(vrev.get("ok", True)) and not severe_hits,
             int((time.perf_counter() - t0) * 1000),
             stderr=prev_res["stderr"][:400],
         )
@@ -342,7 +353,13 @@ def run_openai_agents_harness(
             "visual_review": vrev,
             "stderr": prev_res["stderr"],
         }
-        return json.dumps(payload, ensure_ascii=False, indent=2) + _drain_steering_suffix()
+        extra_warn = ""
+        if severe_hits:
+            extra_warn = (
+                "\n警告：检测到严重实体干涉（即使视觉审图通过也必须先修复，否则提交后硬校验必失败）："
+                + json.dumps(severe_hits, ensure_ascii=False)
+            )
+        return json.dumps(payload, ensure_ascii=False, indent=2) + extra_warn + _drain_steering_suffix()
 
     @function_tool
     def probe(code: str, params_json: str = "{}") -> str:
@@ -413,6 +430,53 @@ def run_openai_agents_harness(
                     f"较之前版本大幅删减了核心结构（至少应保留 {min_part_families} 类部件）。"
                     f"请修复主装配入口 `{main_target}` 而非删除零件！"
                 )
+        severe_hits = checked_severe.get(entry_clean)
+        if severe_hits is None:
+            nb_chk = run_workspace_notebook(
+                workspace_dir,
+                entry_clean,
+                overrides=_parse_json_dict(params_json),
+                cache=True,
+                timeout_s=min(int(timeout_s or 90), 90),
+                project_root=project_root,
+            )
+            if nb_chk["returncode"] != 0:
+                counters["interference_gate"] += 1
+                if counters["interference_gate"] <= 2:
+                    _emit_trace(
+                        "verify_gate",
+                        f"{entry_clean} 运行报错，拦截提交",
+                        False,
+                        int((time.perf_counter() - t0) * 1000),
+                    )
+                    return (
+                        f"拒绝提交：入口 `{entry_clean}` 运行报错：\n"
+                        f"{nb_chk['stderr'][:1200]}\n"
+                        "请修复后重新运行 run_notebook 再提交。"
+                    )
+            severe_hits = [
+                p for p in (nb_chk.get("interference_pairs") or []) if p.get("severe")
+            ]
+            checked_severe[entry_clean] = severe_hits
+        if severe_hits and counters["interference_gate"] < 2:
+            counters["interference_gate"] += 1
+            lines = [
+                f"{p.get('a', '')}({p.get('a_name', '')}) <-> {p.get('b', '')}({p.get('b_name', '')}) "
+                f"重叠 {float(p.get('volume_mm3') or 0.0):.1f}mm³({float(p.get('ratio') or 0.0) * 100.0:.1f}%)"
+                for p in severe_hits[:6]
+            ]
+            _emit_trace(
+                "verify_gate",
+                f"拦截严重干涉提交 ({len(severe_hits)} 对)",
+                False,
+                int((time.perf_counter() - t0) * 1000),
+            )
+            return (
+                "拒绝提交：检测到严重实体体积干涉，直接提交会导致最终校验失败：\n"
+                + "\n".join(f"- {line}" for line in lines)
+                + "\n请检查装配 Placement 定位基准（注意 demo_phase=0 时各关节附加偏移必须严格为 0，不能加非零初相角！）"
+                "或零件避让间隙，用 write_file 修复并运行 run_notebook 验证零严重干涉后再提交。"
+            )
         checks = _parse_json_list(checks_json) or [
             {"id": "solid_valid", "kind": "geometry", "expected": True},
             {"id": "volume_positive", "kind": "geometry", "expected": True},

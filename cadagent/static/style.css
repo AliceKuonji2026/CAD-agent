@@ -1152,6 +1152,11 @@ button.history-result[aria-pressed="true"] { border-color: var(--accent); backgr
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+.history-badge.vision {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--panel);
+}
 .history-badge.id {
   font-family: Menlo, Consolas, monospace;
 }

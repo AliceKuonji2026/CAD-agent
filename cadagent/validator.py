@@ -138,7 +138,27 @@ def _evaluate(spec: CheckSpec, inspection: Any, metrics: dict[str, Any]) -> Chec
     expected = spec.expected
     if isinstance(expected, bool):
         ok = bool(actual) == expected
-        message = "" if ok else f"{spec.id}: expected {expected}, actual {actual}"
+        if ok:
+            message = ""
+        elif spec.id == "interference_free":
+            diag = metrics.get("assembly_diagnostics") or {}
+            severe_pairs = [
+                p for p in (diag.get("interference_pairs") or []) if p.get("severe")
+            ]
+            if severe_pairs:
+                items = [
+                    f"{p.get('a', '')}({p.get('a_name', '')}) <-> {p.get('b', '')}({p.get('b_name', '')}) "
+                    f"重叠 {float(p.get('volume_mm3') or 0.0):.1f}mm³({float(p.get('ratio') or 0.0) * 100.0:.1f}%)"
+                    for p in severe_pairs[:4]
+                ]
+                message = (
+                    f"interference_free: 检测到严重实体干涉 [{'; '.join(items)}]，"
+                    "请调整配合定位坐标、初始相位角或切除避让间隙"
+                )
+            else:
+                message = f"{spec.id}: expected {expected}, actual {actual}"
+        else:
+            message = f"{spec.id}: expected {expected}, actual {actual}"
     else:
         exp = _num(expected)
         act = _num(actual)

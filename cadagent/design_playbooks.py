@@ -45,7 +45,9 @@ _PLAYBOOKS: list[tuple[str, re.Pattern[str], str]] = [
         """### 多轴工业机械臂工程装配蓝图
 - **7 个独立 Marimo 零件**：`arm_base.py`（带安装法兰孔）、`arm_turret.py`（回转腰座 J1）、`arm_upper.py`（双耳叉座大臂 J2）、`arm_forearm.py`（小臂 J3）、`arm_wrist_pitch.py`（腕部俯仰 J4/J5）、`arm_wrist_roll.py`（腕部旋转法兰 J6）、`arm_gripper.py`（双指平行夹爪）+ `product.py`。
 - **局部原点与正运动学链**：每个连杆零件在自身 `.py` 内以**输入关节中心为 `(0,0,0)`** 建模，关节叉耳轴向两侧留 `>= 1.0mm` 装配间隙防止摆动刮擦。
-- **双模式驱动参数**：在 `product.py` 暴露 `demo_phase = 0.0`（用正余弦平滑驱动 J1~J6 协调摆动演示）与 `j1_deg..j6_deg`、`gripper_open`，所有 `scad.use(...)` 放入独立静态 cell，末 cell 通过 `Placement` 矩阵级联组装。""",
+- **双模式驱动参数**：在 `product.py` 暴露 `demo_phase = 0.0`（用正余弦平滑驱动 J1~J6 协调摆动演示）与 `j1_deg..j6_deg`、`gripper_open`，所有 `scad.use(...)` 放入独立静态 cell，末 cell 通过 `Placement` 矩阵级联组装。
+- **零初相偏移铁律（严防静态错位穿模！）**：`demo_phase = 0.0` 时所有关节的演示附加角必须严格等于 `0.0`（只能用 `A * math.sin(math.radians(k * demo_phase))`，**严禁**写 `sin(radians(demo_phase + 55))` 或 `cos(radians(demo_phase))` 等在 `demo_phase=0` 处非零的相位偏移，否则默认姿态与零件建模基准角不一致必引发耳座/连杆穿模！）。
+- **跨关节推杆/液压缸两点铰接定位**：若带升降液压缸或辅助推杆，缸筒后端耳环必须锚定在腰座旋转系 `r0` 的固定耳轴孔中心 `P_rear`，前端指向大臂系 `r2` 的耳轴孔中心 `P_front`，以 `unit(P_front - P_rear)` 作为液压缸局部 `+X` 轴方向（切勿把后端耳环绑进大臂 `r2` 坐标系随大臂绕肩轴公转！）。""",
     ),
     (
         "phone_stand",

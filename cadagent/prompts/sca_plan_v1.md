@@ -176,7 +176,7 @@
   - **多轴工业机械臂（如六轴机械臂）**：
     - 拆分为 7 个独立 Marimo 零件笔记本：`arm_base.py`（四孔安装底座）、`arm_turret.py`（回转腰座 J1）、`arm_upper.py`（大臂 J2）、`arm_forearm.py`（小臂 J3）、`arm_wrist_pitch.py`（腕部俯仰 J4/J5）、`arm_wrist_roll.py`（腕部旋转法兰 J6）、`arm_gripper.py`（双指平行夹爪）与 `product.py` 总装；
     - 每个连杆零件须以**自身输入关节轴心为局部原点**建模；
-    - 在 `product.py` 中把所有静态 `scad.use(...)` 放在独立 `@app.cell`，并在独立 cell 暴露 `demo_phase`（0~360° 联动演示周期，内部用三角函数平滑驱动 `j1_deg..j6_deg` 摆动）以及各独立关节角 `j1_deg..j6_deg` 与 `gripper_open`，通过逐级刚体正运动学 `Placement` 组合精确铰接（零悬空、零错位）；
+    - 在 `product.py` 中把所有静态 `scad.use(...)` 放在独立 `@app.cell`，并在独立 cell 暴露 `demo_phase`（0~360° 联动演示周期，内部用三角函数平滑驱动 `j1_deg..j6_deg` 摆动；**注意 `demo_phase=0`、`drive_angle=0`、`crank_angle=0` 等运动参数在默认 `0.0` 时附加偏移必须严格为 `0.0`，严禁写 `sin(radians(demo_phase + phi))` 等非零初相偏移**）以及各独立关节角 `j1_deg..j6_deg` 与 `gripper_open`，通过逐级刚体正运动学 `Placement` 组合精确铰接（零悬空、零错位，提交前确保 `interference_pairs` 无 `severe: true` 项）；
     - **全行程避让规范**：对带转动/摆动关节的装配体（如机械臂、四连杆），须用 `run_notebook(..., overrides_json='{"demo_phase": 90}')` / `180` / `270` 检查全程关键姿态无碰撞干涉。
   - **四连杆机构**：机架固定，通过闭环三角公式 (`atan2` / 余弦定理) 算出连杆角与摇杆角后，用 `make_placement_rplacement(origin=..., x_axis=(cos(th), sin(th), 0), y_axis=(-sin(th), cos(th), 0))` 定位各连杆与销轴；固定铰销轴头部朝下置于机架底面下方、顶面止于中层杆顶面 `-0.1mm`，严禁固定销轴头部凸入上层连杆引发扫掠穿模。
   - **效率与工具规则**：`probe` 代码禁止 `import time` / `os` / `sys`；多文件装配先快速写入零件模块并尽早 `run_notebook` 验证，避免单轮超长思考导致长度截断。

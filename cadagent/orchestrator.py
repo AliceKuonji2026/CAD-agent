@@ -1805,6 +1805,8 @@ class AgentSession:
         execution = None
         compile_result = None
         run_dir: Path | None = None
+        best_hard_valid: dict[str, Any] | None = None
+        triggered_by_steer = False
 
         while True:
             self.set_stage("build")
@@ -1831,12 +1833,27 @@ class AgentSession:
             self.last_validation = report
             stdout_text = execution.stdout or ""
             stderr_text = execution.stderr or ""
-            self.last_error_log = "" if report.passed else stderr_text[-4000:]
+            if report.passed:
+                self.last_error_log = ""
+            else:
+                failure_summary = "; ".join(f.message for f in report.failures if f.message)
+                self.last_error_log = (
+                    stderr_text[-3500:]
+                    + (f"\n校验失败明细：{failure_summary}" if failure_summary else "")
+                ).strip()
             (run_dir / "stdout.log").write_text(stdout_text, encoding="utf-8")
             (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
             (run_dir / "validation.json").write_text(
                 report.model_dump_json(indent=2), encoding="utf-8"
             )
+            if report.passed:
+                best_hard_valid = {
+                    "version": self.version,
+                    "plan": plan.model_copy(deep=True),
+                    "report": report,
+                    "execution": execution,
+                    "run_dir": run_dir,
+                }
             self._log_event(
                 "validation",
                 {
@@ -1904,6 +1921,7 @@ class AgentSession:
             if report.passed and not skip_visual_review and not isinstance(self.llm, MockLLM):
                 late_notes = self.consume_steering()
                 if late_notes and self.repair_count < self.settings.max_repairs:
+                    triggered_by_steer = True
                     self._record_trace(
                         {
                             "step": len(self.trace_events) + 1,
@@ -1940,6 +1958,24 @@ class AgentSession:
                 self._validate_plan_payload(repair_data), fallback=plan
             )
             self.plan = plan
+
+        if not report.passed and best_hard_valid is not None and not triggered_by_steer:
+            self.version = best_hard_valid["version"]
+            plan = best_hard_valid["plan"]
+            self.plan = plan
+            report = best_hard_valid["report"]
+            self.last_validation = report
+            execution = best_hard_valid["execution"]
+            run_dir = best_hard_valid["run_dir"]
+            self.last_error_log = ""
+            self._record_trace(
+                {
+                    "step": len(self.trace_events) + 1,
+                    "action": "fallback_valid",
+                    "detail": f"视觉微调修复未通过硬校验，自动回退至已通过几何校验的 v{self.version}",
+                    "ok": True,
+                }
+            )
 
         artifacts = Artifacts(
             step=execution.artifacts.step if execution else None,

@@ -311,6 +311,8 @@ def run_sca_harness(
     last_written_files: dict[str, str] = {}
     last_good_notebook: list[tuple[str, str, int]] = []
     entry_families: dict[str, int] = {}
+    checked_severe: dict[str, list[dict[str, Any]]] = {}
+    interference_gate_count = 0
 
     def _deadline_note(cur_turn: int) -> str:
         if cur_turn >= MAX_HARNESS_STEPS - 2:
@@ -430,6 +432,7 @@ def run_sca_harness(
                 else:
                     res = write_workspace_file(workspace_dir, rel_path, content)
                     last_written_files[rel_path] = content
+                    checked_severe.clear()
                     if on_live_update:
                         on_live_update(
                             {
@@ -561,6 +564,10 @@ def run_sca_harness(
             fam_cnt = count_part_families([str(pt.get("id") or "") for pt in (summary_nb.get("parts") or [])])
             if ok and nb_res["product_kind"] in {"Assembly", "Part"}:
                 entry_families[rel_path] = fam_cnt
+                if not overrides:
+                    checked_severe[rel_path.strip()] = [
+                        p for p in (nb_res.get("interference_pairs") or []) if p.get("severe")
+                    ]
                 if not is_scratch_notebook_name(rel_path):
                     last_good_notebook.append((rel_path, nb_res["product_kind"], fam_cnt))
             if on_live_update:
@@ -661,27 +668,32 @@ def run_sca_harness(
                     vrev = visual_review_fn(Path(prev_res["image_path"]), f"工作区预览 {rel_path}")
                 except Exception:
                     vrev = {"enabled": False, "ok": True}
+            severe_hits = [p for p in (prev_res.get("interference_pairs") or []) if p.get("severe")]
             if prev_res["returncode"] == 0:
                 pkind = "Assembly" if (prev_res.get("summary") or {}).get("solid_count", 0) > 1 else "Part"
                 pfams = count_part_families([str(pt.get("id") or "") for pt in ((prev_res.get("summary") or {}).get("parts") or [])])
                 entry_families[rel_path] = pfams
+                if not overrides:
+                    checked_severe[rel_path.strip()] = severe_hits
                 if not is_scratch_notebook_name(rel_path):
                     last_good_notebook.append((rel_path, pkind, pfams))
             if on_live_update:
                 on_live_update(
                     {
                         "path": rel_path,
-                        "status": "passed" if (ok and bool(vrev.get("ok", True))) else "failed",
+                        "status": "passed" if (ok and bool(vrev.get("ok", True)) and not severe_hits) else "failed",
                     }
                 )
             if on_trace:
                 vdetail = f" · 视觉:{'通过' if vrev.get('ok', True) else '不通过'}" if vrev.get("enabled") else ""
+                if severe_hits:
+                    vdetail += f" · 严重干涉:{len(severe_hits)}对"
                 on_trace(
                     {
                         "step": step,
                         "action": "render_preview",
                         "detail": f"{rel_path} rc={prev_res['returncode']} ({prev_res['duration_ms']}ms){vdetail}",
-                        "ok": ok and bool(vrev.get("ok", True)),
+                        "ok": ok and bool(vrev.get("ok", True)) and not severe_hits,
                         "stderr": prev_res["stderr"][:400],
                         "latency_ms": int((time.perf_counter() - started) * 1000),
                         "model": meta.get("model", ""),
@@ -706,6 +718,11 @@ def run_sca_harness(
                 )
             elif vrev.get("enabled"):
                 hint += f"\n视觉审图通过：{vrev.get('summary', '')}"
+            if severe_hits:
+                hint += (
+                    "\n警告：检测到严重实体干涉（即使视觉审图通过也必须先修复，否则提交后硬校验必失败）："
+                    + json.dumps(severe_hits, ensure_ascii=False)
+                )
             messages.append(
                 {
                     "role": "user",
@@ -859,6 +876,76 @@ def run_sca_harness(
                             f"规范检查（Role 3/4 Verify-First）：在提交前，请先执行 "
                             f"{{\"action\": \"run_notebook\", \"path\": {entry!r}}} "
                             "验证入口装配体的有效体积、悬浮部件与实体验证无误后再提交 submit_workspace。"
+                        ),
+                    }
+                )
+                continue
+            severe_hits = checked_severe.get(entry)
+            if severe_hits is None:
+                nb_chk = run_workspace_notebook(
+                    workspace_dir,
+                    entry,
+                    overrides=payload.get("params") if isinstance(payload.get("params"), dict) else {},
+                    cache=True,
+                    timeout_s=min(int(timeout_s or 90), 90),
+                    project_root=project_root,
+                )
+                if nb_chk["returncode"] != 0:
+                    interference_gate_count += 1
+                    if interference_gate_count <= 2:
+                        if on_trace:
+                            on_trace(
+                                {
+                                    "step": step,
+                                    "action": "verify_gate",
+                                    "detail": f"{entry} 运行报错，拦截提交",
+                                    "ok": False,
+                                    "latency_ms": int((time.perf_counter() - started) * 1000),
+                                    "model": meta.get("model", ""),
+                                }
+                            )
+                        messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"拒绝提交：入口 `{entry}` 运行报错：\n{nb_chk['stderr'][:1200]}\n"
+                                    "请修复后重新运行 run_notebook 再提交。"
+                                ),
+                            }
+                        )
+                        continue
+                severe_hits = [
+                    p for p in (nb_chk.get("interference_pairs") or []) if p.get("severe")
+                ]
+                checked_severe[entry] = severe_hits
+            if severe_hits and interference_gate_count < 2:
+                interference_gate_count += 1
+                lines = [
+                    f"{p.get('a', '')}({p.get('a_name', '')}) <-> {p.get('b', '')}({p.get('b_name', '')}) "
+                    f"重叠 {float(p.get('volume_mm3') or 0.0):.1f}mm³({float(p.get('ratio') or 0.0) * 100.0:.1f}%)"
+                    for p in severe_hits[:6]
+                ]
+                if on_trace:
+                    on_trace(
+                        {
+                            "step": step,
+                            "action": "verify_gate",
+                            "detail": f"拦截严重干涉提交 ({len(severe_hits)} 对)",
+                            "ok": False,
+                            "latency_ms": int((time.perf_counter() - started) * 1000),
+                            "model": meta.get("model", ""),
+                        }
+                    )
+                messages.append({"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "拒绝提交：检测到严重实体体积干涉，直接提交会导致最终校验失败：\n"
+                            + "\n".join(f"- {line}" for line in lines)
+                            + "\n请检查装配 Placement 定位基准（注意 demo_phase=0 时各关节附加偏移必须严格为 0，不能加非零初相角！）"
+                            "或零件避让间隙，用 write_file 修复并运行 run_notebook 验证零严重干涉后再提交。"
                         ),
                     }
                 )

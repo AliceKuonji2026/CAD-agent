@@ -3399,6 +3399,111 @@ def test_history_serves_and_backfills_uploaded_reference_images(tmp_path, monkey
     assert client.get(f"/api/history/runs/{run_id}/inputs/evil.py").status_code == 400
 
 
+def test_validator_interference_free_lists_colliding_pairs():
+    from types import SimpleNamespace
+    from cadagent.schemas import CheckSpec
+    from cadagent.validator import _evaluate
+
+    spec = CheckSpec(id="interference_free", kind="geometry", expected=True)
+    inspection = SimpleNamespace(valid=True, volume=1000.0, bounding_box=[0, 0, 0, 10, 10, 10], counts={"solid": 2})
+    metrics = {
+        "assembly_diagnostics": {
+            "interference_pairs": [
+                {
+                    "a": "arm_turret",
+                    "b": "arm_hyd_cyl_l",
+                    "a_name": "回转台支架",
+                    "b_name": "升降液压缸-左",
+                    "volume_mm3": 15878.29,
+                    "ratio": 0.0273,
+                    "severe": True,
+                }
+            ]
+        }
+    }
+    res = _evaluate(spec, inspection, metrics)
+    assert res.ok is False
+    assert "arm_turret" in res.message
+    assert "arm_hyd_cyl_l" in res.message
+    assert "15878.3mm³" in res.message
+    assert "2.7%" in res.message
+
+
+def test_orchestrator_fallback_to_hard_valid_version_when_visual_repair_regresses(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cadagent import orchestrator as orch
+    from cadagent.sandbox import ExecutionResult
+    from cadagent.schemas import Artifacts, CheckResult, Feature, ModelPlan, ValidationReport
+
+    settings = Settings(
+        provider="deepseek",
+        api_key="sk-test",
+        max_repairs=1,
+        runs_dir=tmp_path / "runs",
+        project_root=PROJECT_ROOT,
+    )
+    session = AgentSession(settings=settings, llm=object())
+    session._last_request = "六轴机械臂"
+
+    feat = Feature(id="base", op="box", args={"w": 10.0, "d": 10.0, "h": 10.0})
+    plan_v1 = ModelPlan(part="arm_v1", summary="valid v1", params={"h": 10.0}, features=[feat], checks=[])
+    plan_v2 = ModelPlan(part="arm_v2", summary="broken v2", params={"h": 10.0}, features=[feat], checks=[])
+    calls = {"exec": 0}
+
+    def fake_compile(plan, run_dir):
+        mp = run_dir / "model.py"
+        mp.write_text("# dummy\n", encoding="utf-8")
+        return SimpleNamespace(model_py=mp)
+
+    def fake_execute(model_py, run_dir, project_root, timeout_s):
+        calls["exec"] += 1
+        vp = run_dir / "viewport.png"
+        vp.write_bytes(b"PNG")
+        (run_dir / "model.step").write_text("STEP", encoding="utf-8")
+        (run_dir / "model.stl").write_text("STL", encoding="utf-8")
+        return ExecutionResult(
+            returncode=0,
+            stdout="",
+            stderr="",
+            duration_ms=10,
+            run_dir=run_dir,
+            artifacts=Artifacts(
+                step=str(run_dir / "model.step"),
+                stl=str(run_dir / "model.stl"),
+                model_py=str(model_py),
+                viewport_after=str(vp),
+                log_dir=str(run_dir),
+            ),
+        )
+
+    def fake_validate(plan, execution, acceptance):
+        if plan.part == "arm_v1":
+            return ValidationReport(passed=True, checks=[], failures=[], runtime_ms=5)
+        return ValidationReport(
+            passed=False,
+            checks=[],
+            failures=[CheckResult(id="interference_free", kind="geometry", ok=False, message="arm_turret <-> arm_hyd_cyl_l")],
+            runtime_ms=5,
+        )
+
+    monkeypatch.setattr(orch, "compile_plan", fake_compile)
+    monkeypatch.setattr(orch, "execute", fake_execute)
+    monkeypatch.setattr(orch, "validate", fake_validate)
+    monkeypatch.setattr(orch, "is_vision_configured", lambda _s: True)
+    monkeypatch.setattr(
+        orch,
+        "review_render_with_vlm",
+        lambda *_a, **_kw: {"enabled": True, "ok": False, "summary": "adjust cyl", "issues": ["align"], "fix_hint": "shift cyl"},
+    )
+    monkeypatch.setattr(session, "_complete_json", lambda task, msg="": plan_v2.model_dump())
+
+    resp = session._build(plan_v1)
+    assert resp.status == AgentStatus.MODEL_READY
+    assert session.version == 1
+    assert session.plan.part == "arm_v1"
+    assert any(ev.get("action") == "fallback_valid" for ev in session.trace_events)
+
+
 
 
 
